@@ -208,8 +208,6 @@ Last synced 2026 - 11-05, 09:00
 - [X] MinimaFS file browser (within minimal-os) 
 - [X] Text editor
 
-</details>
-
 ##### V 0.4.51
 
 - [X] Golf
@@ -226,6 +224,15 @@ Last synced 2026 - 11-05, 09:00
 ##### V  0.4.53
 
 - [X] Webbrowser (Mxplorer)
+
+</details>
+
+##### V 0.4.54
+
+- [ ] Farcade Engine
+- [ ] Better Video and image viewer
+- [ ] Better Code, Taskmanager UI
+- [ ] Fix File Browser window bugs
 
 ## Usage
 

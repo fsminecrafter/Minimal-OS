@@ -400,6 +400,12 @@ $(mxplorer_run): mosdesk-build $(mxplorer_sources) Minimal-OS-SDK/build.sh
 	mkdir -p $(dir $@)
 	CC=$(CC) LD=$(LD) Minimal-OS-SDK/build.sh --output $(CURDIR)/$@ $(MOSDESK_DIR)/Mxplorer
 
+# What goes on the desktop ISO: MXPLORER=0 leaves out the web browser,
+# EXTRAS=0 leaves out the apps listed in EXTRA_APPS.
+MXPLORER ?= 1
+EXTRAS ?= 1
+EXTRA_APPS ?= golf code snake cube paint calc clock
+
 mosdesk-stage: mosdesk-dlr $(mxplorer_run) $(dlr_run) $(dlrconnect_run) $(fglcube_run) $(os0test_run) $(delivermanager_run)
 	rm -rf build/resources/mosdesk-install
 	mkdir -p build/resources/mosdesk-install/install2/mosWM \
@@ -413,6 +419,15 @@ mosdesk-stage: mosdesk-dlr $(mxplorer_run) $(dlr_run) $(dlrconnect_run) $(fglcub
 	cp -a $(MOSDESK_DIR)/Mxplorer/Resources build/resources/mosdesk-install/install2/Mxplorer/
 	cp -a $(MOSDESK_DIR)/mosWM/dist/mosWM/programs/mosWM/. build/resources/mosdesk-install/install2/mosWM/
 	cp $(MOSDESK_DIR)/mosWM/dist/mosWM/services/mosWM.service build/resources/mosdesk-install/install3/mosWM.service
+	@if [ "$(MXPLORER)" = 0 ]; then \
+		rm -rf build/resources/mosdesk-install/install2/Mxplorer.run \
+			build/resources/mosdesk-install/install2/Mxplorer; \
+	fi
+	@if [ "$(EXTRAS)" = 0 ]; then \
+		for app in $(EXTRA_APPS); do \
+			rm -f build/resources/mosdesk-install/install2/mos_$$app.run; \
+		done; \
+	fi
 
 run-mosdesk:
 	$(MAKE) MOSDESK=1 run

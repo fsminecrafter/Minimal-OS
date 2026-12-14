@@ -59,3 +59,10 @@ Fix various apps. [X]
 V 0.4.53
 
 Webbrowser (Mxplorer) [X]
+
+V 0.4.54
+
+Farcade Engine [ ]
+Better Video and image viewer [ ]
+Better Code, Taskmanager UI [ ]
+Fix File Browser window bugs [ ]

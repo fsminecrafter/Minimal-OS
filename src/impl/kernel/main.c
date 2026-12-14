@@ -52,6 +52,7 @@
 #include "net/tcp.h"
 #include "x86_64/net_syscall.h"
 #include "x86_64/random.h"
+#include "string.h"
 
 bool kernel_boot_no_disk;
 bool kernel_boot_ramfs;

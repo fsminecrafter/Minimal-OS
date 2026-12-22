@@ -88,6 +88,8 @@ void* nv_gsp_rpc(gpu_adapter_t* a, uint32_t function, const void* payload, uint3
                  uint32_t timeout_ms);
 // Handles messages GSP-RM has queued (events, error reports).
 void nv_gsp_rm_poll(gpu_adapter_t* a);
+// Did GSP-RM report an error on this channel (in an event handled so far)? It runs nothing any more.
+bool nv_gsp_rm_channel_error(gpu_adapter_t* a, uint32_t chid);
 
 // Step 3b (nv_rm_chan.c): RM client/device/VA space, GPU page tables,
 // a channel on a copy engine, then (step 4a) the 3D engine's context and
@@ -121,6 +123,9 @@ void nv_rm_3d_disable(void);
 uint32_t nv_rm_3d_async_capacity(void);
 uint32_t nv_rm_3d_submit_async(gpu_adapter_t* a, const uint32_t* words, uint32_t n);
 bool nv_rm_3d_wait(uint32_t fence);
+// Thread `pid` was killed: if it held the job lock (a job it was waiting for), releases it. The next job
+// waits for the abandoned one first. Waits for nothing itself.
+void nv_rm_job_abandon(uint64_t pid);
 bool nv_rm_3d_done(uint32_t fence);
 // Engine use since boot, for the Task Manager: nanoseconds busy and jobs, by engine.
 enum { NV_RM_ENGINE_3D = 0, NV_RM_ENGINE_COPY = 1, NV_RM_ENGINE_DECODE = 2, NV_RM_ENGINE_ENCODE = 3, NV_RM_ENGINES = 4 };

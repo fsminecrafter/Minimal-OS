@@ -4,6 +4,7 @@
 #include <string.h>
 #include "x86_64/nv_hw.h"
 #include "x86_64/nv_rm.h"
+#include "x86_64/nv_wait.h"
 
 static int failures;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); failures++; } } while (0)
@@ -23,6 +24,31 @@ static bool mem_read(void* ctx, uint64_t offset, void* buf, uint32_t len) {
 static void put32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 static void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put64(uint8_t* p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
+
+// The wait for a channel gives up after a time without progress, not after a total time.
+static void test_wait(void) {
+    const uint64_t ms = 1000000ull;
+    nv_wait_t w;
+    nv_wait_start(&w, 100 * ms, 10, 4000);
+    CHECK(nv_wait_more(&w, 100 * ms, 10), "just started");
+    CHECK(nv_wait_more(&w, 4099 * ms, 10), "still inside the limit");
+    CHECK(!nv_wait_more(&w, 4100 * ms, 10), "no progress for the whole limit");
+
+    // Four queued batches of 3 s each: 12 s in all, and never given up.
+    nv_wait_start(&w, 0, 10, 4000);
+    bool gave_up = false;
+    for (uint64_t t = 0; t < 12000; t += 20)
+        if (!nv_wait_more(&w, t * ms, 10 + (uint32_t)(t / 3000))) gave_up = true;
+    CHECK(!gave_up, "a slow queue that moves is not a dead card");
+    CHECK(!nv_wait_more(&w, (9000 + 4000) * ms, 13), "then it stops moving");
+
+    // Another CPU's clock may be a little behind.
+    nv_wait_start(&w, 50 * ms, 1, 4000);
+    CHECK(nv_wait_more(&w, 49 * ms, 1), "a clock slightly behind does not end the wait");
+
+    CHECK(nv_wait_reached(5, 5) && nv_wait_reached(6, 5) && !nv_wait_reached(4, 5), "payload order");
+    CHECK(nv_wait_reached(2, 0xFFFFFFFFu) && !nv_wait_reached(0xFFFFFFFFu, 2), "payload wrap");
+}
 
 static void test_push(void) {
     // SET_OBJECT on subchannel 0, one data word.
@@ -469,6 +495,7 @@ int main(void) {
     test_gsp_layout();
     test_rpc();
     test_push();
+    test_wait();
     test_ce_copy_2d();
     test_bin();
     test_elf();

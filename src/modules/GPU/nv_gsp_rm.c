@@ -59,6 +59,7 @@ static struct {
     rm_mem_t tx, rx;                    // message assembly buffers
 
     uint32_t events, seq_runs, seq_errors;
+    uint32_t bad_chids[4];              // channels with an RC error, one bit each (ids < 128)
 
     void (*print)(const char* text);
     char log_text[RM_LOG_SIZE];
@@ -436,6 +437,7 @@ static nv_rpc_hdr_t* handle(nv_rpc_hdr_t* r, uint32_t want) {
             if (plen >= 16) {
                 const uint32_t* w = (const uint32_t*)payload;
                 say("  GSP-RM: channel error (RC) on engine 0x%x, channel %u, exception %u\n", w[0], w[1], w[2]);
+                if (w[1] < 128u) g.bad_chids[w[1] / 32u] |= 1u << (w[1] % 32u);
             }
             break;
         case NV_RPC_EVENT_MMU_FAULT_QUEUED:
@@ -700,6 +702,7 @@ bool nv_gsp_rm_boot(gpu_adapter_t* a, void (*print)(const char* text)) {
     }
     g.a = a;
     g.events = g.seq_runs = g.seq_errors = 0;
+    memset(g.bad_chids, 0, sizeof(g.bad_chids));
     uint16_t chipset = nv_chipset(a);
     const char* chip = nv_chip_name(chipset);
     say("\nGSP boot, step 2b: booter_load on SEC2, GSP-RM\n");
@@ -822,4 +825,9 @@ void nv_gsp_rm_poll(gpu_adapter_t* a) {
         handle(r, 0xFFFFFFFFu);
     }
 }
+
+bool nv_gsp_rm_channel_error(gpu_adapter_t* a, uint32_t chid) {
+    return g.a == a && chid < 128u && (g.bad_chids[chid / 32u] >> (chid % 32u) & 1u);
+}
+
 bool nv_gsp_rm_rpc_ok(gpu_adapter_t* a) { return g.running && g.a == a && g.rpc_ok; }

@@ -521,7 +521,12 @@ run-mosdesk-doom: doom-sdk
 # the game player its exports use (feplayer.run) go into the same
 # "mosgames" boot module as Doom, which setup unpacks into 0:/programs. Under MOSdesk the editor opens as a window; started without
 # the desktop it takes the whole screen.
+#   make mosdesk-fe TESTMAP=lite   with a test map: the engine's example world (Are Valley) as a project in
+#                                  0:/projects. lite: 4 x 4 km, ~100 MB to download; full: 8 x 8 km, ~1.5 GB
+# The map's free assets are downloaded once into $(TESTMAP_CACHE), which 'make clean' leaves alone.
 FE ?= 0
+TESTMAP ?=
+TESTMAP_CACHE ?= $(HOME)/.cache/minimal-os-testmap
 FARCADE_REPO ?= https://github.com/fsminecrafter/Farcade-Engine.git
 FARCADE_REF ?= main
 FARCADE_DIR ?= build/farcade-engine
@@ -529,7 +534,7 @@ FARCADE_USE_LOCAL ?= 0
 fe_editor_run = $(FARCADE_DIR)/build/os/bin/farcade-editor.run
 fe_player_run = $(FARCADE_DIR)/build/os/bin/feplayer.run
 
-.PHONY: fe-fetch fe-build fe-stage fe-games-stage mosdesk-fe run-mosdesk-fe
+.PHONY: fe-fetch fe-build fe-stage fe-testmap-stage fe-games-stage mosdesk-fe run-mosdesk-fe
 fe-fetch:
 	@if [ "$(FARCADE_USE_LOCAL)" = 1 ]; then \
 		[ -d "$(FARCADE_DIR)" ] || { echo "fe-fetch: FARCADE_DIR=$(FARCADE_DIR) does not exist" >&2; exit 1; }; \
@@ -558,17 +563,41 @@ fe-stage: fe-build
 	cp "$(FARCADE_DIR)/LICENSE" build/games/stage/FarcadeEditor/LICENSE
 	@echo "fe: FarcadeEditor.run ($$(stat -c %s "$(fe_editor_run)") bytes) staged for 0:/programs"
 
+# The example world, made by the engine's own tools for this PC (docs/example-world.md there). It is made
+# again only when the engine's commit changed (always with FARCADE_USE_LOCAL=1).
+testmap_name = are-valley$(if $(filter lite,$(TESTMAP)),-lite)
+testmap_dir = build/games/testmap/$(testmap_name)
+fe-testmap-stage:
+	@case "$(TESTMAP)" in lite|full) ;; *) echo "TESTMAP=$(TESTMAP): use lite or full" >&2; exit 1 ;; esac
+	@[ -f "$(FARCADE_DIR)/tools/worldgen/build.py" ] || { \
+		echo "TESTMAP: this Farcade Engine ($(FARCADE_REF)) has no example world" >&2; exit 1; }
+	@rev=$$(git -C "$(FARCADE_DIR)" rev-parse HEAD 2>/dev/null); \
+	if [ "$(FARCADE_USE_LOCAL)" != 1 ] && [ -n "$$rev" ] && [ "$$(cat $(testmap_dir).rev 2>/dev/null)" = "$$rev" ]; then \
+		echo "testmap: $(testmap_name) is up to date"; exit 0; \
+	fi; \
+	rm -rf $(testmap_dir) $(testmap_dir).rev && mkdir -p $(testmap_dir) && \
+	$(MAKE) -C "$(FARCADE_DIR)" build/host/bin/fe-worldgen build/host/bin/mofconv && \
+	python3 "$(FARCADE_DIR)/tools/worldgen/build.py" $(if $(filter lite,$(TESTMAP)),--lite) \
+		--cache "$(TESTMAP_CACHE)" --out "$(CURDIR)/$(testmap_dir)" && \
+	echo "$$rev" > $(testmap_dir).rev
+	mkdir -p build/games/stage/projects
+	cp -a $(testmap_dir) build/games/stage/projects/
+	@echo "testmap: $$(du -sm $(testmap_dir) | cut -f1) MB staged for 0:/projects/$(testmap_name)"
+
 # The stage from scratch: Doom first when DOOM=1 (doom-stage starts the
 # stage afresh), then the editor.
 fe-games-stage: doom-sdk
 	@if [ "$(DOOM)" = 1 ]; then $(MAKE) doom-stage; else rm -rf build/games/stage; fi
 	$(MAKE) fe-stage
+	$(if $(filter-out none,$(TESTMAP)),$(MAKE) fe-testmap-stage)
 
 mosdesk-fe: fe-games-stage
 	$(MAKE) MOSDESK=1 FE=1 DOOM=$(DOOM) build-x86_64
 
+# The map is on the ISO, on the RAM disk (RamFS boot) and loaded in the editor: more memory unless you set it.
+testmap_mem = $(if $(filter file,$(origin QEMU_MEM)),$(if $(filter lite,$(TESTMAP)),QEMU_MEM=4G,$(if $(filter full,$(TESTMAP)),QEMU_MEM=8G)))
 run-mosdesk-fe: fe-games-stage
-	$(MAKE) MOSDESK=1 FE=1 DOOM=$(DOOM) run
+	$(MAKE) MOSDESK=1 FE=1 DOOM=$(DOOM) $(testmap_mem) run
 
 # Serves the built ISO over the LAN so another PC can PXE boot it.
 # Needs root for the DHCP/TFTP ports; see docs/netboot.md.

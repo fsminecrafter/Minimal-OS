@@ -26,6 +26,9 @@
 #               (make gpu-setup). The driver code itself is always in the kernel;
 #               see docs/gpu.md.
 #   MOSdesk     make mosdesk / mosdesk-doom / mosdesk-fe with MXPLORER= and EXTRAS=.
+#   Test map    (in MOSdesk) the Farcade Engine's example world, Are Valley, lite
+#               or full, as a project in 0:/projects (make mosdesk-fe TESTMAP=).
+#               Its free assets are downloaded once, into ~/.cache.
 #   CPU, Audio, ...
 #               source files under src/modules/<Name>/, written to config.mk
 #               (the same file config.sh edits; dependencies come from config.sh).
@@ -215,6 +218,7 @@ config_text() {
 
 # ---------------------------------------------------------------- menu state
 declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 )
+TEST_MAP=none               # none, lite or full: the Farcade example world on the ISO
 GPU_IDX=-1                  # chosen row of GPU_DB, -1 = none
 SCREEN=main
 CONF_FROM=main              # where "no" on the confirm screen goes back to
@@ -237,6 +241,12 @@ desk_children_on() {
 
 gpu_model_text() {
     (( GPU_IDX >= 0 )) && printf '%s %s' "$(gpu_field "$GPU_IDX" 1)" "$(gpu_field "$GPU_IDX" 3)"
+}
+
+add_testmap() {   # value label note help
+    local note=$3
+    [[ $TEST_MAP == "$1" ]] && note="$note${note:+  }(selected)"
+    add_item pick "testmap:$1" "$2" "$note" "$4" 0
 }
 
 build_items() {
@@ -264,12 +274,22 @@ build_items() {
             "The window manager. Turned on automatically when you tick an app below." "${SEL[desktop]}"
         add_item check fe "Farcade Editor" "" \
             "The Farcade Engine editor and game player. Cloned and built from the Farcade-Engine repo." "${SEL[fe]}"
+        if [[ $TEST_MAP == none ]]; then note="(none)"; else note="(Are Valley, $TEST_MAP)"; fi
+        add_item drop testmap "Test map" "$note" \
+            "A ready-made world to open in the Farcade Editor. Enter or Space: none, lite or full." 0
         add_item check mxplorer "Mxplorer" "(web browser)" \
             "The Mxplorer web browser." "${SEL[mxplorer]}"
         add_item check doom "Freedoom" "(Doom, free game data)" \
             "Doom with Freedoom data. For the original Doom: DOOM_WAD=/path/DOOM.WAD ./build.sh" "${SEL[doom]}"
         add_item check extras "Extras" "(golf, code, snake, ...)" \
             "Extra MOSdesk apps: ${EXTRA_APPS:-golf code snake cube paint calc clock}." "${SEL[extras]}"
+        ;;
+    testmap)
+        add_testmap none "None" "" "No test map on the ISO."
+        add_testmap lite "Are Valley, lite" "4 x 4 km, adds about 65 MB" \
+            "Lighter models. For most PCs, and for QEMU. First build downloads about 100 MB."
+        add_testmap full "Are Valley, full" "8 x 8 km, adds about 460 MB" \
+            "Every model at full detail. Needs a real GPU. First build downloads about 1.5 GB."
         ;;
     mod:*)
         cat=${SCREEN#mod:}
@@ -329,6 +349,7 @@ screen_title() {
     case $SCREEN in
         main)     echo "Build configuration" ;;
         mosdesk)  echo "MOSdesk" ;;
+        testmap)  echo "MOSdesk  /  Test map" ;;
         mod:*)    echo "${SCREEN#mod:} modules" ;;
         gpu)      echo "GPU driver  /  Producer" ;;
         gpu:*:*)  local t=${SCREEN#gpu:}; echo "GPU driver  /  ${t%%:*}  /  ${t#*:}" ;;
@@ -341,6 +362,7 @@ screen_parent() {
     case $SCREEN in
         main) echo main ;;
         mosdesk|mod:*|gpu) echo main ;;
+        testmap) echo mosdesk ;;
         gpu:*:*) local t=${SCREEN#gpu:}; echo "gpu:${t%%:*}" ;;
         gpu:*) echo gpu ;;
         confirm) echo "$CONF_FROM" ;;
@@ -353,7 +375,9 @@ compute_plan() {
     local desk=${SEL[desktop]} fe=${SEL[fe]} doom=${SEL[doom]}
     MAKE_ARGS=()
     if (( desk )); then
-        if (( fe )); then MAKE_TARGET=mosdesk-fe; MAKE_ARGS+=("DOOM=$doom")
+        if (( fe )); then
+            MAKE_TARGET=mosdesk-fe; MAKE_ARGS+=("DOOM=$doom")
+            [[ $TEST_MAP != none ]] && MAKE_ARGS+=("TESTMAP=$TEST_MAP")
         elif (( doom )); then MAKE_TARGET=mosdesk-doom
         else MAKE_TARGET=mosdesk; fi
         MAKE_ARGS+=("MXPLORER=${SEL[mxplorer]}" "EXTRAS=${SEL[extras]}")
@@ -534,7 +558,7 @@ render() {
 }
 
 build_allowed() {   # holding Enter must not start a build from inside the GPU questions
-    [[ $SCREEN == main || $SCREEN == mosdesk || $SCREEN == mod:* ]]
+    [[ $SCREEN == main || $SCREEN == mosdesk || $SCREEN == testmap || $SCREEN == mod:* ]]
 }
 
 # ------------------------------------------------------------------- actions
@@ -556,6 +580,7 @@ toggle_desktop_item() {
             if (( SEL[desktop] )); then
                 local had=$(desk_children_on)
                 for k in desktop fe mxplorer doom extras; do SEL[$k]=0; done
+                TEST_MAP=none
                 (( had > 0 )) && MSG="Desktop off: its apps were switched off too."
             else
                 SEL[desktop]=1
@@ -563,11 +588,23 @@ toggle_desktop_item() {
         *)
             if (( SEL[$id] )); then
                 SEL[$id]=0
+                if [[ $id == fe && $TEST_MAP != none ]]; then
+                    TEST_MAP=none; MSG="Test map off too: it is a Farcade Editor project."
+                fi
             else
                 SEL[$id]=1
                 if (( ! SEL[desktop] )); then SEL[desktop]=1; MSG="Desktop turned on too: the apps run on it."; fi
             fi ;;
     esac
+}
+
+pick_testmap() {   # pick_testmap <none|lite|full>
+    TEST_MAP=$1
+    goto mosdesk
+    if [[ $1 != none ]] && (( ! SEL[fe] )); then
+        SEL[desktop]=1; SEL[fe]=1
+        MSG="Farcade Editor turned on too: it opens the map."
+    fi
 }
 
 toggle_module() {
@@ -592,13 +629,17 @@ activate() {   # activate <key: SPACE|ENTER>
     case $kind in
         drop)
             case $id in
-                mosdesk)   goto mosdesk ;;
+                mosdesk|testmap) goto "$id" ;;
                 mod:*)     goto "$id" ;;
                 vendor:*)  goto "gpu:${id#vendor:}" ;;
                 series:*)  goto "$SCREEN:${id#series:}" ;;
             esac ;;
         soft) MSG="${IT_LABEL[cur]} has no driver in Minimal-OS yet." ;;
-        pick) CONF_IDX=${id#gpu:}; CONF_FROM=$SCREEN; goto confirm ;;
+        pick)
+            case $id in
+                testmap:*) pick_testmap "${id#testmap:}" ;;
+                *) CONF_IDX=${id#gpu:}; CONF_FROM=$SCREEN; goto confirm ;;
+            esac ;;
         fixed) MSG="${IT_LABEL[cur]} is obligatory." ;;
         check)
             [[ $key == ENTER && $id != gpu ]] && return    # Enter never toggles (so holding it is safe)
@@ -730,6 +771,7 @@ do_build() {
         local yn=(no yes)
         say "  MOSdesk              yes"
         say "    Farcade Editor     ${yn[SEL[fe]]}"
+        say "    Test map           $TEST_MAP"
         say "    Mxplorer           ${yn[SEL[mxplorer]]}"
         say "    Freedoom           ${yn[SEL[doom]]}${DOOM_WAD:+  (your WAD: $DOOM_WAD)}"
         say "    Extras             ${yn[SEL[extras]]}"
@@ -774,6 +816,10 @@ do_build() {
 
     printf '\n%sDone.%s  ISO: %sdist/x86_64/kernel.iso%s\n' "$GREEN" "$RESET" "$BOLD" "$RESET"
     say "Try it in QEMU with: make run   (or make run-mosdesk)"
+    if [[ $TEST_MAP != none ]]; then
+        say "The test map: Farcade Editor > File > Open project, are-valley$([[ $TEST_MAP == lite ]] && echo -lite) in 0:/projects."
+        say "Then switch \"CPU preview\" (top right) to FarcadeGL and press Play to fly over it."
+    fi
     exit 0
 }
 

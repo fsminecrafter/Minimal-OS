@@ -302,6 +302,15 @@ free Freedoom levels, or your own `DOOM_WAD=/path/to/DOOM.WAD`:
 make run-mosdesk-doom
 ```
 
+With the Farcade editor and a test map to open in it (`TESTMAP=full` for the
+large one; see [Test map](docs/build-targets.md#test-map)):
+
+```sh
+make run-mosdesk-fe TESTMAP=lite
+```
+
+`./build.sh` is a menu for all of these choices.
+
 This uses the same cross-compiler and `sata256.img` prerequisites above. The
 desktop files and mosWM startup service are installed when `format` is run in
 Minimal-OS; formatting erases the selected disk, so back up an existing disk

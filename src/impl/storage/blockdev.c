@@ -1,5 +1,6 @@
 #include "x86_64/ramdisk.h"
 #include "x86_64/boot_options.h"
+#include "x86_64/memlayout.h"
 #include "x86_64/blockdev.h"
 #include "x86_64/partition.h"
 #include "x86_64/ahci.h"
@@ -308,12 +309,25 @@ void blockdev_probe_real_disks(void) {
     scan_all_partitions();
 }
 
+// The size asked for (ramfs=), or more when what the ISO carries would not fit: a test map alone can be
+// larger than the defaults in grub.cfg.
+static uint32_t ramfs_mib(void) {
+    uint64_t need = 0;
+    memlayout_module_t m;
+    if (kernel_multiboot_info && memlayout_find_module(kernel_multiboot_info, "mosgames", &m) && m.end > m.start)
+        need += (m.end - m.start) + (m.end - m.start) / 16u;            // stored; plus file system overhead
+    if (kernel_multiboot_info && memlayout_find_module(kernel_multiboot_info, "mosfirmware", &m) && m.end > m.start)
+        need += (m.end - m.start) * 2u;                                 // compressed
+    uint32_t mib = (uint32_t)(need >> 20) + RAMDISK_DEFAULT_MIB;
+    return mib > kernel_boot_ramfs_mib ? mib : kernel_boot_ramfs_mib;
+}
+
 uint32_t blockdev_probe_all(void) {
     if (!g_probed && kernel_boot_ramfs) {
         // RamFS: the RAM disk is the only disk; real ones stay untouched.
         g_probed = true;
         serial_write_str("blockdev: RamFS mode, real disks are not probed\n");
-        ramdisk_create(kernel_boot_ramfs_mib);
+        ramdisk_create(ramfs_mib());
     }
     if (!g_probed) {
         g_probed = true;

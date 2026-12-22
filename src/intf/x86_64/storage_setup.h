@@ -26,7 +26,8 @@ bool storage_install_package(const uint8_t* archive, uint32_t archive_size,
 // apps: comma-separated app names from the install media ("Doom,feplayer"),
 //       "" for none, NULL for all of them. An app is a top-level entry of
 //       the "mosgames" boot module with ".run" and any folder of the same
-//       name: "Doom" is Doom.run plus Doom/.
+//       name: "Doom" is Doom.run plus Doom/. A folder below projects/ is an
+//       app too ("are-valley-lite") and goes to N:/projects.
 // repos: newline-separated Deliver servers ("host:port"), written to
 //       N:/etc/dlr/repos. 'dlr' adds each one the first time it can reach
 //       it (it resolves names and probes the server, which needs the

@@ -999,6 +999,24 @@ static void nv_finish(void) {
 }
 
 static void nv_wait_idle(void) { flush_wait(); }
+
+// The draws recorded so far are dropped, not submitted: the last one may be half written. Texture headers the
+// batch wrote lose their "headers changed" method with it, so their pool entries are not reused as they are.
+static void nv_abandon(uint64_t pid, bool rendering) {
+    if (!g.a) return;
+    nv_rm_job_abandon(pid);
+    if (!rendering) return;
+    g_batch.count = 0;
+    g_batch.overflow = false;
+    g_batch_draws = 0;
+    for (uint32_t i = 0; i < TIC_CACHE; i++) {
+        if (!g_tic[i].used || g_tic[i].epoch != g_batch_epoch) continue;
+        g_tic[i].va = ~0ull;            // matches no texture; the fence of earlier batches stays
+        g_tic[i].lru = 0;
+    }
+    g_batch_epoch++;
+}
+
 static void nv_kick(void) { if (g.hw3d) batch_flush(); }
 
 // May queued or running card work read `mem`? (False: the CPU can overwrite it without waiting.)
@@ -1739,6 +1757,7 @@ fgpu_backend_t fgpu_backend_nvidia = {
     .cpu_access = nv_cpu_access,
     .mem_busy = nv_mem_busy,
     .kick = nv_kick,
+    .abandon = nv_abandon,
     .read = nv_read,
     .surface_destroy = nv_surface_destroy,
     .video_convert = nv_video_convert,

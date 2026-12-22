@@ -101,10 +101,24 @@ static bool format_parent_dir(const char* full_path, char* out, size_t out_size)
     return true;
 }
 
+// Entries of the games module below "projects/" are Farcade Engine projects (make mosdesk-fe TESTMAP=):
+// they go to N:/projects, where the editor looks, not to N:/programs.
+#define GAMES_PROJECTS "projects"
+
+static bool is_project_entry(const char* name) {
+    size_t n = sizeof(GAMES_PROJECTS) - 1;
+    return strncmp(name, GAMES_PROJECTS, n) == 0 && (name[n] == '/' || name[n] == '\0');
+}
+
 // The app an archive entry belongs to: its first path component without
-// ".run" ("Doom.run", "Doom/freedoom1.wad" -> "Doom").
+// ".run" ("Doom.run", "Doom/freedoom1.wad" -> "Doom"). A project is an app
+// of its own ("projects/are-valley/project.fe" -> "are-valley").
 static void app_of_entry(const char* name, char* out, size_t out_size) {
     size_t n = 0;
+    if (is_project_entry(name)) {
+        name += sizeof(GAMES_PROJECTS) - 1;
+        if (*name == '/') name++;
+    }
     while (name[n] && name[n] != '/' && n + 1 < out_size) { out[n] = name[n]; n++; }
     out[n] = '\0';
     if (n > 4 && strcmp(out + n - 4, ".run") == 0) out[n - 4] = '\0';
@@ -124,16 +138,17 @@ static bool app_listed(const char* list, const char* app) {
 }
 
 // only: NULL unpacks everything, else just the entries of the listed apps.
+// root: where project entries go ("0:"), NULL: they are nothing special.
 static bool format_install_package_only(const uint8_t* archive, uint32_t archive_size,
-                                        const char* target_dir, const char* only);
+                                        const char* target_dir, const char* only, const char* root);
 
 static bool format_install_package(const uint8_t* archive, uint32_t archive_size,
                                    const char* target_dir) {
-    return format_install_package_only(archive, archive_size, target_dir, NULL);
+    return format_install_package_only(archive, archive_size, target_dir, NULL, NULL);
 }
 
 static bool format_install_package_only(const uint8_t* archive, uint32_t archive_size,
-                                        const char* target_dir, const char* only) {
+                                        const char* target_dir, const char* only, const char* root) {
     if (archive_size < MPKG_HEADER_SIZE ||
         memcmp(archive, MPKG_MAGIC, MPKG_MAGIC_SIZE) != 0 ||
         format_pkg_u32(archive + 8) != MPKG_VERSION) {
@@ -170,9 +185,10 @@ static bool format_install_package_only(const uint8_t* archive, uint32_t archive
             if (!app_listed(only, app)) continue;
         }
 
+        const char* base = root && is_project_entry(name) ? root : target_dir;
         if (flags & MPKG_FLAG_DIRECTORY) {
             char dir_path[MINIMAFS_MAX_PATH];
-            int written = snprintf(dir_path, sizeof(dir_path), "%s/%s", target_dir, name);
+            int written = snprintf(dir_path, sizeof(dir_path), "%s/%s", base, name);
             if (written <= 0 || (size_t)written >= sizeof(dir_path)) return false;
             if (!format_name_is_safe(name) || !format_mkdir_p(dir_path)) return false;
             continue;
@@ -183,7 +199,7 @@ static bool format_install_package_only(const uint8_t* archive, uint32_t archive
             (uint64_t)offset + packed_size > archive_size) return false;
 
         char path[MINIMAFS_MAX_PATH];
-        int written = snprintf(path, sizeof(path), "%s/%s", target_dir, name);
+        int written = snprintf(path, sizeof(path), "%s/%s", base, name);
         if (written <= 0 || (size_t)written >= sizeof(path)) return false;
 
         char parent[MINIMAFS_MAX_PATH];
@@ -391,19 +407,21 @@ static void storage_write_repos(uint8_t drive_number) {
 
 // Games: an ISO made with 'make mosdesk-doom' carries a "mosgames" boot
 // module (an .mpkg holding Doom.run and its Doom/ data folder), unpacked
-// into N:/programs next to the other programs. Like the firmware it is
+// into N:/programs next to the other programs (and a test map's project
+// folder into N:/projects). Like the firmware it is
 // optional and a failure is not fatal.
 static void storage_install_games(uint8_t drive_number, storage_progress_fn progress) {
     memlayout_module_t m;
     if (!kernel_multiboot_info ||
         !memlayout_find_module(kernel_multiboot_info, "mosgames", &m)) return;
     if (m.end <= m.start || m.end - m.start > 0xFFFFFFFFull) return;
-    char dir[16];
+    char dir[16], root[8];
     snprintf(dir, sizeof(dir), "%u:/programs", (unsigned)drive_number);
+    snprintf(root, sizeof(root), "%u:", (unsigned)drive_number);
     if (g_setup_apps && !g_setup_apps[0]) return;     // the installer picked none
     setup_say(progress, 92, "Installing apps");
     if (!format_install_package_only((const uint8_t*)(uintptr_t)m.start,
-                                     (uint32_t)(m.end - m.start), dir, g_setup_apps)) {
+                                     (uint32_t)(m.end - m.start), dir, g_setup_apps, root)) {
         serial_write_str("setup: games could not be installed\n");
     }
 }

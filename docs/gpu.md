@@ -770,7 +770,7 @@ everything back first (`finish`).
    top right corner of the screen with the copy engine and reads them
    back through BAR1. Then FGPU sends clears of surfaces in VRAM to the
    copy engine. Failure lines to look for: `RM error 0x..` (with the
-   object or control that failed), `no semaphore after 2000 ms` (with
+   object or control that failed), `no semaphore after 4000 ms` (with
    GP_GET/GP_PUT: GP_GET still 0 means the doorbell or the channel
    setup, GP_GET moved means the copy engine or its page tables),
    `channel error (RC)` and `GPU page fault` from GSP-RM. A failed job
@@ -887,7 +887,13 @@ everything back first (`finish`).
    After `ok`, FGPU puts new color surfaces, textures and buffers in VRAM
    and sends clears and draws to the 3D engine. `gpu nvidia` shows how
    many ran. A job that does not finish later switches the 3D path off
-   and rendering continues on the CPU.
+   and rendering continues on the CPU. "Does not finish" means that no
+   queued job completed for 4 s, or that GSP-RM reported an error on the
+   channel; a long queue of slow jobs is not an error (`nv_wait.h`).
+   Waits use the TSC clock, because the uptime counter stands still when
+   the boot CPU has interrupts off. When a program ends (that can be with
+   interrupts off), nothing waits for the card: what it leaves behind is
+   freed by the `fgpu-worker` process.
 
 5. **Step 5a** (video decoder): a channel on NVDEC with the decoder
    class (`NVC4B0_VIDEO_DECODER`); GSP-RM runs NVDEC's firmware itself,

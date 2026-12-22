@@ -89,6 +89,10 @@ typedef struct {
     // Optional. Starts what was recorded so far on the card without waiting (the end of a SUBMIT: the
     // card works while the program records its next pass).
     void (*kick)(void);
+    // Optional. Thread `pid` was killed in the middle of a call (it held the render lock if `rendering`):
+    // drop what it was recording and release what it held in the backend. Runs with interrupts off, so it
+    // must not wait for the card; finish() still brings the finished work back later.
+    void (*abandon)(uint64_t pid, bool rendering);
 
     // Optional. Copies rows of a surface or buffer in VRAM to system
     // memory faster than the CPU can read VRAM; false = read it directly.

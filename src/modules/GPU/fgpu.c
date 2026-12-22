@@ -565,7 +565,8 @@ typedef struct fgpu_ctx {
     volatile uint32_t jobs;             // queued or running command buffers
     volatile uint32_t async_triangles;  // drawn by async submits since the last WAIT
     volatile bool async_failed;         // an async command buffer was rejected
-    volatile bool dead;                 // the program ended; freed by ctx_gc()
+    volatile bool dead;                 // the program ended
+    volatile bool reap;                 // and its exit path is through with it: ctx_gc() frees it
     uint64_t pace_interval_ns;          // FGPU_PRESENT_PACED (0 = 60 Hz)
     uint64_t pace_last_ns;              // the last frame boundary
 } fgpu_ctx_t;
@@ -722,7 +723,9 @@ static void ctx_free_objects(fgpu_ctx_t* c) {
 // Frees `c` and what it owns if nobody holds its locks and nothing of it
 // is queued; true when done. Never sleeps (exit paths may have interrupts
 // off): lock attempts only.
-static bool ctx_try_release(fgpu_ctx_t* c) {
+// may_wait = false (exit paths, interrupts may be off): never waits for the card; false when that is needed.
+static bool ctx_try_release(fgpu_ctx_t* c, bool may_wait) {
+    if (!may_wait && g_hw && g_hw_pending) return false;
     if (__atomic_load_n(&c->jobs, __ATOMIC_SEQ_CST)) return false;
     if (!mutex_try(&c->lock)) return false;
     bool render = memops_need_render();
@@ -730,7 +733,14 @@ static bool ctx_try_release(fgpu_ctx_t* c) {
         mutex_unlock(&c->lock);
         return false;
     }
-    if (render) hw_sync();
+    if (render && g_hw && g_hw_pending) {
+        if (!may_wait) {        // another CPU queued work meanwhile
+            mutex_unlock(&g_render);
+            mutex_unlock(&c->lock);
+            return false;
+        }
+        hw_sync();
+    }
     ctx_free_objects(c);
     if (render) mutex_unlock(&g_render);
     uint64_t f = spinlock_acquire(&g_ctx_lock);
@@ -747,32 +757,41 @@ static bool ctx_try_release(fgpu_ctx_t* c) {
 // Frees contexts of ended programs that could not be freed at exit, and a
 // page flip left by a program that is gone. Runs at the start of SYS_GPU
 // calls and in the worker.
+static fgpu_mutex_t g_gc;               // one at a time: two would free the same context
 static void ctx_gc(void) {
-    if (!g_gc_pending) return;
+    if (!g_gc_pending || !mutex_try(&g_gc)) return;
     g_gc_pending = false;
     for (;;) {
         fgpu_ctx_t* dead = NULL;
         uint64_t f = spinlock_acquire(&g_ctx_lock);
-        for (fgpu_ctx_t* c = g_ctxs; c; c = c->next) if (c->dead) { dead = c; break; }
+        for (fgpu_ctx_t* c = g_ctxs; c; c = c->next) if (c->reap) { dead = c; break; }
         spinlock_release(&g_ctx_lock, f);
         if (!dead) break;
-        if (!ctx_try_release(dead)) { g_gc_pending = true; break; }
+        if (!ctx_try_release(dead, true)) { g_gc_pending = true; break; }
     }
     if (g_flipped_owner && !findProcessByPID(g_flipped_owner) && mutex_try(&g_render)) {
         release_flip_locked();
         mutex_unlock(&g_render);
     }
+    mutex_unlock(&g_gc);
 }
 
 // A thread or a whole program ends. Called on exit paths that may run with
-// interrupts off: nothing here sleeps.
+// interrupts off (the scheduler tick, a crash, SYS_EXIT): nothing here sleeps,
+// and nothing here waits for the card. A wait on the boot CPU would stop the
+// timer, and with it the system's clock: the hang watchdog panics after 5 s.
+// Whatever needs the card to be done is left to the worker (ctx_gc).
 void fgpu_process_exit(uint64_t pid) {
     if (!pid) return;
+    if (g_gc.locked && g_gc.holder == pid) {
+        g_gc_pending = true;
+        mutex_unlock(&g_gc);
+    }
     // A thread killed in the middle of a GPU call: its locks are released
     // and the draws it recorded are dropped, not drawn.
     if (g_render.locked && g_render.holder == pid) {
         if (g_pass) fgpu_pass_discard(g_pass);
-        hw_sync();
+        if (g_hw && g_hw->abandon) g_hw->abandon(pid, true);
         if (g_flipped_owner == pid) release_flip_locked();
         mutex_unlock(&g_render);
     } else if (g_flipped_owner == pid && mutex_try(&g_render)) {
@@ -818,9 +837,11 @@ void fgpu_process_exit(uint64_t pid) {
         drop = n;
     }
     waitq_wake(mine, 1, 0xFFFFFFFFu);
-    if (!ctx_try_release(mine)) {
+    if (!ctx_try_release(mine, false)) {
         // Busy (the worker is running one of its buffers, or another CPU
-        // holds the render lock): freed by the worker or the next GPU call.
+        // holds the render lock) or the card still works on something: freed
+        // by the worker or the next GPU call.
+        mine->reap = true;      // not ours any more
         g_gc_pending = true;
         if (g_worker_started) wake_worker();
     }
@@ -1838,6 +1859,11 @@ static bool worker_should_sleep(void* unused) {
     return !g_job_head && !g_gc_pending;
 }
 
+static bool no_job(void* unused) {
+    (void)unused;
+    return !g_job_head;
+}
+
 static fgpu_job_t* job_pop(void) {
     uint64_t f = spinlock_acquire(&g_job_lock);
     fgpu_job_t* j = g_job_head;
@@ -1857,7 +1883,9 @@ static void fgpu_worker(void) {
         ctx_gc();
         fgpu_job_t* j = job_pop();
         if (!j) {
-            waitq_wait(&g_job_head, 0, worker_should_sleep, NULL, 0);
+            // Something could not be freed yet (another thread draws): tried again soon, not in a loop.
+            if (g_gc_pending) waitq_wait(&g_job_head, 0, no_job, NULL, time_get_uptime_ms() + 5);
+            else waitq_wait(&g_job_head, 0, worker_should_sleep, NULL, 0);
             continue;
         }
         fgpu_ctx_t* c = j->ctx;
@@ -2000,6 +2028,8 @@ static uint64_t fgpu_syscall_checked(syscall_gpu_request_t* r) {
     }
     fgpu_ctx_t* c = ctx_find(group, true);
     if (!c) { result = SYS_ERR_NOMEM; goto out; }
+    // The worker frees what a program that ends leaves behind while the card is busy.
+    if (g_hw) start_worker();
 
     if (r->op == SYS_GPU_WAIT) { result = op_wait(c, r); goto out; }
     bool async = r->op == SYS_GPU_SUBMIT && r->version >= 3 && (r->flags & FGPU_SUBMIT_ASYNC);

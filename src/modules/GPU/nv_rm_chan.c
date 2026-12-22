@@ -2,6 +2,7 @@
 #include "x86_64/nv_gpu.h"
 #include "x86_64/nv_rm.h"
 #include "x86_64/nv_nvdec.h"
+#include "x86_64/nv_wait.h"
 #include "x86_64/gpucore.h"
 #include "x86_64/pmm.h"
 #include "x86_64/scheduler.h"
@@ -90,6 +91,7 @@ typedef struct {
     uint8_t* sys;                       // SYS_PAGES pages, identity-mapped
     uint8_t* mthdbuf;
     uint32_t gp_put, payload;
+    uint32_t kicked;                    // payload of the newest job the engine was told about
 } chan_t;
 
 typedef struct {
@@ -583,7 +585,7 @@ static uint64_t g_jobs_total[4];
 static int engine_of(chan_t* ch);
 
 static bool sem_reached(chan_t* ch, uint32_t payload) {
-    return (int32_t)(*semaphore(ch) - payload) >= 0;
+    return nv_wait_reached(*semaphore(ch), payload);
 }
 
 // Puts `words` words at GPU address va on the channel's GPFIFO and rings the doorbell.
@@ -598,24 +600,45 @@ static void kick(chan_t* ch, uint64_t va, uint32_t words) {
     wr(NV_USERMODE_BASE + NV_USERMODE_NOTIFY_CHANNEL_PENDING, ch->token);
 }
 
+// A job may take this long (each queued one: the limit starts again when one finishes).
+#define JOB_LIMIT_MS 4000u
+// With interrupts off this core takes no timer ticks, and the hang watchdog (lapic_timer.c) panics after 5 s
+// without them on the boot CPU. Nothing should wait here like that; if something does, it gives up sooner.
+#define JOB_LIMIT_NOIRQ_MS 1000u
+
+static bool irqs_on(void) {
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0" : "=r"(rflags));
+    return (rflags & (1ull << 9)) != 0;
+}
+
 // Until the channel's semaphore reaches payload (later payloads count: jobs finish in order).
-static bool wait_payload(chan_t* ch, uint32_t payload, uint32_t timeout_ms) {
-    uint64_t end = time_get_uptime_ms() + timeout_ms;
+static bool wait_payload(chan_t* ch, uint32_t payload) {
+    if (sem_reached(ch, payload)) return true;
+    uint32_t limit_ms = irqs_on() ? JOB_LIMIT_MS : JOB_LIMIT_NOIRQ_MS;
+    uint64_t start = clock_monotonic_ns();
+    nv_wait_t w;
+    nv_wait_start(&w, start, *semaphore(ch), limit_ms);
     // GSP-RM events only matter for a job that does not finish: a draw
     // takes microseconds, so the first look at the queue waits 5 ms.
-    uint64_t next_poll = time_get_uptime_ms() + 5;
+    uint64_t next_poll = start + 5000000ull;
     while (!sem_reached(ch, payload)) {
-        uint64_t now = time_get_uptime_ms();
-        if (now >= end) {
-            say("  %s: no semaphore after %u ms (got 0x%x, want 0x%x); GP_GET %u, GP_PUT %u\n", ch->name,
-                timeout_ms, *semaphore(ch), payload, vram_rd32(ch->userd + NV_USERD_GP_GET), ch->gp_put);
+        uint64_t now = clock_monotonic_ns();
+        bool fault = false;
+        if (now >= next_poll) {     // GSP-RM reports channel errors as events
+            nv_gsp_rm_poll(c.a);
+            next_poll = now + 20000000ull;
+            fault = nv_gsp_rm_channel_error(c.a, ch->chid);     // it never finishes: no point in waiting
+        }
+        if (fault || !nv_wait_more(&w, now, *semaphore(ch))) {
+            if (sem_reached(ch, payload)) break;
+            say("  %s: %s after %u ms%s (got 0x%x, want 0x%x); GP_GET %u, GP_PUT %u\n", ch->name,
+                fault ? "channel error" : "no semaphore", (unsigned)((now - start) / 1000000ull),
+                limit_ms == JOB_LIMIT_MS ? "" : " with interrupts off", *semaphore(ch), payload,
+                vram_rd32(ch->userd + NV_USERD_GP_GET), ch->gp_put);
             nv_gsp_rm_poll(c.a);
             if (ch == &g_gr) report_gr_trap();
             return false;
-        }
-        if (now >= next_poll) {     // GSP-RM reports channel errors as events
-            nv_gsp_rm_poll(c.a);
-            next_poll = now + 20;
         }
         __asm__ volatile("pause");
     }
@@ -624,11 +647,12 @@ static bool wait_payload(chan_t* ch, uint32_t payload, uint32_t timeout_ms) {
 
 static void async_seen_idle(void);
 
-static bool submit_and_wait(chan_t* ch, uint32_t words, uint32_t payload, uint32_t timeout_ms) {
+static bool submit_and_wait(chan_t* ch, uint32_t words, uint32_t payload) {
     uint64_t t0 = clock_monotonic_ns();
     if (ch == &g_gr) async_seen_idle();     // the engine's queued batches count up to here
     kick(ch, chan_va_sys(ch) + SYS_PUSH * 4096ull, words);
-    bool ok = wait_payload(ch, payload, timeout_ms);
+    ch->kicked = payload;
+    bool ok = wait_payload(ch, payload);
     int e = engine_of(ch);
     if (e >= 0) { g_busy_ns[e] += clock_monotonic_ns() - t0; g_jobs_total[e]++; }
     return ok;
@@ -642,7 +666,7 @@ static bool fill_locked(uint64_t vram_offset, uint32_t width, uint32_t height, u
     nv_push_ce_fill(&p, VA_VRAM + vram_offset, width, height, pitch_bytes, value, sem_va(&g_ce), payload);
     if (p.overflow) return false;
     wc_flush();                     // CPU writes to the surface land first
-    if (!submit_and_wait(&g_ce, p.count, payload, 2000)) {
+    if (!submit_and_wait(&g_ce, p.count, payload)) {
         // The channel is most likely stuck: stop offering work to it, so
         // FGPU goes back to the CPU instead of waiting on every clear.
         c.ready = false;
@@ -662,7 +686,7 @@ static bool clear3d_locked(uint64_t vram_offset, uint32_t width, uint32_t height
     nv_push_host_semaphore(&p, sem_va(&g_gr), payload);
     if (p.overflow) return false;
     wc_flush();
-    if (!submit_and_wait(&g_gr, p.count, payload, 2000)) {
+    if (!submit_and_wait(&g_gr, p.count, payload)) {
         c.gr_ready = false;
         say("  3D channel disabled after a failed job (%u done before)\n", c.clears3d);
         return false;
@@ -673,8 +697,32 @@ static bool clear3d_locked(uint64_t vram_offset, uint32_t width, uint32_t height
 
 static volatile int g_busy;      // one job at a time; others fall back to the CPU
 
-static bool lock(void) { return !__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE); }
-static void unlock(void) { __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE); }
+static volatile uint64_t g_busy_pid;    // the thread that runs it
+static volatile bool g_abandoned;       // it was killed: what it submitted may still run
+
+static bool lock(void) {
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) return false;
+    g_busy_pid = current_process ? current_process->pid : 0;
+    if (g_abandoned) {
+        // The pushbuffers and the staging memory are free again once that job is done.
+        g_abandoned = false;
+        if (c.ready && !wait_payload(&g_ce, g_ce.kicked)) c.ready = false;
+        if (c.gr_ready && !wait_payload(&g_gr, g_gr.kicked)) c.gr_ready = false;
+        if (c.dec_ready && !wait_payload(&g_dec, g_dec.kicked)) c.dec_ready = false;
+    }
+    return true;
+}
+
+static void unlock(void) {
+    g_busy_pid = 0;
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+}
+
+void nv_rm_job_abandon(uint64_t pid) {
+    if (!pid || !g_busy || g_busy_pid != pid) return;
+    g_abandoned = true;
+    unlock();
+}
 
 static bool rect_ok(uint64_t vram_offset, uint32_t width, uint32_t height, uint32_t pitch_bytes) {
     if (!width || !height || pitch_bytes < width * 4u) return false;
@@ -730,7 +778,7 @@ bool nv_rm_3d_submit(void) {
     bool ok = !g_job.overflow;
     if (ok) {
         wc_flush();
-        ok = submit_and_wait(&g_gr, g_job.count, payload, 2000);
+        ok = submit_and_wait(&g_gr, g_job.count, payload);
         if (!ok) {
             c.gr_ready = false;
             say("  3D channel disabled after a failed job (%u done before)\n", c.jobs3d);
@@ -789,7 +837,7 @@ uint32_t nv_rm_3d_submit_async(gpu_adapter_t* a, const uint32_t* words, uint32_t
     nv_bar1_keep_physical(a);
     uint32_t slot = g_async.next;
     // The batch that used this slot last must be done before it is written again.
-    if (g_async.fence[slot] && !wait_payload(&g_gr, g_async.fence[slot], 2000)) {
+    if (g_async.fence[slot] && !wait_payload(&g_gr, g_async.fence[slot])) {
         c.gr_ready = false;
         say("  3D channel disabled after a batch did not finish\n");
         unlock();
@@ -807,6 +855,7 @@ uint32_t nv_rm_3d_submit_async(gpu_adapter_t* a, const uint32_t* words, uint32_t
     async_seen_idle();
     if (!g_async.busy_since) g_async.busy_since = clock_monotonic_ns();
     kick(&g_gr, VA_VRAM + base, n + t.count);
+    g_gr.kicked = payload;
     g_async.fence[slot] = payload;
     g_async.last = payload;
     g_async.next = (slot + 1u) % ASYNC_SLOTS;
@@ -821,7 +870,7 @@ bool nv_rm_3d_done(uint32_t fence) { return !fence || sem_reached(&g_gr, fence);
 bool nv_rm_3d_wait(uint32_t fence) {
     if (!fence) return true;
     if (sem_reached(&g_gr, fence)) { async_seen_idle(); return true; }
-    if (!wait_payload(&g_gr, fence, 2000)) {
+    if (!wait_payload(&g_gr, fence)) {
         c.gr_ready = false;
         say("  3D channel disabled after a batch did not finish (%u done before)\n", c.jobs3d);
         return false;
@@ -862,7 +911,7 @@ static bool ce_bl_stage(gpu_adapter_t* a, uint64_t bl_off, uint32_t bl_width_byt
     if (to_cpu) nv_push_ce_copy_2d(&p, &bl, &lin, row_bytes, rows, sem_va(&g_ce), payload);
     else nv_push_ce_copy_2d(&p, &lin, &bl, row_bytes, rows, sem_va(&g_ce), payload);
     wc_flush();
-    bool ok = !p.overflow && submit_and_wait(&g_ce, p.count, payload, 2000);
+    bool ok = !p.overflow && submit_and_wait(&g_ce, p.count, payload);
     if (ok && to_cpu)
         for (uint32_t y = 0; y < rows; y++)
             memcpy((uint8_t*)cpu + (size_t)y * cpu_pitch, c.stage + (size_t)y * stage_pitch, row_bytes);
@@ -907,7 +956,7 @@ bool nv_rm_ce_read(gpu_adapter_t* a, uint64_t vram_offset, uint32_t row_bytes, u
     nv_push_ce_copy(&p, VA_VRAM + vram_offset, src_pitch, VA_STAGE, stage_pitch, row_bytes, rows,
                     sem_va(&g_ce), payload);
     wc_flush();
-    bool ok = !p.overflow && submit_and_wait(&g_ce, p.count, payload, 2000);
+    bool ok = !p.overflow && submit_and_wait(&g_ce, p.count, payload);
     if (ok) {
         for (uint32_t y = 0; y < rows; y++)
             memcpy((uint8_t*)dst + (size_t)y * dst_pitch, c.stage + (size_t)y * stage_pitch, row_bytes);
@@ -941,7 +990,7 @@ bool nv_rm_ce_copy_surface(gpu_adapter_t* a, uint64_t src_off, uint32_t src_pitc
     uint32_t payload = ++g_ce.payload;
     nv_push_ce_copy_2d(&p, &src, &dst, row_bytes, rows, sem_va(&g_ce), payload);
     wc_flush();
-    bool ok = !p.overflow && submit_and_wait(&g_ce, p.count, payload, 2000);
+    bool ok = !p.overflow && submit_and_wait(&g_ce, p.count, payload);
     if (!ok && !p.overflow) {
         c.ready = false;
         say("  copy engine channel disabled after a failed surface copy\n");
@@ -1179,7 +1228,7 @@ static bool make_nvdec(void) {
     nv_push_1(&p, NV_NVDEC_SUBCHANNEL, 0x0000, NV_CLASS_NVDEC_TURING);
     nv_push_host_semaphore(&p, sem_va(&g_dec), payload);
     while (!lock()) __asm__ volatile("pause");
-    bool ok = submit_and_wait(&g_dec, p.count, payload, 2000);
+    bool ok = submit_and_wait(&g_dec, p.count, payload);
     unlock();
     if (!ok) {
         say("  the first video decoder job did not finish\n");
@@ -1210,7 +1259,7 @@ bool nv_rm_dec_submit(void) {
     bool ok = !g_dec_job.overflow;
     if (ok) {
         wc_flush();
-        ok = submit_and_wait(&g_dec, g_dec_job.count, payload, 2000);
+        ok = submit_and_wait(&g_dec, g_dec_job.count, payload);
         if (!ok) {
             c.dec_ready = false;
             say("  video decoder channel disabled after a failed job (%u done before)\n", c.jobs_dec);

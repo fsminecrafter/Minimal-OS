@@ -222,6 +222,28 @@ static bool push_event(managed_window_t* window,
     return true;
 }
 
+// For an event the window must get: with the queue full, the oldest pointer
+// event makes room for it (or the oldest event, when there is none).
+static void push_event_always(managed_window_t* window,
+                              const syscall_window_event_t* event) {
+    if (push_event(window, event)) return;
+    uint32_t drop = 0;
+    for (uint32_t i = 0; i < window->event_count; i++) {
+        uint32_t type = window->events[(window->event_head + i) %
+                                       SYSCALL_WINDOW_MAX_EVENTS].type;
+        if (type == SYSCALL_WINDOW_EVENT_MOUSE ||
+            type == SYSCALL_WINDOW_EVENT_MOUSE_RELATIVE) {
+            drop = i;
+            break;
+        }
+    }
+    for (uint32_t i = drop; i + 1u < window->event_count; i++)
+        window->events[(window->event_head + i) % SYSCALL_WINDOW_MAX_EVENTS] =
+            window->events[(window->event_head + i + 1u) % SYSCALL_WINDOW_MAX_EVENTS];
+    window->event_count--;
+    push_event(window, event);
+}
+
 static bool dimensions_ok(uint32_t width, uint32_t height, size_t* bytes) {
     if (width < WINDOW_MIN_WIDTH || height < WINDOW_MIN_HEIGHT ||
         width > SYSCALL_GFX_MAX_DIMENSION ||
@@ -381,8 +403,10 @@ static uint64_t create_window(const syscall_window_request_t* request,
     return id;
 }
 
-static bool set_focus(managed_window_t* window) {
-    if (g_focused_window == window->info.id) return true;
+// Always works: a program that does not read its events (busy or frozen)
+// must not be able to keep the focus, and stay in front, that way.
+static void set_focus(managed_window_t* window) {
+    if (g_focused_window == window->info.id) return;
     managed_window_t* old = find_window(g_focused_window);
     syscall_window_event_t lost = {
         .type = SYSCALL_WINDOW_EVENT_FOCUS_LOST
@@ -390,17 +414,13 @@ static bool set_focus(managed_window_t* window) {
     syscall_window_event_t gained = {
         .type = SYSCALL_WINDOW_EVENT_FOCUS_GAINED
     };
-    if (old && old->event_count == SYSCALL_WINDOW_MAX_EVENTS) return false;
-    if (window->event_count == SYSCALL_WINDOW_MAX_EVENTS) return false;
-    if (old && !push_event(old, &lost)) return false;
-    if (!push_event(window, &gained)) {
-        if (old && old->event_count) old->event_count--;
-        return false;
+    if (old) {
+        push_event_always(old, &lost);
+        old->info.flags &= ~SYSCALL_WINDOW_FOCUSED;
     }
-    if (old) old->info.flags &= ~SYSCALL_WINDOW_FOCUSED;
+    push_event_always(window, &gained);
     window->info.flags |= SYSCALL_WINDOW_FOCUSED;
     g_focused_window = window->info.id;
-    return true;
 }
 
 uint64_t window_manager_syscall(const syscall_window_request_t* request,
@@ -505,10 +525,7 @@ uint64_t window_manager_syscall(const syscall_window_request_t* request,
             }
             if (is_manager) {
                 if (requested_flags & SYSCALL_WINDOW_FOCUSED) {
-                    if (!set_focus(window)) {
-                        result = SYS_ERR_BUSY;
-                        break;
-                    }
+                    set_focus(window);
                 } else if (g_focused_window == window->info.id) {
                     window->info.flags &= ~SYSCALL_WINDOW_FOCUSED;
                     g_focused_window = 0;

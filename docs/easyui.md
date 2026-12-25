@@ -1229,6 +1229,37 @@ Space or Escape closes it.
 | `title` | Heading, up to 63 bytes |
 | `text` | Message, up to 255 bytes, word-wrapped |
 
+## `easyui.alert`
+
+```c
+void easyui.alert(int kind, const char* title, const char* text);
+```
+
+`easyui.messagebox` with an icon that says what kind of message it is.
+Limits and keys are the same.
+
+| `kind` | Icon |
+| --- | --- |
+| `EASYUI_ALERT_MESSAGE` | Blue circle with an "i" |
+| `EASYUI_ALERT_WARNING` | Yellow triangle with an exclamation mark |
+| `EASYUI_ALERT_ERROR` | Red circle with a cross |
+| `EASYUI_ALERT_CRASH` | A window with a red cross |
+
+```c
+if (!save(path)) easyui.alert(EASYUI_ALERT_ERROR, "Could not save the file", path);
+```
+
+For a pop-up in a window of its own, also from a program without a window,
+see [Pop-ups](popup.md).
+
+## `easyui.drawalerticon`
+
+```c
+void easyui.drawalerticon(int kind, int x, int y, int size);
+```
+
+Draws the icon of an alert, `size` pixels square, from a canvas's `ONDRAW`.
+
 ## `easyui.pixels`
 
 ```c

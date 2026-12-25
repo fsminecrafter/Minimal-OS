@@ -1169,11 +1169,26 @@ typedef struct {
     const char* stdout_path;        // NULL: wherever the caller's output goes; else a
                                     // file (replaced) that receives the child's output
     const char* stderr_path;        // the same for stderr; may name the same file
-    uint64_t flags;                 // 0
+    uint64_t flags;                 // 0, or SYS_SPAWN_PIPE
     uint64_t stack_size;            // bytes of main stack; 0: the default (8 MiB).
                                     // Between 64 KiB and 1 GiB. Stack pages only
                                     // take memory once they are used.
 } syscall_spawn_t;
+
+// syscall_spawn_t.flags: stdout and stderr, where no file is given for them,
+// go into a pipe that the caller reads with SYS_SPAWN_READ (a terminal
+// showing what a program prints while it runs). Programs the child starts
+// write to the same pipe. A full pipe makes the writer wait; output written
+// after the caller waited for the child (or ended) is dropped.
+#define SYS_SPAWN_PIPE (1ull << 0)
+
+// SPAWN_READ: rdi = child pid, rsi = buffer, rdx = its size. Takes what a
+// child started with SYS_SPAWN_PIPE has printed. Never sleeps. Returns the
+// number of bytes; SYS_ERR_AGAIN when there is nothing now but the child
+// still runs; 0 once it has ended and everything was read (then SYS_WAIT
+// for it, which closes the pipe); SYS_ERR_NOTFOUND when there is no such
+// child or it has no pipe.
+#define SYS_SPAWN_READ 57
 
 // WAIT: rdi = child pid (SYS_WAIT_ANY for any child), rsi = flags, rdx =
 // syscall_wait_t* or NULL. Waits for that child to end and returns its pid;
@@ -1209,6 +1224,7 @@ typedef struct {
 #define SYS_TASK_END  2u
 #define SYS_TASK_GPU  3u    // rsi = syscall_gpu_stats_t*: the graphics card, for a Performance page
 #define SYS_TASK_CPU  4u    // rsi = syscall_cpu_stats_t*: the processor and what each core ran
+#define SYS_TASK_CRASHES 5u // rsi = syscall_crash_info_t*, rdx = max entries: programs that crashed
 
 #define SYS_TASK_FLAG_WINDOW_MANAGER 1u
 #define SYS_TASK_FLAG_CRASHED        2u
@@ -1227,6 +1243,26 @@ typedef struct {
     uint64_t age_ms;            // since it started
     uint64_t memory_bytes;      // committed user pages + SYS_HEAP memory
 } syscall_task_info_t;
+
+// SYS_TASK_CRASHES: the last programs ended by a CPU exception, newest first
+// (at most SYS_CRASH_HISTORY). Returns how many were written. `serial`
+// counts crashes since boot, so a desktop that remembers the highest one it
+// saw knows which are new.
+#define SYS_CRASH_HISTORY 8u
+#define SYS_CRASH_IN_PROGRAM 1u // `offset` is into the program's image (addr2line takes it)
+typedef struct {
+    uint64_t serial;            // 1 = the first crash since boot
+    uint64_t pid;
+    char name[64];              // what was started ("0:/programs/app.run")
+    uint32_t vector;            // the CPU exception: 0 divide error, 6 invalid opcode, 13
+                                // general protection, 14 page fault, ...
+    uint32_t flags;             // SYS_CRASH_*
+    uint64_t error_code;
+    uint64_t rip;
+    uint64_t offset;            // rip - image base, with SYS_CRASH_IN_PROGRAM
+    uint64_t fault_address;     // page faults: the address it used
+    uint64_t uptime_ms;         // when
+} syscall_crash_info_t;
 
 // SYS_TASK_GPU: the adapter driving the screen. Engine times are totals since boot: sample twice and divide
 // the difference by the time between (now_ns) for a usage percentage, as a task manager does for the CPU.

@@ -38,6 +38,13 @@ struct stdio_sink {
     volatile uint64_t holder_pid;  // who holds `busy`
     uint32_t used;
     uint8_t* buffer;
+    // A pipe (SYS_SPAWN_PIPE) instead of a file: `buffer` is a ring, `used`
+    // bytes from `head` on, taken by `reader` with SYS_SPAWN_READ. `closed`
+    // once nobody will read any more: writes are then dropped.
+    bool pipe;
+    volatile bool closed;
+    uint32_t head;
+    uint64_t reader;
     struct stdio_sink* next_orphan;
     char path[MINIMAFS_MAX_PATH];
 };
@@ -76,7 +83,7 @@ static void sink_unlock(stdio_sink_t* s) {
 
 // Caller holds the sink. Disk I/O.
 static void sink_flush_locked(stdio_sink_t* s) {
-    if (!s->used) return;
+    if (!s->used || s->pipe) return;
     if (!minimafs_append_file(s->path, s->buffer, s->used)) {
         serial_write_str("spawn: could not append program output to ");
         serial_write_str(s->path);
@@ -111,6 +118,18 @@ static stdio_sink_t* sink_create(const char* resolved, bool* created_new) {
     return s;
 }
 
+// A pipe to `reader`, the program that starts the writer.
+static stdio_sink_t* pipe_create(uint64_t reader) {
+    stdio_sink_t* s = (stdio_sink_t*)alloc(sizeof(stdio_sink_t));
+    if (!s) return NULL;
+    s->buffer = (uint8_t*)alloc_unzeroed(SINK_CAPACITY);
+    if (!s->buffer) { free_mem(s); return NULL; }
+    s->refs = 1;
+    s->pipe = true;
+    s->reader = reader;
+    return s;
+}
+
 static stdio_sink_t* sink_get(stdio_sink_t* s) {
     if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_SEQ_CST);
     return s;
@@ -130,7 +149,7 @@ void stdio_sink_put(stdio_sink_t* s) {
 static void sink_put_noio(stdio_sink_t* s) {
     if (!s) return;
     if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_SEQ_CST) != 0) return;
-    if (!s->used && !s->busy) { sink_free(s); return; }
+    if (s->pipe || (!s->used && !s->busy)) { sink_free(s); return; }
     uint64_t flags = spinlock_acquire(&g_orphan_lock);
     s->next_orphan = g_orphans;
     g_orphans = s;
@@ -153,6 +172,38 @@ static void sink_flush_orphans(void) {
     }
 }
 
+// Waits for the reader while the pipe is full. A reader that has ended or
+// closed the pipe never makes room: the output is dropped then.
+static void pipe_write(stdio_sink_t* s, const char* buf, uint64_t len) {
+    while (len) {
+        if (s->closed) return;
+        sink_lock(s);
+        uint32_t n = 0;
+        while (n < len && s->used < SINK_CAPACITY) {
+            uint32_t at = (s->head + s->used) % SINK_CAPACITY;
+            uint32_t room = SINK_CAPACITY - s->used;
+            uint32_t run = SINK_CAPACITY - at;      // up to the end of the ring ...
+            if (run > room) run = room;             // ... or to the oldest unread byte
+            if (run > len - n) run = (uint32_t)(len - n);
+            memcpy(s->buffer + at, buf + n, run);
+            s->used += run;
+            n += run;
+        }
+        sink_unlock(s);
+        buf += n;
+        len -= n;
+        if (len) {
+            if (pid_is_dead(s->reader)) { s->closed = true; return; }
+            sleep(2);
+        }
+    }
+}
+
+// Once the reader has waited for its child nobody reads the pipe again.
+static void pipe_close(stdio_sink_t* s, uint64_t reader) {
+    if (s && s->pipe && s->reader == reader) s->closed = true;
+}
+
 int proc_stdio_write(process_t* proc, int fd, const char* buf, uint64_t len) {
     process_t* owner = proc_mem_owner(proc);
     if (!owner || (fd != 1 && fd != 2)) return -1;
@@ -160,6 +211,7 @@ int proc_stdio_write(process_t* proc, int fd, const char* buf, uint64_t len) {
     if (!s) return -1;
     if (!len) return 1;
     if (!syscall_user_range_ok(buf, len, false)) return 0;
+    if (s->pipe) { pipe_write(s, buf, len); return 1; }
     sink_lock(s);
     while (len) {
         uint32_t room = SINK_CAPACITY - s->used;
@@ -340,6 +392,8 @@ static void sink_flush_now(stdio_sink_t* s);
 // Finishes a wait with a record taken from the table: the child's output
 // is on disk before the parent goes on.
 static uint64_t wait_finish(exit_record_t* r, syscall_wait_t* out) {
+    pipe_close(r->out, r->parent);
+    pipe_close(r->err, r->parent);
     sink_flush_now(r->out);
     if (r->err != r->out) sink_flush_now(r->err);
     stdio_sink_put(r->out);
@@ -375,6 +429,56 @@ uint64_t proc_wait_child(uint64_t pid, uint64_t flags, syscall_wait_t* out) {
         waitq_wait(&g_child_space, owner->pid, wait_should_sleep, &ctx,
                    time_get_uptime_ms() + 250);
     }
+}
+
+// The pipe of a child of `parent`, with a reference, or NULL; *ended is set
+// when the child will write no more.
+static stdio_sink_t* child_pipe(uint64_t parent, uint64_t pid, bool* ended) {
+    stdio_sink_t* found = NULL;
+    *ended = false;
+    uint64_t flags = scheduler_lock();
+    for (process_t* p = proc_list_head; p; p = p->next) {
+        if (p->pid != pid || p->mem_owner) continue;
+        if (p->parent_pid != parent) break;
+        stdio_sink_t* s = p->out_sink && p->out_sink->pipe ? p->out_sink : p->err_sink;
+        if (s && s->pipe && s->reader == parent) found = sink_get(s);
+        break;
+    }
+    scheduler_unlock(flags);
+    if (found) return found;
+    // Reaped (under the scheduler lock): the exit record has it now.
+    flags = spinlock_acquire(&g_exit_lock);
+    uint32_t i;
+    if (record_find_locked(parent, pid, &i)) {
+        stdio_sink_t* s = g_exits[i].out && g_exits[i].out->pipe ? g_exits[i].out : g_exits[i].err;
+        if (s && s->pipe && s->reader == parent) { found = sink_get(s); *ended = true; }
+    }
+    spinlock_release(&g_exit_lock, flags);
+    return found;
+}
+
+uint64_t proc_spawn_read(uint64_t pid, void* out, uint64_t size) {
+    process_t* owner = proc_mem_owner(current_process);
+    if (!owner || owner->privilege != PROC_PRIVILEGE_USER) return SYS_ERR_PERM;
+    if (!pid || !size || !syscall_user_range_ok(out, size, true)) return SYS_ERR_INVAL;
+    bool ended;
+    stdio_sink_t* s = child_pipe(owner->pid, pid, &ended);
+    if (!s) return SYS_ERR_NOTFOUND;
+    uint64_t got = 0;
+    sink_lock(s);
+    while (got < size && s->used) {
+        uint32_t run = SINK_CAPACITY - s->head;
+        if (run > s->used) run = s->used;
+        if (run > size - got) run = (uint32_t)(size - got);
+        memcpy((uint8_t*)out + got, s->buffer + s->head, run);
+        s->head = (s->head + run) % SINK_CAPACITY;
+        s->used -= run;
+        got += run;
+    }
+    sink_unlock(s);
+    stdio_sink_put(s);
+    if (got) return got;
+    return ended ? 0 : SYS_ERR_AGAIN;
 }
 
 void proc_spawn_wake_parent(uint64_t parent_pid) {
@@ -417,6 +521,8 @@ void proc_spawn_on_exit(process_t* proc) {
 
 // Caller holds g_exit_lock. No disk I/O.
 static void record_drop_locked(exit_record_t* r) {
+    pipe_close(r->out, r->parent);
+    pipe_close(r->err, r->parent);
     sink_put_noio(r->out);
     sink_put_noio(r->err);
     r->out = r->err = NULL;
@@ -580,7 +686,7 @@ uint64_t proc_spawn(const syscall_spawn_t* request) {
     syscall_spawn_t r;
     memset(&r, 0, sizeof(r));
     memcpy(&r, request, request_size);
-    if (r.flags) return SYS_ERR_INVAL;
+    if (r.flags & ~(uint64_t)SYS_SPAWN_PIPE) return SYS_ERR_INVAL;
 
     sink_flush_orphans();
 
@@ -654,6 +760,9 @@ uint64_t proc_spawn(const syscall_spawn_t* request) {
     if (r.stdout_path) {
         out_sink = sink_create(out_path, &out_created);
         if (!out_sink) { result = SYS_ERR_GENERIC; goto done; }
+    } else if (r.flags & SYS_SPAWN_PIPE) {
+        out_sink = pipe_create(owner->pid);
+        if (!out_sink) { result = SYS_ERR_NOMEM; goto done; }
     } else {
         out_sink = sink_get(owner->out_sink);
     }
@@ -664,6 +773,9 @@ uint64_t proc_spawn(const syscall_spawn_t* request) {
             err_sink = sink_create(err_path, &err_created);
             if (!err_sink) { result = SYS_ERR_GENERIC; goto done; }
         }
+    } else if (r.flags & SYS_SPAWN_PIPE) {
+        err_sink = out_sink->pipe ? sink_get(out_sink) : pipe_create(owner->pid);
+        if (!err_sink) { result = SYS_ERR_NOMEM; goto done; }
     } else {
         err_sink = sink_get(owner->err_sink);
     }

@@ -284,6 +284,9 @@ process_t* run_launch_ex(const run_launch_t* launch) {
             proc->user_stack_size = stack_size;
             started_pid = proc->pid;
             if (launch->out_pid) *launch->out_pid = started_pid;
+            // Before it runs: a program that ends at once is still reported.
+            if (launch->terminal_foreground) command_set_last_user_pid(started_pid);
+            if (launch->terminal_background) command_track_background(started_pid);
             proc_start(proc);       // from here it may run and be freed on another CPU
         }
     } else {
@@ -295,10 +298,12 @@ process_t* run_launch_ex(const run_launch_t* launch) {
     minimafs_close(source.file);
     if (!proc) return NULL;
 
-    if (launch->terminal_foreground) command_set_last_user_pid(started_pid);
-
     return proc;
 }
+
+static process_t* run_launch_program(const char* run_path, int extra_argc,
+                                     const char** extra_argv, bool foreground,
+                                     uint64_t* out_pid);
 
 process_t* run_launch_file(const char* run_path, int extra_argc, const char** extra_argv) {
     return run_launch_file_pid(run_path, extra_argc, extra_argv, NULL);
@@ -306,6 +311,12 @@ process_t* run_launch_file(const char* run_path, int extra_argc, const char** ex
 
 process_t* run_launch_file_pid(const char* run_path, int extra_argc, const char** extra_argv,
                                uint64_t* out_pid) {
+    return run_launch_program(run_path, extra_argc, extra_argv, true, out_pid);
+}
+
+static process_t* run_launch_program(const char* run_path, int extra_argc,
+                                     const char** extra_argv, bool foreground,
+                                     uint64_t* out_pid) {
     if (!run_path) return NULL;
     if (extra_argc < 0) extra_argc = 0;
     if ((uint32_t)extra_argc + 1u > ARGBLOCK_MAX_ARGS) return NULL;
@@ -322,7 +333,8 @@ process_t* run_launch_file_pid(const char* run_path, int extra_argc, const char*
     launch.path = run_path;
     launch.argc = (uint32_t)extra_argc + 1u;
     launch.argv = argv;
-    launch.terminal_foreground = true;
+    launch.terminal_foreground = foreground;
+    launch.terminal_background = !foreground;
     launch.out_pid = out_pid;
     process_t* proc = run_launch_ex(&launch);
     free_mem(argv);
@@ -330,8 +342,11 @@ process_t* run_launch_file_pid(const char* run_path, int extra_argc, const char*
 }
 
 void cmd_run(int argc, const char** argv) {
+    // "program args &": start it and give the prompt back at once.
+    bool background = argc > 1 && strcmp(argv[argc - 1], "&") == 0;
+    if (background) argc--;
     if (argc < 2) {
-        graphics_write_textr("Usage: run <path-to.run-file> [args...]\n");
+        graphics_write_textr("Usage: run <path-to.run-file> [args...] [&]\n");
         return;
     }
 
@@ -351,12 +366,21 @@ void cmd_run(int argc, const char** argv) {
     int extra_argc = argc - 2;
     const char** extra_argv = (extra_argc > 0) ? &argv[2] : NULL;
 
-    process_t* proc = run_launch_file(run_path, extra_argc, extra_argv);
+    uint64_t pid = 0;
+    process_t* proc = run_launch_program(run_path, extra_argc, extra_argv, !background, &pid);
     if (!proc) {
         graphics_write_textr("run: failed to load ");
         graphics_write_textr(run_path);
         graphics_write_textr("\n");
         return;
+    }
+
+    if (background) {
+        graphics_write_textr("[");
+        graphics_write_textr_udec(pid);
+        graphics_write_textr("] ");
+        graphics_write_textr(run_path);
+        graphics_write_textr(" started\n");
     }
 
     // Started quietly: the program's own output is what matters.

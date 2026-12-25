@@ -16,6 +16,7 @@ truth; these pages describe them as of SDK v1.1 and the kernel's
 | [Formatted output](output.md) | `stdio.h`, `iostream` | `printf` and `std::cout` |
 | [Windows](windows.md) | `window.h` | mosWM windows: create, draw, present, events |
 | [easyui widgets](easyui.md) | `easyui.h` | Buttons, sliders, text inputs, radio buttons, lists and more, in the MOSdesk theme |
+| [Pop-ups](popup.md) | `popup.h` | Message, warning, error and crash pop-ups in a window of their own; the automatic crash pop-up; which programs crashed |
 | [Text in your own pixels](font.md) | `font.h` | `draw_text` / `text_width`: smooth Inter text (bitmap fallback) in any pixel buffer |
 | [Graphics](graphics.md) | `graphics.h`, `x86_64/user_graphics.h` | Full-screen framebuffer: acquire, blit, present, primitives |
 | [Input](input.md) | `x86_64/user_syscalls.h`, `user_mouse.h`, `user_usb.h` | Raw keyboard and mouse events for full-screen programs |

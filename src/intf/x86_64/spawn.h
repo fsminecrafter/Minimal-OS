@@ -13,13 +13,15 @@
 #include "x86_64/proc.h"
 #include "x86_64/syscall.h"
 
-// Output of one or more programs going into a file. Buffered in the kernel
-// and appended to the file in chunks and when a writer exits.
+// Output of one or more programs going into a file (buffered in the kernel and
+// appended to the file in chunks and when a writer exits), or into a pipe
+// that the program which started them reads (SYS_SPAWN_PIPE).
 typedef struct stdio_sink stdio_sink_t;
 
 // ---- syscalls ----
 uint64_t proc_spawn(const syscall_spawn_t* request);
 uint64_t proc_wait_child(uint64_t pid, uint64_t flags, syscall_wait_t* out);
+uint64_t proc_spawn_read(uint64_t pid, void* out, uint64_t size);
 uint64_t proc_chdir(const char* path);
 uint64_t proc_getcwd(char* out, uint64_t capacity);
 

@@ -55,6 +55,7 @@ typedef struct {
     uint64_t parent_pid;          // 0 = the calling process
     bool wait_record;             // its parent may SYS_WAIT for it
     bool terminal_foreground;     // the terminal treats it as the program it runs
+    bool terminal_background;     // started there with `&`: only its failure is reported
     uint64_t stack_size;          // main stack bytes; 0 = the default (8 MiB)
     // Receives the new program's pid before it starts. Use this, not the
     // returned pointer: the program may run, end and be freed on another CPU

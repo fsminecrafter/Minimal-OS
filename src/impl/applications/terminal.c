@@ -361,6 +361,16 @@ void terminal_process_command(const char* cmd) {
     g_command_running = true;
     g_prompt_waiting = true;
 
+    // "program&" means "program &".
+    char spaced[INPUT_BUFFER_SIZE + 2];
+    size_t length = strlen(cmd);
+    while (length && cmd[length - 1] == ' ') length--;
+    if (length > 1 && cmd[length - 1] == '&' && length < INPUT_BUFFER_SIZE) {
+        memcpy(spaced, cmd, length - 1);
+        strcpy(spaced + length - 1, " &");
+        cmd = spaced;
+    }
+
     uint64_t pid = command_execute_async(cmd);
     if (pid == 0) {
         /*

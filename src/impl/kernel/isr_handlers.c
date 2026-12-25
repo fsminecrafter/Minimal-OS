@@ -20,6 +20,10 @@ uint32_t isr_user_crash_count(void) {
     return g_crash_total < ISR_CRASH_HISTORY ? g_crash_total : ISR_CRASH_HISTORY;
 }
 
+uint32_t isr_user_crash_total(void) {
+    return __atomic_load_n(&g_crash_total, __ATOMIC_ACQUIRE);
+}
+
 const user_crash_info_t* isr_user_crash_get(uint32_t index) {
     if (index >= isr_user_crash_count()) return NULL;
     return &g_crash_history[(g_crash_total - 1 - index) % ISR_CRASH_HISTORY];
@@ -140,7 +144,7 @@ void isr_generic_handler(uint64_t vector, uint64_t error_code,
         g_last_crash.name[sizeof(g_last_crash.name) - 1] = 0;
         g_last_crash.uptime_ms = time_get_uptime_ms();
         g_crash_history[g_crash_total % ISR_CRASH_HISTORY] = g_last_crash;
-        g_crash_total++;
+        __atomic_store_n(&g_crash_total, g_crash_total + 1u, __ATOMIC_RELEASE);
         serial_write_str("  Image base: 0x");
         serial_write_hex(current_process->user_image_address);
         serial_write_str("\n");

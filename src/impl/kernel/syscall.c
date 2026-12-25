@@ -39,6 +39,7 @@
 #include "input.h"
 #include "x86_64/window_manager.h"
 #include "x86_64/spawn.h"
+#include "x86_64/isr_crash.h"
 #include "x86_64/uvm.h"
 #include "x86_64/waitq.h"
 #include "x86_64/clock.h"
@@ -981,6 +982,38 @@ static uint64_t sys_task_cpu(syscall_cpu_stats_t* out) {
     return SYS_SUCCESS;
 }
 
+static uint64_t sys_task_crashes(syscall_crash_info_t* out, uint32_t max) {
+    if (max > SYS_CRASH_HISTORY) max = SYS_CRASH_HISTORY;
+    if (max && !user_range_ok(out, (uint64_t)max * sizeof(*out), true)) return SYS_ERR_INVAL;
+    uint32_t total = isr_user_crash_total();
+    uint32_t count = isr_user_crash_count();
+    if (count > max) count = max;
+    for (uint32_t i = 0; i < count; i++) {
+        const user_crash_info_t* c = isr_user_crash_get(i);
+        if (!c) return i;
+        syscall_crash_info_t e;
+        memset(&e, 0, sizeof(e));
+        e.serial = total - i;
+        e.pid = c->pid;
+        // Without what the kernel appends ("@<address> [pid=..]", "#thread").
+        for (uint32_t k = 0; k + 1 < sizeof(e.name); k++) {
+            if (!c->name[k] || c->name[k] == '@' || c->name[k] == '#') break;
+            e.name[k] = c->name[k];
+        }
+        e.vector = c->vector;
+        e.error_code = c->error_code;
+        e.rip = c->rip;
+        if (c->rip >= c->image_base && c->rip - c->image_base < c->image_size) {
+            e.flags |= SYS_CRASH_IN_PROGRAM;
+            e.offset = c->rip - c->image_base;
+        }
+        e.fault_address = c->fault_address;
+        e.uptime_ms = c->uptime_ms;
+        out[i] = e;
+    }
+    return count;
+}
+
 static uint64_t sys_task_end(uint64_t pid) {
     process_t* self = current_process;
     process_t* proc = NULL;
@@ -1631,6 +1664,10 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
         case SYS_SPAWN:
             regs->rax = proc_spawn((const syscall_spawn_t*)regs->rdi);
             return;
+        case SYS_SPAWN_READ:
+            regs->rax = proc_spawn_read(regs->rdi, (void*)regs->rsi, regs->rdx);
+            break;
+
         case SYS_WAIT:
             regs->rax = proc_wait_child(regs->rdi, regs->rsi, (syscall_wait_t*)regs->rdx);
             return;
@@ -2002,6 +2039,8 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
                     regs->rax = SYS_SUCCESS;
                 }
             }
+            else if (regs->rdi == SYS_TASK_CRASHES)
+                regs->rax = sys_task_crashes((syscall_crash_info_t*)regs->rsi, (uint32_t)regs->rdx);
             else if (regs->rdi == SYS_TASK_CPU)
                 regs->rax = sys_task_cpu((syscall_cpu_stats_t*)regs->rsi);
             else

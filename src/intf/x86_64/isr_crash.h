@@ -24,3 +24,5 @@ const user_crash_info_t* isr_last_user_crash(void);
 #define ISR_CRASH_HISTORY 8
 uint32_t isr_user_crash_count(void);
 const user_crash_info_t* isr_user_crash_get(uint32_t index);
+// Crashes since boot, also the ones no longer in the history.
+uint32_t isr_user_crash_total(void);

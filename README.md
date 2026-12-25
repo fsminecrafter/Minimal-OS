@@ -97,7 +97,7 @@ itself.
 
 #### Keyboard and programs
 * ```kbrlayout``` [set | get | list] Manages keyboard layouts.
-* ```run``` [File] Runs a `.run` executable.
+* ```run``` [File] [Arguments] [&] Runs a `.run` executable. Its output is shown in the terminal and Ctrl+C cancels it. With `&` at the end it is only started, and the terminal is free for the next command. A program in `0:/programs` also runs by its name alone (`os0test &`).
 * ```services``` Lists registered services.
 
 #### Adding a service

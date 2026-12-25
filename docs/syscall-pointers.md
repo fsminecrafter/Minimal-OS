@@ -50,6 +50,8 @@ after the checks.
 | SYS_EXEC | `path`; `argv[argc]` (argc <= 16); each argv string | read | NUL / `argc` | yes | yes; argv pointer array copied once |
 | SYS_SPAWN | request; `path`, `argv[]` + strings, `envp[]` + strings, `cwd`, `stdout_path`, `stderr_path` | read | NUL / `argc` | yes (copied into the kernel) | unchanged |
 | SYS_WAIT | `out` | write | `sizeof(syscall_wait_t)` | yes | yes |
+| SYS_SPAWN_READ | `buf` | write | bytes in the pipe (`<= size`) | yes | yes |
+| SYS_TASK CRASHES | `out` | write | entries written (`<= max_entries`, `<= SYS_CRASH_HISTORY`) | yes | yes |
 | SYS_VM map | request | read | `sizeof` | yes | yes (copy) |
 | SYS_VM unmap/protect/decommit | address range | - | `len` | by uvm itself (not dereferenced) | unchanged |
 | SYS_THREAD create / create_ex | request (entry, stack, exit futex are checked in `proc_create_thread_ex`) | read | `sizeof` | yes | yes (copy) |

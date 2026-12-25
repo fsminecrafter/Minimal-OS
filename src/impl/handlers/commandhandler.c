@@ -455,6 +455,14 @@ uint64_t command_execute_async(const char* input) {
         return 0;
     }
 
+    // "&" is for programs (cmd_run() handles it): built-in commands always
+    // run one at a time.
+    if (argc > 1 && strcmp(g_launch_ctx.argv[argc - 1], "&") == 0 &&
+        strcmp(g_launch_ctx.argv[0], "run") != 0) {
+        g_launch_ctx.argv[--argc] = NULL;
+        graphics_write_textr("(only programs can run in the background)\n");
+    }
+
     g_launch_ctx.func  = func;
     g_launch_ctx.argc  = argc;
     g_launch_ctx.valid = true;
@@ -514,10 +522,39 @@ static void print_crash_details(uint64_t pid) {
     graphics_write_textr("\n");
 }
 
+// Programs started with `&` that have not ended yet; 0 = free. When it is
+// full the oldest is simply no longer reported.
+#define COMMAND_MAX_BACKGROUND 16
+static volatile uint64_t g_background_pids[COMMAND_MAX_BACKGROUND];
+static volatile uint32_t g_background_next;
+
+void command_track_background(uint64_t pid) {
+    if (!pid) return;
+    uint32_t slot = COMMAND_MAX_BACKGROUND;
+    for (uint32_t i = 0; i < COMMAND_MAX_BACKGROUND; i++)
+        if (!g_background_pids[i]) { slot = i; break; }
+    if (slot == COMMAND_MAX_BACKGROUND) slot = g_background_next++ % COMMAND_MAX_BACKGROUND;
+    g_background_pids[slot] = pid;
+}
+
+static bool command_forget_background(uint64_t pid) {
+    for (uint32_t i = 0; i < COMMAND_MAX_BACKGROUND; i++)
+        if (__sync_bool_compare_and_swap(&g_background_pids[i], pid, 0)) return true;
+    return false;
+}
+
 void command_user_process_exited(uint64_t pid, uint8_t exit_code,
                                  bool crashed, uint8_t crash_vector) {
-    if (pid == 0 || g_last_user_pid != pid) return;
-    g_last_user_pid = 0;
+    if (pid == 0) return;
+    if (g_last_user_pid == pid) {
+        g_last_user_pid = 0;
+    } else {
+        if (!command_forget_background(pid)) return;
+        if (!crashed && exit_code == 0) return;
+        graphics_write_textr("\n[");
+        graphics_write_textr_udec(pid);
+        graphics_write_textr("] ");
+    }
 
     if (crashed) {
         graphics_write_textr("Program crashed! Code ");

@@ -72,6 +72,9 @@ void command_poll_running(void);
 void command_kill_running(void);
 
 void command_set_last_user_pid(uint64_t pid);
+// A program started with `&`: its crash or failure is reported in the
+// terminal, which does not wait for it.
+void command_track_background(uint64_t pid);
 void command_user_process_exited(uint64_t pid, uint8_t exit_code,
                                  bool crashed, uint8_t crash_vector);
 void command_kill_last_user_program(void);

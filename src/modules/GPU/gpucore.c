@@ -222,26 +222,45 @@ void gpu_core_init(void) {
         g_adapter_count++;
     }
     if (g_adapter_count == 0) serial_write_str("gpu: no display adapter found\n");
-    gpu_core_place_backbuffer();
     fgpu_backend_select();
 }
 
-/* Kernel back buffer in VRAM */
+/* Modes */
 
-extern bool graphics_use_backbuffer_memory(uint32_t* memory, size_t bytes);
+extern bool graphics_switch_mode(gpu_adapter_t* a, uint32_t w, uint32_t h);
 
-bool gpu_core_place_backbuffer(void) {
-    gpu_adapter_t* a = gpu_primary_adapter();
+bool gpu_core_set_mode(gpu_adapter_t* a, uint32_t w, uint32_t h) {
     gpu_device_t* screen = getSystemGPU();
-    if (!a || !screen || !(a->caps & GPU_CAP_VRAM_FAST_READ) ||
-        !(a->caps & GPU_CAP_VRAM_HEAP)) return false;
-    uint64_t bytes = (uint64_t)screen->width * screen->height * 4;
-    uint64_t off = gpu_vram_alloc(a, bytes, 4096, 0);
-    if (off == GPU_VRAM_INVALID) return false;
-    if (!graphics_use_backbuffer_memory((uint32_t*)gpu_vram_ptr(a, off), (size_t)bytes)) {
-        gpu_vram_free(a, off);
-        return false;
+    const uint64_t bytes = (uint64_t)w * h * 4u;
+    if (!a || !a->set_mode || !a->aperture || !screen || !w || !h || bytes > a->aperture_size) return false;
+
+    const uint32_t index = (uint32_t)(a - g_adapters);
+    bool free_there = true;
+    uint64_t flags = spinlock_acquire(&g_vram_lock);
+    for (int i = 0; i < GPU_VRAM_MAX_BLOCKS; i++)
+        if (g_blocks[i].used && g_blocks[i].adapter == index && g_blocks[i].offset < bytes) free_there = false;
+    if (free_there && a->heap_end) {
+        a->heap_start = (bytes + 0xFFFFF) & ~0xFFFFFull;        // nobody allocates in the new picture
+        if (a->heap_start > a->heap_end) a->heap_start = a->heap_end;
     }
-    serial_write_str("gpu: screen back buffer now lives in VRAM\n");
-    return true;
+    spinlock_release(&g_vram_lock, flags);
+
+    const uint32_t old_w = screen->width, old_h = screen->height;
+    bool ok = free_there && graphics_switch_mode(a, w, h);
+    if (ok) {
+        a->scanout_in_vram = true;
+        a->scanout_offset = 0;
+        a->scanout_size = bytes;
+        a->scanout_pitch = w * 4u;
+        a->caps |= GPU_CAP_SCANOUT;
+        serial_write_str("gpu: resolution ");
+        serial_write_dec(old_w); serial_write_str("x"); serial_write_dec(old_h);
+        serial_write_str(" -> ");
+        serial_write_dec(w); serial_write_str("x"); serial_write_dec(h);
+        serial_write_str("\n");
+    } else {
+        serial_write_str(free_there ? "gpu: the adapter refused the resolution\n"
+                                    : "gpu: a program uses the video memory the resolution needs\n");
+    }
+    return ok;
 }

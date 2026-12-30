@@ -1373,6 +1373,64 @@ typedef struct {
     uint32_t flags;            // SYS_VM_MAP_*
 } syscall_vm_map_t;
 
+// SYS_DISPLAY: the displays and their modes. Reading is open to every
+// program; only the one that owns the screen (mosWM) may set a mode.
+// Displays are numbered from 0; `count` of them exist (one for now).
+//   SYS_DISPLAY_COUNT: how many displays there are.
+//   SYS_DISPLAY_INFO:  rsi = display, rdx = syscall_display_info_t* (its
+//                      `size` set). SYS_SUCCESS or an error.
+//   SYS_DISPLAY_MODES: rsi = display, rdx = syscall_display_mode_t*, r10 =
+//                      room. Returns how many were written, the biggest
+//                      first. Without SYS_DISPLAY_CAN_SWITCH these are the
+//                      usual sizes: which of them the screen takes shows
+//                      only after the restart.
+//   SYS_DISPLAY_SET:   rsi = display, rdx = const syscall_display_mode_t*
+//                      (0 x 0 = the screen's own resolution), r10 =
+//                      SYS_DISPLAY_SET_* bits.
+#define SYS_DISPLAY 58
+#define SYS_DISPLAY_COUNT 1u
+#define SYS_DISPLAY_INFO  2u
+#define SYS_DISPLAY_MODES 3u
+#define SYS_DISPLAY_SET   4u
+
+#define SYS_DISPLAY_SET_NOW   (1u << 0)  // switch now (SYS_DISPLAY_CAN_SWITCH); the window
+                                         // manager then reads SYS_GRAPHICS_INFO again
+#define SYS_DISPLAY_SET_SAVE  (1u << 1)  // keep it for the next starts (SYS_DISPLAY_CAN_SAVE)
+#define SYS_DISPLAY_SET_TRIAL (1u << 2)  // with SAVE: only for the next start, unless that one
+                                         // saves it again (SYS_DISPLAY_ON_TRIAL)
+
+#define SYS_DISPLAY_CAN_SWITCH (1u << 0)
+#define SYS_DISPLAY_CAN_SAVE   (1u << 1)
+#define SYS_DISPLAY_ON_TRIAL   (1u << 2)  // this start tries wanted_width x wanted_height: ask
+                                          // the user, and SAVE it if they want to keep it
+
+#define SYS_DISPLAY_MODE_CURRENT   (1u << 0)
+#define SYS_DISPLAY_MODE_PREFERRED (1u << 1)  // the screen's own, as far as it is known
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_mhz;      // thousandths of a hertz, 0 = not known
+    uint32_t flags;            // SYS_DISPLAY_MODE_*
+} syscall_display_mode_t;
+
+typedef struct {
+    uint32_t size;             // sizeof(syscall_display_info_t)
+    uint32_t flags;            // SYS_DISPLAY_CAN_* | SYS_DISPLAY_ON_TRIAL
+    uint32_t width;            // now
+    uint32_t height;
+    uint32_t refresh_mhz;      // 0 = not known
+    uint32_t saved_width;      // for the next starts, 0 = the screen's own
+    uint32_t saved_height;
+    uint32_t wanted_width;     // ON_TRIAL: what this start asked for (compare with width)
+    uint32_t wanted_height;
+    int32_t  x;                // where it is on the desktop (0, 0 with one display)
+    int32_t  y;
+    uint32_t reserved[5];
+    char     name[32];         // the screen's name, "" = not known
+    char     adapter[64];      // the graphics card
+} syscall_display_info_t;
+
 // The environment: a program's entry point gets it as its third argument
 // (RDI = argc, RSI = argv, RDX = envp), a NULL-terminated array of
 // "NAME=value" strings at the bottom of its stack. The SDK's crt0 keeps it

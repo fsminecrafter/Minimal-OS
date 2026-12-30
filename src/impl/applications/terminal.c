@@ -1,3 +1,4 @@
+#include "x86_64/display.h"
 #include "x86_64/bootanim.h"
 #include "graphics.h"
 #include "prochandler.h"
@@ -572,7 +573,7 @@ void terminal_program_entry(void) {
                 vgaterm_print_success("Disk mounted\n");
                 // Every other MinimaFS volume becomes 1:, 2:, ...
                 storage_automount_others();
-                systeminfo_load_saved_resolution();
+                display_apply_saved();
                 bootanim_apply_setting();       // BootupAnim=false ends it here
                 // The NVIDIA bring-up, when it worked before (before the desktop, so FarcadeGL finds the card).
                 gpu_nvidia_autoboot();

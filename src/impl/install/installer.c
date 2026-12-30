@@ -1,4 +1,7 @@
 #include "x86_64/installer.h"
+#include "x86_64/bootcfg.h"
+#include "x86_64/gpu.h"
+#include "prochandler.h"
 #include "x86_64/blockdev.h"
 #include "x86_64/partition.h"
 #include "x86_64/fat32.h"
@@ -14,6 +17,7 @@
 
 #define ESP_BYTES       (256ULL * 1024 * 1024)   // kernel (tens of MiB with MOSdesk) + GRUB
 #define BIOS_BOOT_BYTES (1024ULL * 1024)
+#define CFG_SIZE        4096u                      // GRUB.CFG
 #define MIN_SYSTEM_BYTES (64ULL * 1024 * 1024)
 
 /* GRUB i386-pc boot sector layout (grub/i386/pc/boot.h). */
@@ -257,47 +261,45 @@ static bool write_boot_partition(blockdev_t* esp, const char* root_id,
     uint32_t pkg_size;
     payload_module(&pkg, &pkg_size);
 
-    char* cfg = (char*)alloc(2048);
+    char* cfg = (char*)alloc(CFG_SIZE);
     if (!cfg) {
         payload_release(&kernel);
         if (have_efi) payload_release(&efi);
         fail(err, err_size, "out of memory");
         return false;
     }
-    snprintf(cfg, 2048,
+    // The display lines first: Settings > Display changes them in place (bootcfg.h).
+    const gpu_device_t* screen = getSystemGPU();
+    char display[160];
+    if (!bootcfg_lines(display, sizeof(display), 0, 0, screen ? screen->width : 0, screen ? screen->height : 0))
+        display[0] = '\0';
+    static const char* const entries[][2] = {
+        { "Minimal-OS", "root=%s" },
+        { "Minimal-OS (Debug)", "root=%s --debug" },
+        { "Minimal-OS (No Disk)", "no-disk" },
+        { "Minimal-OS (RamFS)", "ramfs" },
+    };
+    size_t at = (size_t)snprintf(cfg, CFG_SIZE,
              "# Written by the Minimal-OS installer.\n"
              "set timeout=3\n"
              "set default=0\n"
-             "insmod all_video\n"
+             "%s"
+             "source ${prefix}/theme/mos.cfg\n", display);
+    for (uint32_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        char args[64];
+        snprintf(args, sizeof(args), entries[i][1], root_id);
+        const bool logo = i != 1;                       // the debug entry shows its text
+        at += (size_t)snprintf(cfg + at, CFG_SIZE - at,
              "\n"
-             "menuentry \"Minimal-OS\" {\n"
-             "\tmultiboot2 /boot/kernel.bin root=%s\n"
+             "menuentry \"%s\" {\n"
+             "%s"
+             "\tmultiboot2 /boot/kernel.bin%s %s\n"
              "\tmodule2 /boot/kernel.bin moskernel\n"
              "\tmodule2 /boot/mosinst.mpk mosinst\n"
-             "\tboot\n"
-             "}\n"
-             "\n"
-             "menuentry \"Minimal-OS (Debug)\" {\n"
-             "\tmultiboot2 /boot/kernel.bin root=%s --debug\n"
-             "\tmodule2 /boot/kernel.bin moskernel\n"
-             "\tmodule2 /boot/mosinst.mpk mosinst\n"
-             "\tboot\n"
-             "}\n"
-             "\n"
-             "menuentry \"Minimal-OS (No Disk)\" {\n"
-             "\tmultiboot2 /boot/kernel.bin no-disk\n"
-             "\tmodule2 /boot/kernel.bin moskernel\n"
-             "\tmodule2 /boot/mosinst.mpk mosinst\n"
-             "\tboot\n"
-             "}\n"
-             "\n"
-             "menuentry \"Minimal-OS (RamFS)\" {\n"
-             "\tmultiboot2 /boot/kernel.bin ramfs\n"
-             "\tmodule2 /boot/kernel.bin moskernel\n"
-             "\tmodule2 /boot/mosinst.mpk mosinst\n"
-             "\tboot\n"
+             "\t%s\n"
              "}\n",
-             root_id, root_id);
+             entries[i][0], logo ? "\tmos_logo\n" : "", logo ? " ${moskeep}" : "", args, logo ? "mos_boot" : "boot");
+    }
 
     bool ok = false;
     fat32_builder_t* fs = fat32_create(esp, "MOSBOOT", (uint32_t)random_u64());
@@ -312,6 +314,20 @@ static bool write_boot_partition(blockdev_t* esp, const char* root_id,
         if (ok) ok = fat32_add_file(fs, boot, "KERNEL.BIN", kernel.data, kernel.size);
         if (ok) ok = fat32_add_file(fs, boot, "MOSINST.MPK", pkg, pkg_size);
         if (ok) ok = fat32_add_file(fs, grub, "GRUB.CFG", cfg, (uint32_t)strlen(cfg));
+        // The menu's look. Without it GRUB shows its plain text menu.
+        static const char* const theme[][2] = {
+            { "theme.txt", "THEME.TXT" }, { "mos.cfg", "MOS.CFG" }, { "sans18.pf2", "SANS18.PF2" },
+            { "mono13.pf2", "MONO13.PF2" },
+            { "black_c.png", "BLACK_C.PNG" }, { "logo.png", "LOGO.PNG" }, { "l169.png", "L169.PNG" },
+            { "l1610.png", "L1610.PNG" }, { "l32.png", "L32.PNG" }, { "l43.png", "L43.PNG" }, { "l219.png", "L219.PNG" },
+        };
+        uint32_t theme_dir = ok ? fat32_mkdir(fs, grub, "THEME") : 0;
+        for (uint32_t i = 0; theme_dir && ok && i < sizeof(theme) / sizeof(theme[0]); i++) {
+            payload_file_t f;
+            if (!payload_get(theme[i][0], &f)) continue;
+            ok = fat32_add_file(fs, theme_dir, theme[i][1], f.data, f.size);
+            payload_release(&f);
+        }
         ok = fat32_finish(fs) && ok;
     }
     free_mem(cfg);

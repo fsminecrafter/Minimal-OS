@@ -1,4 +1,5 @@
 #include "x86_64/hyperv.h"
+#include "x86_64/display.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include "string.h"
@@ -141,125 +142,6 @@ static void print_pci_location(const pci_device_t* dev) {
     info_number(dev->device);
     info_text(".");
     info_number(dev->function);
-}
-
-static const char* find_system_conf(void) {
-    static const char* paths[] = {
-        "0:/etc/System.conf",
-        "0:/etc/system.conf",
-        "1:/etc/System.conf",
-        "1:/etc/system.conf"
-    };
-    for (uint32_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        minimafs_file_handle_t* file = minimafs_open(paths[i], true);
-        if (file) {
-            minimafs_close(file);
-            return paths[i];
-        }
-    }
-    return NULL;
-}
-
-static bool write_fixed_config_value(const char* path, const char* key, uint32_t value) {
-    minimafs_file_handle_t* file = minimafs_open(path, false);
-    if (!file) return false;
-
-    char value_text[6];
-    value_text[0] = '0' + (value / 10000) % 10;
-    value_text[1] = '0' + (value / 1000) % 10;
-    value_text[2] = '0' + (value / 100) % 10;
-    value_text[3] = '0' + (value / 10) % 10;
-    value_text[4] = '0' + value % 10;
-    value_text[5] = '\0';
-
-    int32_t offset = findinfile(key, path);
-    if (offset >= 0) {
-        minimafs_seek(file, (uint32_t)offset + strlen(key) + 1);
-        bool ok = minimafs_write(file, value_text, 5) == 5;
-        minimafs_close(file);
-        return ok;
-    }
-
-    if (file->data_size > 0 && file->data[file->data_size - 1] != '\n') {
-        if (minimafs_seek(file, file->data_size) && minimafs_write(file, "\n", 1) != 1) {
-            minimafs_close(file);
-            return false;
-        }
-    } else {
-        minimafs_seek(file, file->data_size);
-    }
-
-    char line[32];
-    int length = snprintf(line, sizeof(line), "%s=%s\n", key, value_text);
-    bool ok = length > 0 && minimafs_write(file, line, (uint32_t)length) == (uint32_t)length;
-    minimafs_close(file);
-    return ok;
-}
-
-static bool read_config_dimension(const char* path, const char* key, uint32_t* value) {
-    char text[16];
-    if (!minimafs_get_config_value(key, path, text, sizeof(text))) return false;
-    uint32_t parsed = 0;
-    for (const char* p = text; *p >= '0' && *p <= '9'; p++) {
-        parsed = parsed * 10 + (uint32_t)(*p - '0');
-    }
-    if (parsed == 0 || parsed > 8192) return false;
-    *value = parsed;
-    return true;
-}
-
-static bool read_config_dimension_from_file(const minimafs_file_handle_t* file,
-                                            const char* key, uint32_t* value) {
-    if (!file || !file->data || !key || !value) return false;
-
-    size_t key_len = strlen(key);
-    for (uint32_t i = 0; i + key_len + 1 < file->data_size; i++) {
-        if (memcmp(file->data + i, key, key_len) != 0 ||
-            file->data[i + key_len] != '=') {
-            continue;
-        }
-
-        uint32_t parsed = 0;
-        uint32_t pos = i + key_len + 1;
-        while (pos < file->data_size &&
-               file->data[pos] >= '0' && file->data[pos] <= '9') {
-            parsed = parsed * 10 + (uint32_t)(file->data[pos] - '0');
-            pos++;
-        }
-
-        if (parsed == 0 || parsed > 8192) return false;
-        *value = parsed;
-        return true;
-    }
-
-    return false;
-}
-
-bool systeminfo_load_saved_resolution(void) {
-    const char* path = find_system_conf();
-    uint32_t width = GPU_DEFAULT_WIDTH;
-    uint32_t height = GPU_DEFAULT_HEIGHT;
-    if (!path) {
-        return false;
-    }
-
-    minimafs_file_handle_t* file = minimafs_open(path, true);
-    if (!file) return false;
-
-    bool has_width = read_config_dimension_from_file(file, "DisplayWidth", &width);
-    bool has_height = read_config_dimension_from_file(file, "DisplayHeight", &height);
-    minimafs_close(file);
-
-    if (!has_width) width = GPU_DEFAULT_WIDTH;
-    if (!has_height) height = GPU_DEFAULT_HEIGHT;
-
-    if (!gpu_set_resolution(&gpu, width, height)) return false;
-    graphics_set_resolution_quiet(width / 8, height / 8);
-    graphics_terminal_redraw();
-
-    if (!has_width) write_fixed_config_value(path, "DisplayWidth", width);
-    if (!has_height) write_fixed_config_value(path, "DisplayHeight", height);
-    return true;
 }
 
 void cmd_clear(int argc, const char** argv) {
@@ -537,45 +419,54 @@ void cmd_gpu(int argc, const char** argv) {
     }
 }
 
+// chgres: the resolution now and the ones there are; chgres <width> <height> or chgres auto sets one.
 void cmd_cgres(int argc, const char** argv) {
-    if (argc != 3) {
-        info_text("Usage: cgres <width> <height>\n");
+    char line[96];
+    syscall_display_info_t info;
+    if (display_info(0, &info) != SYS_SUCCESS) {
+        info_text("chgres: no display\n");
         return;
     }
-
-    uint32_t width = 0;
-    uint32_t height = 0;
-    for (const char* p = argv[1]; *p >= '0' && *p <= '9'; p++) width = width * 10 + (*p - '0');
-    for (const char* p = argv[2]; *p >= '0' && *p <= '9'; p++) height = height * 10 + (*p - '0');
-    if (width < 320 || height < 200 || width > 8192 || height > 8192) {
-        info_text("cgres: resolution must be between 320x200 and 8192x8192\n");
+    const bool automatic = argc == 2 && strcmp(argv[1], "auto") == 0;
+    if (argc != 3 && !automatic) {
+        snprintf(line, sizeof(line), "Now %ux%u. Usage: chgres <width> <height> | chgres auto\n",
+                 (unsigned)info.width, (unsigned)info.height);
+        info_text(line);
+        syscall_display_mode_t modes[24];
+        const uint32_t n = display_modes(0, modes, 24);
+        for (uint32_t i = 0; i < n; i++) {
+            snprintf(line, sizeof(line), "  %u %u%s\n", (unsigned)modes[i].width, (unsigned)modes[i].height,
+                     (modes[i].flags & SYS_DISPLAY_MODE_CURRENT) ? "  (now)" : "");
+            info_text(line);
+        }
         return;
     }
-    if (!gpu.pci_dev) {
-        // Only QEMU's virtual GPU (Bochs VBE) can switch modes; on real
-        // cards the screen keeps the mode the firmware and GRUB set.
-        info_text("cgres: this display cannot change modes; the resolution is set at boot\n"
-                  "       by the firmware and GRUB (cgres works on QEMU's virtual GPU)\n");
+    uint32_t w = 0, h = 0;
+    if (!automatic) {
+        for (const char* p = argv[1]; *p >= '0' && *p <= '9' && w < 10000; p++) w = w * 10 + (uint32_t)(*p - '0');
+        for (const char* p = argv[2]; *p >= '0' && *p <= '9' && h < 10000; p++) h = h * 10 + (uint32_t)(*p - '0');
+        if (w < 640 || h < 400 || w > 8192 || h > 8192) {
+            info_text("chgres: the resolution must be between 640x400 and 8192x8192\n");
+            return;
+        }
+    }
+    const bool now = (info.flags & SYS_DISPLAY_CAN_SWITCH) != 0, save = (info.flags & SYS_DISPLAY_CAN_SAVE) != 0;
+    if (now && display_set(0, w, h, SYS_DISPLAY_SET_NOW) != SYS_SUCCESS) {
+        info_text("chgres: the display does not take that resolution now\n");
         return;
     }
-    if (!gpu_set_resolution(&gpu, width, height)) {
-        info_text("cgres: the display does not support that mode\n");
+    if (!now && !save) {
+        info_text("chgres: this graphics card keeps the resolution it was started with. It can be changed on an\n"
+                  "       installed system, where it counts from the next start.\n");
         return;
     }
-    graphics_set_resolution(width / 8, height / 8);
-    graphics_terminal_redraw();
-
-    const char* path = find_system_conf();
-    if (path && write_fixed_config_value(path, "DisplayWidth", width) &&
-        write_fixed_config_value(path, "DisplayHeight", height)) {
-        info_text("Resolution changed and saved: ");
-    } else {
-        info_text("Resolution changed (no valid System.conf found): ");
-    }
-    info_number(width);
-    info_text("x");
-    info_number(height);
-    info_text("\n");
+    // Where it only counts from the next start nobody has seen it yet: that start is a trial.
+    const bool saved = save && display_set(0, w, h, SYS_DISPLAY_SET_SAVE | (now ? 0 : SYS_DISPLAY_SET_TRIAL)) == SYS_SUCCESS;
+    if (now) graphics_terminal_clear();         // the cursor is at the top again: not over the old text
+    if (now) info_text(saved ? "Resolution changed and saved.\n" : "Resolution changed until the next start.\n");
+    else info_text(!saved ? "chgres: the boot partition could not be changed\n"
+                  : automatic ? "Saved: the next start uses the screen's own resolution.\n"
+                  : "Saved: the next start tries it. Keep it in the desktop's question, or it goes back.\n");
 }
 
 // Get CPU TSC per core (simple metric for utilization tracking)

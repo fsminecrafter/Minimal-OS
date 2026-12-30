@@ -21,9 +21,13 @@
  * Every style starts with the logo fading in: System.conf can only be read once the disk is mounted, so
  * until then it shows what the logo styles have in common.
  *
+ * No black in between: grub.cfg shows the same logo at the same place while it loads the files (it then
+ * passes "bootlogo", and the logo starts at full brightness here), the framebuffer driver takes this mapping
+ * over without clearing it, and the desktop's first picture fades in over the last frame
+ * (graphics_backbuffer_present calls bootanim_handover).
  */
 
-#define FRAME_MS   33u
+#define FRAME_MS   16u
 
 #define COLOR_BG     0xFF000000u
 #define COLOR_LINE   0xFFE8EEF3u
@@ -38,6 +42,7 @@ static gpu_device_t g_early;            // the GRUB framebuffer, mapped here
 static const volatile uint32_t* g_last_fb;
 static uint32_t g_last_w, g_last_h;
 static int g_box_x0, g_box_y0, g_box_x1, g_box_y1;  // what the last frame covered
+static bool g_logo_shown;               // GRUB already shows the logo: no fade-in
 static uint64_t g_deadline;             // ms; 0 = none
 static uint32_t g_frames;               // drawn so far (serial log)
 static uint64_t g_start_ns;             // the TSC clock when it started
@@ -81,6 +86,8 @@ static uint32_t blend(uint32_t a, uint32_t b, int t) {        // t of 256 toward
     return 0xFF000000u | (r << 16) | (g << 8) | bl;
 }
 
+const gpu_device_t* bootanim_framebuffer(void) { return g_early.fb ? &g_early : 0; }
+
 static const gpu_device_t* target(void) {
     gpu_device_t* sys = getSystemGPU();
     if (sys && sys->fb && sys->width && sys->height) return sys;
@@ -98,6 +105,15 @@ static void fill_rect(const gpu_device_t* g, int x0, int y0, int x1, int y1, uin
         volatile uint32_t* row = g->fb + ((size_t)y * g->pitch) / 4u;
         for (int x = x0; x < x1; x++) row[x] = px;
     }
+}
+
+// Black everywhere but in the box, which the caller draws itself: clearing it first would blink.
+static void fill_around(const gpu_device_t* g, int x0, int y0, int x1, int y1) {
+    int w = (int)g->width, h = (int)g->height;
+    fill_rect(g, 0, 0, w, y0, COLOR_BG);
+    fill_rect(g, 0, y1, w, h, COLOR_BG);
+    fill_rect(g, 0, y0, x0, y1, COLOR_BG);
+    fill_rect(g, x1, y0, w, y1, COLOR_BG);
 }
 
 // What the frames covered (cleared when the animation stops).
@@ -144,15 +160,28 @@ static void logo_place(int w, int h, int* lx, int* ly, int* side) {
     *ly = (h - s) / 2 - s / 10;
 }
 
+typedef struct { int x0, y0, x1, y1; } box_t;
+
+// The pixels draw_logo writes (all of them, so what was there before is gone).
+static box_t logo_box(const gpu_device_t* g) {
+    int w = (int)g->width, h = (int)g->height, lx, ly, side;
+    logo_place(w, h, &lx, &ly, &side);
+    float k = (float)BOOTLOGO_SIZE / (float)side;
+    box_t b = { lx, ly + (int)((float)BOOTLOGO_FIRST_ROW / k) - 1, lx + side, ly + (int)((float)BOOTLOGO_LAST_ROW / k) + 2 };
+    if (b.x0 < 0) b.x0 = 0;
+    if (b.y0 < 0) b.y0 = 0;
+    if (b.x1 > w) b.x1 = w;
+    if (b.y1 > h) b.y1 = h;
+    return b;
+}
+
 // The logo at brightness level (0..256). sweep >= 0: a light band at that x (0..1 across the logo).
 static void draw_logo(const gpu_device_t* g, int level, float sweep) {
     int w = (int)g->width, h = (int)g->height, lx, ly, side;
     logo_place(w, h, &lx, &ly, &side);
     float k = (float)BOOTLOGO_SIZE / (float)side;
-    int y_first = ly + (int)((float)BOOTLOGO_FIRST_ROW / k) - 1, y_last = ly + (int)((float)BOOTLOGO_LAST_ROW / k) + 2;
-    if (y_first < 0) y_first = 0;
-    if (y_last > h) y_last = h;
-    int x0 = lx < 0 ? 0 : lx, x1 = lx + side > w ? w : lx + side;
+    const box_t b = logo_box(g);
+    const int y_first = b.y0, y_last = b.y1, x0 = b.x0, x1 = b.x1;
     uint32_t bg = gpu_pack_color(g, COLOR_BG);
     for (int y = y_first; y < y_last; y++) {
         volatile uint32_t* row = g->fb + ((size_t)y * g->pitch) / 4u;
@@ -214,15 +243,29 @@ static void draw_dots(const gpu_device_t* g, uint32_t ms, int level) {
     box_add(bx0, by0, bx1, by1);
 }
 
-// The mark of the logo (its rows 16..254: the hourglass without the name) turning over: it rests, then
+// The mark of the logo (rows 16..254 of 320: the hourglass without the name) turning over: it rests, then
 // turns half a circle, like an hourglass being flipped.
-#define MARK_TOP    16.0f
-#define MARK_BOTTOM 254.0f
-#define MARK_CX     159.5f
-#define MARK_CY     135.0f
-#define MARK_R      170.0f                      // centre to the farthest corner, in logo pixels
+#define MARK_K      ((float)BOOTLOGO_SIZE / 320.0f)
+#define MARK_TOP    (16.0f * MARK_K)
+#define MARK_BOTTOM (254.0f * MARK_K)
+#define MARK_CX     (159.5f * MARK_K)
+#define MARK_CY     (135.0f * MARK_K)
+#define MARK_R      (170.0f * MARK_K)                      // centre to the farthest corner, in logo pixels
 #define FLIP_REST_MS 1000u
 #define FLIP_TURN_MS 850u
+static box_t mark_box(const gpu_device_t* g) {
+    int w = (int)g->width, h = (int)g->height;
+    int m = w < h ? w : h;
+    int reach = (int)(MARK_R * (float)(m * 30 / 100) / (float)BOOTLOGO_SIZE) + 2;
+    int cx = (int)((float)w * 0.5f), cy = (int)((float)h * 0.5f);
+    box_t b = { cx - reach, cy - reach, cx + reach, cy + reach };
+    if (b.x0 < 0) b.x0 = 0;
+    if (b.y0 < 0) b.y0 = 0;
+    if (b.x1 > w) b.x1 = w;
+    if (b.y1 > h) b.y1 = h;
+    return b;
+}
+
 static void draw_mark_turning(const gpu_device_t* g, uint32_t ms, int level) {
     int w = (int)g->width, h = (int)g->height;
     int m = w < h ? w : h;
@@ -234,12 +277,8 @@ static void draw_mark_turning(const gpu_device_t* g, uint32_t ms, int level) {
     float s, c;
     sincos_deg(deg, &s, &c);
     float cx = (float)w * 0.5f, cy = (float)h * 0.5f;
-    int reach = (int)(MARK_R / k) + 2;
-    int x0 = (int)cx - reach, y0 = (int)cy - reach, x1 = (int)cx + reach, y1 = (int)cy + reach;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > w) x1 = w;
-    if (y1 > h) y1 = h;
+    const box_t b = mark_box(g);
+    const int x0 = b.x0, y0 = b.y0, x1 = b.x1, y1 = b.y1;
     uint32_t bg = gpu_pack_color(g, COLOR_BG);
     for (int y = y0; y < y1; y++) {
         volatile uint32_t* row = g->fb + ((size_t)y * g->pitch) / 4u;
@@ -255,15 +294,15 @@ static void draw_mark_turning(const gpu_device_t* g, uint32_t ms, int level) {
     box_add(x0, y0, x1, y1);
 }
 
-static void draw_frame(uint32_t ms) {
-    const gpu_device_t* g = target();
+static void draw_frame(const gpu_device_t* g, uint32_t ms) {
     if (!g) return;
     int w = (int)g->width, h = (int)g->height;
     // Until the setting is known, the logo style (every style starts with the logo).
     int style = g_style_known ? g_style : STYLE_LOGO;
     if (g->fb != g_last_fb || (uint32_t)w != g_last_w || (uint32_t)h != g_last_h || style != g_drawn_style) {
-        // A new screen (the driver took over, the mode changed) or another style: start black.
-        fill_rect(g, 0, 0, w, h, COLOR_BG);
+        // A new screen (the first frame, the mode changed) or another style: black around what is drawn below.
+        const box_t b = style == STYLE_HOURGLASS ? mark_box(g) : logo_box(g);
+        fill_around(g, b.x0, b.y0, b.x1, b.y1);
         g_last_fb = g->fb;
         g_last_w = (uint32_t)w;
         g_last_h = (uint32_t)h;
@@ -271,7 +310,7 @@ static void draw_frame(uint32_t ms) {
         g_drawn_style = style;
         g_logo_level = -1;
     }
-    int level = ms >= INTRO_MS ? 256 : (int)(smooth((float)ms / (float)INTRO_MS) * 256.0f);
+    int level = ms >= INTRO_MS || g_logo_shown ? 256 : (int)(smooth((float)ms / (float)INTRO_MS) * 256.0f);
     switch (style) {
         case STYLE_HOURGLASS:
             draw_mark_turning(g, ms, level);
@@ -282,13 +321,14 @@ static void draw_frame(uint32_t ms) {
             sincos_deg((float)(ms % PULSE_MS) / (float)PULSE_MS * 360.0f, &s, &c);
             int breath = (int)(0.80f * 256.0f + 0.20f * 256.0f * c);
             float sweep = (float)(ms % PULSE_MS) / (float)PULSE_MS * 1.6f - 0.3f;
-            draw_logo(g, ms < INTRO_MS ? level : breath, ms < INTRO_MS ? -1.0f : sweep);
+            draw_logo(g, ms < INTRO_MS && !g_logo_shown ? level : breath, ms < INTRO_MS ? -1.0f : sweep);
             break;
         }
         default:
             // The logo is drawn again only while it fades in; the dots every frame.
             if (level != g_logo_level) { draw_logo(g, level, -1.0f); g_logo_level = level; }
-            draw_dots(g, ms, level);
+            // They come up out of nothing even when the logo was there already.
+            draw_dots(g, ms, ms >= INTRO_MS ? 256 : (int)(smooth((float)ms / (float)INTRO_MS) * 256.0f));
             break;
     }
 }
@@ -300,6 +340,7 @@ void bootanim_start(multiboot2_info_t* mb_info) {
         multiboot2_has_cmdline_token(mb_info, "--debug"))
         return;
     multiboot2_framebuffer_info_t info;
+    g_logo_shown = multiboot2_has_cmdline_token(mb_info, "bootlogo");
     static const char* const k_styles[3] = { "bootanim=logo", "bootanim=pulse", "bootanim=hourglass" };
     for (int i = 0; i < 3; i++)
         if (multiboot2_has_cmdline_token(mb_info, k_styles[i])) { g_style = i; g_style_known = true; }
@@ -354,7 +395,7 @@ void bootanim_poll(void) {
     if (__atomic_exchange_n(&g_drawing, 1, __ATOMIC_ACQ_REL)) return;
     if (g_active && !g_paused && t >= g_next_frame) {
         g_ticks = t;
-        draw_frame((uint32_t)t);
+        draw_frame(target(), (uint32_t)t);
         g_frames++;
         // At most about a quarter of the CPU: a slow frame (an emulator, a
         // big screen) spaces the next ones out, so the boot is not slowed.
@@ -381,14 +422,31 @@ void bootanim_tick(void) {
     bootanim_poll();
 }
 
+// Ends the drawing; false when nothing was running. A frame on another CPU finishes first.
+static bool end_frames(void) {
+    if (!__atomic_exchange_n(&g_active, false, __ATOMIC_ACQ_REL)) return false;
+    for (uint32_t spin = 0; __atomic_load_n(&g_drawing, __ATOMIC_ACQUIRE) && spin < 100000000u; spin++)
+        __asm__ volatile("pause");
+    return true;
+}
+
+bool bootanim_handover(const gpu_device_t* copy) {
+    if (!end_frames()) return false;
+    draw_frame(copy, (uint32_t)now_ms());
+    g_hiding = false;
+    serial_write_str("bootanim: the desktop takes over after ");
+    serial_write_dec(g_frames);
+    serial_write_str(" frames, ");
+    serial_write_dec(now_ms());
+    serial_write_str(" ms\n");
+    return true;
+}
+
 void bootanim_stop(bool redraw_console) {
-    if (!__atomic_exchange_n(&g_active, false, __ATOMIC_ACQ_REL)) {
+    if (!end_frames()) {
         g_hiding = false;
         return;
     }
-    // A frame on the timer CPU finishes first.
-    for (uint32_t spin = 0; __atomic_load_n(&g_drawing, __ATOMIC_ACQUIRE) && spin < 100000000u; spin++)
-        __asm__ volatile("pause");
     const gpu_device_t* g = target();
     if (g && g_box_x1 > g_box_x0) fill_rect(g, g_box_x0, g_box_y0, g_box_x1, g_box_y1, COLOR_BG);
     g_hiding = false;

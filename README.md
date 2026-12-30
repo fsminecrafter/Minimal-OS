@@ -49,7 +49,7 @@ or `make gpu-setup GPU="GTX 1660 Ti"`, then `make mosdesk`.
 * ```fglcube``` [seconds] [--shader] FarcadeGL 3D demo: a rotating, lit cube (`--shader`: drawn with FGSL shaders).
 * ```memsize``` Returns the size of available memory in MB.
 * ```usage``` Shows memory and process usage.
-* ```chgres``` [Width] [Height] Changes the display resolution.
+* ```chgres``` [Width Height | auto] Lists the resolutions, or changes it: at once in QEMU, from the next start on an installed PC.
 
 -------------------------------------------------------
 #### Audio related commands

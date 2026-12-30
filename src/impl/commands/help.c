@@ -42,7 +42,7 @@ static void help_system_information(void) {
     help_item("fglcube [seconds] [--shader]", "FarcadeGL 3D demo: a rotating, lit cube (--shader: FGSL shaders).");
     help_item("memsize", "Show available memory in megabytes.");
     help_item("usage", "Show memory and process usage.");
-    help_item("chgres <width> <height>", "Change the display resolution.");
+    help_item("chgres [<width> <height> | auto]", "List the resolutions or change it.");
 }
 
 static void help_files_and_directories(void) {

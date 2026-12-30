@@ -1,3 +1,4 @@
+#include "x86_64/bootanim.h"
 #include "x86_64/gpu.h"
 #include "serial.h"
 #include "x86_64/mmio.h"
@@ -358,6 +359,7 @@ void gpu_test(gpu_device_t* gpu, pci_device_t* pci_dev, uint32_t width, uint32_t
 
 void gpu_initialize_g(gpu_device_t* gpu, pci_device_t* pci_dev, uint32_t width, uint32_t height) {
     serial_write_str("gpu_init: starting GPU...\n");
+    bootanim_pause(true);                 // sets a new mode
     gpu_init(gpu, pci_dev, width, height);
     serial_write_str("gpu_init: GPU initialized, writing test pixels...\n");
     graphics_safety_mode = true; // Enable safety mode for testing
@@ -366,5 +368,6 @@ void gpu_initialize_g(gpu_device_t* gpu, pci_device_t* pci_dev, uint32_t width, 
     graphics_set_gpu(gpu);
     setSystemGPU(gpu);
     graphics_init();
+    bootanim_pause(false);
     serial_write_str("gpu_init: done\n");
 }

@@ -4,6 +4,7 @@
 #include "x86_64/gpu.h"
 #include "x86_64/gpucore.h"
 #include "x86_64/allocator.h"
+#include "x86_64/clock.h"
 #include "x86_64/spinlock.h"
 #include "panic.h"
 #include "serial.h"
@@ -20,7 +21,6 @@ static size_t g_backbuffer_bytes = 0;
 static uint32_t g_backbuffer_width = 0;
 static uint32_t g_backbuffer_height = 0;
 static bool g_backbuffer_stale = false;      // the screen was written directly, see below
-static bool g_backbuffer_external = false;   // lives in VRAM, not the heap
 static spinlock_t g_graphics_lock = SPINLOCK_INIT;
 bool graphics_safety_mode = true;
 static terminal_t g_terminal = {0};
@@ -37,7 +37,9 @@ bool graphics_claim_screen(void) {
         if (g_screen_owner_pid != pid) g_backbuffer_stale = false;   // a new owner
         g_screen_owner_pid = pid;
         spinlock_release(&g_graphics_lock, flags);
-        bootanim_stop(false);                   // mosWM (or a program) takes the screen
+        // The boot animation plays on until this program shows something: loading fonts and pictures takes a
+        // while (bootanim_handover, or bootanim_stop when it draws directly).
+        if (bootanim_running()) bootanim_stop_after(60000);
         return true;
     }
     spinlock_release(&g_graphics_lock, flags);
@@ -65,7 +67,9 @@ void graphics_release_screen_for_pid(uint64_t pid) {
     bool released = g_screen_owner_pid == pid;
     if (released) g_screen_owner_pid = UINT64_MAX;
     spinlock_release(&g_graphics_lock, flags);
-    if (released) graphics_terminal_redraw();
+    if (!released) return;
+    if (bootanim_running()) bootanim_stop(true);
+    else graphics_terminal_redraw();
 }
 
 bool graphics_has_screen_owner(void) {
@@ -795,33 +799,40 @@ static bool graphics_backbuffer_ensure_locked(void) {
     memset(replacement, 0, bytes);
 
     uint32_t* previous = g_backbuffer;
-    bool previous_external = g_backbuffer_external;
     g_backbuffer = replacement;
     g_backbuffer_bytes = bytes;
     g_backbuffer_width = g_gpu->width;
     g_backbuffer_height = g_gpu->height;
-    g_backbuffer_external = false;
-    if (!previous_external) free_mem(previous);
+    free_mem(previous);
     return true;
 }
 
-// Switches the back buffer to caller-owned memory (VRAM, see gpucore.c),
-// keeping its contents. Used only when CPU reads of that memory are fast.
-bool graphics_use_backbuffer_memory(uint32_t* memory, size_t bytes) {
-    if (!memory) return false;
+// Changes the mode and the system framebuffer in one step: nothing draws in between. Black until the
+// owner of the screen (or the console) draws again.
+bool graphics_switch_mode(gpu_adapter_t* a, uint32_t w, uint32_t h) {
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
-    if (!graphics_backbuffer_ensure_locked() || bytes < g_backbuffer_bytes) {
+    if (!g_gpu || !a->set_mode(a, w, h)) {
         spinlock_release(&g_graphics_lock, flags);
         return false;
     }
-    memcpy(memory, g_backbuffer, g_backbuffer_bytes);
-    uint32_t* previous = g_backbuffer;
-    bool previous_external = g_backbuffer_external;
-    g_backbuffer = memory;
-    g_backbuffer_external = true;
-    if (!previous_external) free_mem(previous);
+    g_gpu->fb = (volatile uint32_t*)a->aperture;
+    g_gpu->fb_phys = a->aperture_phys;
+    g_gpu->width = w;
+    g_gpu->height = h;
+    g_gpu->pitch = w * 4u;
+    g_gpu->bpp = 4;
+    g_gpu->red_position = 16;
+    g_gpu->green_position = 8;
+    g_gpu->blue_position = 0;
+    g_gpu->red_mask_size = g_gpu->green_mask_size = g_gpu->blue_mask_size = 8;
+    memset((void*)g_gpu->fb, 0, (size_t)w * h * 4u);
+    g_backbuffer_stale = false;
+    bool ok = graphics_backbuffer_ensure_locked();
+    if (!ok) serial_write_str("graphics: no memory for the back buffer of the new resolution\n");
     spinlock_release(&g_graphics_lock, flags);
-    return true;
+    graphics_set_resolution_quiet(w / 8, h / 8);
+    graphics_terminal_redraw();
+    return ok;
 }
 
 // Set GPU device (called from main after GPU initialization)
@@ -829,8 +840,7 @@ void graphics_set_gpu(gpu_device_t* gpu) {
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
     g_gpu = gpu;
     if (!gpu) {
-        if (!g_backbuffer_external) free_mem(g_backbuffer);
-        g_backbuffer_external = false;
+        free_mem(g_backbuffer);
         g_backbuffer = NULL;
         g_backbuffer_bytes = 0;
         g_backbuffer_width = 0;
@@ -941,9 +951,48 @@ bool graphics_backbuffer_blit(const gfx_surface_t* src,
     return result;
 }
 
+// The desktop's first picture fades in over the boot animation's last frame. Without the lock: it takes a
+// quarter of a second, and only the program that owns the screen gets here.
+#define BOOT_FADE_MS 260u
+static void graphics_boot_fade(void) {
+    const uint32_t w = g_backbuffer_width, h = g_backbuffer_height;
+    uint32_t* last = (uint32_t*)alloc((size_t)w * h * sizeof(uint32_t));
+    uint32_t* line = (uint32_t*)alloc((size_t)w * sizeof(uint32_t));
+    gpu_device_t copy = {
+        .fb = last, .width = w, .height = h, .pitch = w * 4u, .bpp = 4,
+        .red_position = 16, .red_mask_size = 8, .green_position = 8, .green_mask_size = 8,
+        .blue_position = 0, .blue_mask_size = 8,
+    };
+    if (last && line && g_backbuffer && w == g_gpu->width && h == g_gpu->height && bootanim_handover(&copy)) {
+        const uint64_t start = clock_monotonic_ns();
+        for (;;) {
+            const uint64_t ms = (clock_monotonic_ns() - start) / 1000000u;
+            if (ms >= BOOT_FADE_MS) break;                  // the present that follows shows all of it
+            const uint32_t t = (uint32_t)(ms * 256u / BOOT_FADE_MS), u = 256u - t;
+            for (uint32_t y = 0; y < h; y++) {
+                const uint32_t* from = last + (size_t)y * w;
+                const uint32_t* to = g_backbuffer + (size_t)y * w;
+                for (uint32_t x = 0; x < w; x++) {
+                    const uint32_t a = from[x], b = to[x];
+                    const uint32_t c = 0xFF000000u |
+                        ((((a & 0xFF00FFu) * u + (b & 0xFF00FFu) * t) >> 8) & 0xFF00FFu) |
+                        ((((a & 0x00FF00u) * u + (b & 0x00FF00u) * t) >> 8) & 0x00FF00u);
+                    line[x] = gpu_pack_color(g_gpu, c);
+                }
+                memcpy((void*)((uintptr_t)g_gpu->fb + (size_t)y * g_gpu->pitch), line, (size_t)w * 4u);
+            }
+        }
+    } else {
+        bootanim_stop(false);
+    }
+    if (line) free_mem(line);
+    if (last) free_mem(last);
+}
+
 bool graphics_backbuffer_present(const gfx_rect_t* rect) {
     if (!rect || rect->w <= 0 || rect->h <= 0) return false;
     graphics_backbuffer_sync();
+    if (bootanim_running()) graphics_boot_fade();
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
     if (!graphics_backbuffer_ensure_locked()) {
         spinlock_release(&g_graphics_lock, flags);
@@ -999,6 +1048,7 @@ bool graphics_backbuffer_present(const gfx_rect_t* rect) {
 bool graphics_present_scaled(const gfx_surface_t* src, uint32_t scale,
                              int32_t x, int32_t y) {
     if (!gfx_surface_valid(src) || scale < 1u || scale > 3u) return false;
+    if (bootanim_running()) bootanim_stop(false);
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
     if (!g_gpu || !g_gpu->fb || !graphics_backbuffer_ensure_locked()) {
         spinlock_release(&g_graphics_lock, flags);

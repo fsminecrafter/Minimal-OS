@@ -1,0 +1,125 @@
+# Improvement plan
+
+What is missing in Minimal-OS, MOSdesk, the Farcade Engine and the apps, and in
+which order to add it. Written 2026-12-30 from the source of all repositories.
+
+- **Now** comes first: bugs, safety, and things that unblock others.
+- **Next** is what people would notice most.
+- **Later** is large, or waits for something else.
+- **Size:** S = days, M = a week or two, L = a month or more (one person).
+
+The engine has its own detailed plan, [farcade-engine-plan.md](farcade-engine-plan.md).
+Its step names (OS-6, E0, H3...) are used here and not explained again.
+
+## The short version
+
+If only ten things get done, take these, in this order:
+
+1. Find the rare kernel crash after `smp_priority` (H3).
+2. Finish and publish release 0.4.53, which is a draft without files.
+3. Sign Deliver packages, and move Deliver from KTLS to TLS 1.3.
+4. Turn on SMEP, SMAP and the stack protector in the kernel.
+5. Make MinimaFS survive a power cut, and add a disk check tool.
+6. Fix the known bugs of the Files windows.
+7. One clipboard for all apps.
+8. PNG and JPEG in Photos.
+9. Job system, allocator and profiler for the engine (E0).
+10. USB hubs and gamepads (OS-8).
+
+## Done in this round: HTTPS that checks who it talks to
+
+Until now the kernel's TLS 1.3 client accepted any certificate. It now checks
+the issuer (Mozilla's roots), host name, dates and the server's signature, with
+BearSSL inside MinimaSSL. `wget`, the clock sync and Mxplorer use it. See
+[networking.md](networking.md#tls-and-wget). What is still open:
+
+| Item | Why | Size | Done when |
+| --- | --- | --- | --- |
+| Outside review of `tls13.c` and MinimaSSL | Nobody independent has read it | - | A reviewer's findings are fixed and linked in `SECURITY.md` |
+| Refresh the root list with every release | Issuers get added and distrusted | S | The release checklist runs `tools/make_roots.py` |
+| Notice revoked certificates | A stolen certificate works until it expires | M | A revoked test certificate is refused (CRL sets or short-lived certificates) |
+| Test on real machines | Only QEMU has run it | S | `wget https://...` works on a PC with RTL8168 |
+
+## 1. Minimal-OS core
+
+| When | Item | Why | Where | Size | Done when |
+| --- | --- | --- | --- | --- | --- |
+| Now | Find the `smp_priority` crash (H3) | The kernel jumps to address 3 in about 1 of 5 runs of the test; any threaded program may hit it | `src/impl/kernel` scheduler, `os0test` | M | 200 runs in a row pass on 1 and 2 CPUs |
+| Now | Publish 0.4.53 | The newest public download is 0.4.50; everything since exists only as source | GitHub release | S | The release has an ISO that boots |
+| Now | Authenticated Deliver | KTLS sends its key in the clear, and packages are not signed: whoever controls the network can install programs | `src/impl/net/tls.c`, `programs/dlr`, Deliver server | L | A changed package or a false server is refused; KTLS is gone |
+| Now | SMEP, SMAP, stack protector | None is on. They turn many kernel bugs from "takes over the PC" into "crashes" | `src/impl/x86_64`, `Makefile` | M | The kernel boots with all three and `ci-os0` passes; user memory is only touched through copy helpers |
+| Next | MinimaFS crash safety and a check tool | A power cut during a write can leave the disk inconsistent, and nothing repairs it | `src/impl/filesystem` | L | A test that kills QEMU at random writes never loses an old file |
+| Next | USB hubs, storage and gamepads (OS-8) | Keyboards behind a hub do not work; there is no way to bring files in by USB stick | `src/modules/USB` | L | A stick behind a hub shows up as a drive |
+| Next | FAT32 through normal file calls (OS-8) | The driver exists, programs can't use it | `src/impl/filesystem` | M | Files opens a FAT32 partition |
+| Next | Owners and permissions for files | Any program may read or change any user's files | filesystem, `mos_open`, login | L | One user can't open another's home |
+| Next | More network cards: Intel e1000, virtio-net | Only RTL8139 and RTL8168 work | `src/modules/Network` | M each | DHCP and `wget` work on each in QEMU |
+| Later | mlibc and a native compiler (S1 to S4) | Porting software, and building Minimal-OS programs on Minimal-OS | SDK | L | `hello.c` compiles and runs on the OS |
+| Later | Address space randomisation | Makes attacks on programs and the kernel harder | loader, linker script | M | Two runs of a program have different addresses |
+| Later | IPv6, Wi-Fi, suspend | Expected of a daily system; each is a project of its own | - | L each | - |
+
+## 2. MOSdesk and mosWM
+
+| When | Item | Why | Where | Size | Done when |
+| --- | --- | --- | --- | --- | --- |
+| Now | Fix the Files window bugs | On the 0.4.54 list | `mosWM/main.c` (`browser_*`) | S | Each has a written reproduction that no longer works |
+| Now | Test compositing from shared frames (H4) | It replaces a copy per frame, but nobody has tested it | `mosWM/main.c` | S | Screenshots match the old path; the frame time is measured |
+| Now | Split `mosWM/main.c` | 10,782 lines: compositor, Files, menus and settings in one file make every change risky | `mosWM/` | M | One file per part, same screenshots before and after |
+| Next | One clipboard for all apps | Text can't be copied from one app to another; Files has a clipboard only for files | mosWM window protocol, `easyui`, Edit, Code, Terminal, Mxplorer | M | Copy in Mxplorer, paste in Edit |
+| Next | Keyboard window switching and shortcuts | Everything needs the mouse | `mosWM` | S | Alt+Tab switches; a key snaps the window to a side |
+| Next | Notifications with a history | Pop-ups vanish; there is no place to look them up | `mosWM`, `popup` service | M | A missed message can be read later |
+| Next | Screenshots and a lock screen | Basic, and the lock needs only the existing login | `mosdesk/main.c`, `mosWM` | S each | Print Screen saves a picture; Super+L asks for the password |
+| Next | "Open with" and default apps | File types are fixed in the code | Files, settings | S | A double-click respects the user's choice |
+| Later | Virtual desktops, several monitors | Monitors wait for GPU mode setting | `mosWM`, GPU drivers | L | - |
+| Later | Accessibility: scaling, high contrast, full keyboard use | Small text on 4K screens; some people can't use a mouse | `easyui`, `mosWM` | L | Every built-in app is usable at 200 % and without a mouse |
+
+## 3. Farcade Engine
+
+The editor, Lua, forward renderer, particles, audio mixer, model import and game
+export work. The gaps, checked against the engine's source:
+
+| When | Item | Why | Step | Size | Done when |
+| --- | --- | --- | --- | --- | --- |
+| Now | Job system, allocator, profiler | `engine/core` holds only math, paks and the file layer; the engine uses one thread for its own work | E0.1 to E0.4, E0.10 | L | The frame scales on 4 cores and the profiler shows it |
+| Now | Loading in the background | Paks load while the game waits | E1.9 | M | A level loads behind a moving loading screen |
+| Now | Correct the audio docs | `docs/modules.md` says audio doesn't play yet, but `engine/audio` has a mixer | - | S | Docs and code agree |
+| Next | Physics: Jolt, or finish the own solver | No continuous collision (fast bodies pass through walls), no sleeping bodies, no concave meshes | C6 | L | A bullet at 300 m/s hits a thin wall; 500 resting boxes cost almost nothing |
+| Next | Prefabs and more templates | Objects can only be copied, not changed in one place | editor | M | Editing a prefab updates every copy |
+| Next | Gamepads | Needs USB support from the OS | OS-8, E9.1 | M | A template game is playable with one |
+| Next | Render targets | Needed for real shadows, mirrors and post effects on the GPU | OS-6.3 | L | The shadow map runs on the GPU |
+| Later | C++ gameplay | Needs the native toolchain | E2, E4 | L | A C++ module reloads in the editor |
+| Later | Virtual geometry, compute | The large step in picture quality | E5 to E8 | L | See the engine plan |
+
+## 4. Apps in MOSdesk
+
+| App | Now | Next | Later |
+| --- | --- | --- | --- |
+| **Photos** | PNG and JPEG (Mxplorer already decodes them: share `image_decode.c`), zoom and pan | Slideshow, full screen | Crop, rotate, save |
+| **Video** | Full screen, volume | Speed, resume where you stopped | Subtitles |
+| **Code** | Search in all files, UTF-8 (drawn as `?` today), build output in a panel | Split view, go to definition | Debugger |
+| **Tasks** | Details for one process: its threads, start time, path | History graphs per process | Limits per process |
+| **Edit** | UTF-8 (drawn as `?` today), mouse wheel in the text | Files over 256 KB | Recover unsaved text after a crash |
+| **Paint** | Open, save, undo | Shapes, fill, text, colour picker | Layers |
+| **Mxplorer** | Certificate details behind the padlock | POST forms, WebP and SVG pictures, web fonts | Canvas, WebSockets, `<audio>`, one process per tab |
+| **Terminal** | Copy and paste (needs the shared clipboard) | Tabs, search in the output | - |
+| **New apps** | Archives (unpack `.mpkg` and `.zip`) | An app store on top of Deliver, **after** packages are signed | Mail, calendar |
+
+Mxplorer should be the first app in a process of its own per tab: it runs code
+from strangers, and a bug in its picture decoders or JavaScript engine reaches
+everything the user can reach.
+
+## Housekeeping
+
+| Item | Why | Size |
+| --- | --- | --- |
+| CI for MOSdesk and the SDK | Neither has any; breakage shows only when Minimal-OS is built | S |
+| Build and boot MOSdesk in Minimal-OS's CI | Today CI only waits for the kernel's terminal | M |
+| Run `tools/debug/https_test.sh` in CI | It covers the whole path from `wget` to the certificate check | S |
+| Stop tracking `mosWM/dist` in MOSdesk (37 MB, a copy of `mosWM/assets`) and `tools/debug/kernel.iso` here | Every clone downloads them | S |
+| Decide the licence of the runtime files (H6) | Needed before others ship programs | S |
+| Bring the README's "Usage" up to date | It uses a hand-written QEMU line where `make run` does it better | S |
+
+## How to use this list
+
+Take items from the top of "Now". Each item is one branch with a test that fails
+before it and passes after it. When an item is done, delete its row here and add
+a line to the release notes.

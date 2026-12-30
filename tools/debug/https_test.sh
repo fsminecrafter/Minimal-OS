@@ -8,7 +8,8 @@ SERIAL_PORT=${SERIAL_PORT:-5556}
 TIMEOUT=${TIMEOUT:-60}
 TMPDIR=$(mktemp -d)
 QEMU_PID=""
-TLS_PID=""
+TLS_PIDS=()
+TEST_BUILD=""
 SERIAL_READER_PID=""
 SERIAL_LOG="$WORKDIR/tools/debug/https_test.log"
 TLS_LOG="$WORKDIR/tools/debug/https_server.log"
@@ -16,7 +17,10 @@ TLS_LOG="$WORKDIR/tools/debug/https_server.log"
 cleanup() {
     set +e
     [[ -n "$QEMU_PID" ]] && kill "$QEMU_PID" 2>/dev/null
-    [[ -n "$TLS_PID" ]] && kill "$TLS_PID" 2>/dev/null
+    [[ ${#TLS_PIDS[@]} -gt 0 ]] && kill "${TLS_PIDS[@]}" 2>/dev/null
+    # Never leave a kernel behind that trusts the test root.
+    [[ -n "$TEST_BUILD" ]] && rm -f "$WORKDIR/build/impl/net/tls13.o" \
+        "$WORKDIR"/dist/x86_64/kernel.{bin,iso} "$WORKDIR/targets/x86_64/iso/boot/kernel.bin"
     [[ -n "$SERIAL_READER_PID" ]] && kill "$SERIAL_READER_PID" 2>/dev/null
     exec 8>&- 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
@@ -25,16 +29,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[https-test] Building kernel..."
-make -C "$WORKDIR" build-x86_64 >/dev/null
+# A small PKI. The names are "DNS:10.0.2.2" because wget is given the address
+# of the host as QEMU shows it, and there is no DNS server to ask here.
+cert() { # name, subject alternative name, start, end, issuer or self
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" \
+        -keyout "$TMPDIR/$1.key" -out "$TMPDIR/$1.csr" 2>/dev/null
+    printf '[ca]\ndefault_ca=d\n[d]\ndatabase=%s/db\nnew_certs_dir=%s\nrand_serial=yes\nunique_subject=no\npolicy=p\ndefault_md=sha256\n[p]\ncommonName=supplied\n[e]\n%b\n' \
+        "$TMPDIR" "$TMPDIR" "$2" > "$TMPDIR/$1.cnf"
+    touch "$TMPDIR/db"
+    local by=(-cert "$TMPDIR/$5.pem" -keyfile "$TMPDIR/$5.key")
+    [[ $5 == self ]] && by=(-selfsign -keyfile "$TMPDIR/$1.key")
+    openssl ca -batch -notext -config "$TMPDIR/$1.cnf" -extensions e "${by[@]}" \
+        -in "$TMPDIR/$1.csr" -out "$TMPDIR/$1.pem" -startdate "$3" -enddate "$4" 2>"$TMPDIR/ca.log" ||
+        { cat "$TMPDIR/ca.log"; exit 1; }
+}
+leaf='basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectAltName=DNS:'
+S=20260101000000Z; E=20460101000000Z
+cert root 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign' $S $E self
+cert good "${leaf}10.0.2.2" $S $E root
+cert wrong "${leaf}other.example" $S $E root
+cert old "${leaf}10.0.2.2" $S 20260102000000Z root
+cert self "${leaf}10.0.2.2" $S $E self
 
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-    -subj "/CN=10.0.2.2" \
-    -keyout "$TMPDIR/key.pem" -out "$TMPDIR/cert.pem" >/dev/null 2>&1
-openssl s_server -trace -accept "$HTTPS_PORT" -tls1_3 \
-    -cert "$TMPDIR/cert.pem" -key "$TMPDIR/key.pem" -www \
-    >"$TLS_LOG" 2>&1 &
-TLS_PID=$!
+echo "[https-test] Building a kernel that trusts the test root..."
+python3 "$WORKDIR/Minimal-OS-SDK/libraries/minimaSSL/tools/make_roots.py" "$TMPDIR/root.pem" \
+    --name test_roots --source "https_test.sh" -o "$TMPDIR/roots.c" 2>/dev/null
+rm -f "$WORKDIR/build/impl/net/tls13.o"
+TEST_BUILD=1
+make -C "$WORKDIR" build-x86_64 \
+    TLS13_CFLAGS="-DTLS13_TEST_ROOTS_FILE='\"$TMPDIR/roots.c\"' -I Minimal-OS-SDK/libraries/minimaSSL/src" >/dev/null 2>&1
+
+declare -A PORT
+for name in good wrong old self; do
+    PORT[$name]=$HTTPS_PORT; HTTPS_PORT=$((HTTPS_PORT + 1))
+    openssl s_server -accept "${PORT[$name]}" -tls1_3 -cert "$TMPDIR/$name.pem" \
+        -key "$TMPDIR/$name.key" -www >>"$TLS_LOG" 2>&1 &
+    TLS_PIDS+=($!)
+done
 
 rm -f "$SERIAL_LOG"
 "$QEMU_BIN" -cdrom "$WORKDIR/dist/x86_64/kernel.iso" -m 512M \
@@ -63,18 +94,20 @@ wait_for() {
     return 1
 }
 
-wait_for_https_result() {
-    for _ in $(seq 1 "$TIMEOUT"); do
-        if grep -Eq "wget: TLS connection failed" "$SERIAL_LOG" 2>/dev/null; then
-            return 1
-        fi
-        if grep -Eq "wget: TLS handshake completed" "$SERIAL_LOG" 2>/dev/null && \
-           grep -Eq "wget: download completed" "$SERIAL_LOG" 2>/dev/null; then
-            return 0
-        fi
+fails=0
+# expect TEXT WGET_ARGUMENTS...: runs wget and looks for TEXT in what it prints.
+expect() {
+    local text="$1" from result; shift
+    from=$(($(wc -c < "$SERIAL_LOG") + 1))
+    send_text "wget $*"
+    for _ in $(seq "$TIMEOUT"); do
+        result=$(tail -c +"$from" "$SERIAL_LOG" | grep -aE "wget: (TLS connection failed|download completed)" || true)
+        [[ -n "$result" ]] && break
         sleep 1
     done
-    return 1
+    if grep -qF "$text" <<<"$result"; then echo "[https-test] ok: wget $* -> $text"
+    else echo "[https-test] FAIL: wget $*: wanted '$text', got '$result'"; fails=$((fails + 1)); fi
+    sleep 1
 }
 
 # terminal_program_entry asks whether to mount a disk before it starts the
@@ -86,15 +119,18 @@ wait_for "=== TERMINAL READY ===" || { echo "[https-test] terminal did not becom
 send_text "dhcp"
 wait_for "DHCP: bound" || { echo "[https-test] DHCP failed"; exit 1; }
 sleep 1
-send_text "wget https://10.0.2.2:${HTTPS_PORT}/"
+url="https://10.0.2.2"
+expect "download completed" "$url:${PORT[good]}/"
+expect "certificate is for another host" "$url:${PORT[wrong]}/"
+expect "certificate expired or not yet valid" "$url:${PORT[old]}/"
+expect "certificate not trusted" "$url:${PORT[self]}/"
+expect "download completed" "$url:${PORT[self]}/" --insecure
+expect "download completed" "$url:${PORT[good]}/"
 
-if wait_for_https_result; then
-    echo "[https-test] HTTPS wget passed"
+if [[ $fails -eq 0 ]]; then
+    echo "[https-test] HTTPS passed"
     exit 0
 fi
-
-echo "[https-test] HTTPS wget failed"
+echo "[https-test] HTTPS failed"
 tail -n 100 "$SERIAL_LOG"
-echo "[https-test] OpenSSL server output:"
-tail -n 100 "$TLS_LOG"
 exit 1

@@ -6,6 +6,9 @@ BUILD_DATE_CFLAG := '-DBUILD_DATE="$(BUILD_DATE)"'
 # Interrupts taken in ring 0 push their frame onto the interrupted stack,
 # which is exactly where the SysV red zone keeps a leaf function's locals.
 KERNEL_CFLAGS := -ffreestanding -mno-red-zone
+# Set only by tools/debug/https_test.sh: trust a test certificate instead of
+# the real roots. Never ship a kernel built with it.
+TLS13_CFLAGS :=
 
 QEMU_NETDEV ?= user,id=net0
 QEMU_TWO_MCAST ?= 230.0.0.1:12345
@@ -47,7 +50,14 @@ impl_c_object_files := $(patsubst src/impl/%.c, build/impl/%.o, $(impl_c_source_
 minimassl_kernel_sources := \
 	Minimal-OS-SDK/libraries/minimaSSL/src/crypto.c \
 	Minimal-OS-SDK/libraries/minimaSSL/src/sha.c \
-	Minimal-OS-SDK/libraries/minimaSSL/src/tls_gcm.c
+	Minimal-OS-SDK/libraries/minimaSSL/src/aead.c \
+	Minimal-OS-SDK/libraries/minimaSSL/src/cleanse.c \
+	Minimal-OS-SDK/libraries/minimaSSL/src/drbg.c \
+	Minimal-OS-SDK/libraries/minimaSSL/src/roots_data.c \
+	Minimal-OS-SDK/libraries/minimaSSL/src/tls13_kdf.c \
+	Minimal-OS-SDK/libraries/minimaSSL/src/x509.c \
+	$(wildcard Minimal-OS-SDK/libraries/minimaSSL/src/bearssl/*.c)
+minimassl_headers := $(shell find Minimal-OS-SDK/libraries/minimaSSL -name '*.h' 2>/dev/null)
 minimassl_kernel_objects := $(patsubst Minimal-OS-SDK/libraries/minimaSSL/src/%.c, build/minimaSSL/%.o, $(minimassl_kernel_sources))
 minimassl_slib := dist/x86_64/minimaSSL.slib
 install1_source := src/resources/install1
@@ -161,16 +171,18 @@ build/modules/%.o: src/modules/%.asm
 
 build/impl/%.o: src/impl/%.c $(header_files)
 	mkdir -p $(dir $@)
-	$(CC) $(BUILD_DATE_CFLAG) -c -I src/intf -I Minimal-OS-SDK/libraries/minimaSSL/include $(KERNEL_CFLAGS) $< -o $@
+	$(CC) $(BUILD_DATE_CFLAG) $(TLS13_CFLAGS) -c -I src/intf -I Minimal-OS-SDK/libraries/minimaSSL/include $(KERNEL_CFLAGS) $< -o $@
 
 build/impl/kernel/main.o: FORCE
 
-build/minimaSSL/%.o: Minimal-OS-SDK/libraries/minimaSSL/src/%.c $(header_files)
+# -O2: public-key arithmetic is slow without it, and syscalls run it with
+# interrupts off.
+build/minimaSSL/%.o: Minimal-OS-SDK/libraries/minimaSSL/src/%.c $(header_files) $(minimassl_headers)
 	mkdir -p $(dir $@)
 	$(CC) -c -I src/intf \
 		-I Minimal-OS-SDK/libraries/minimaSSL/include \
 		-I Minimal-OS-SDK/libraries/minimaSSL/src \
-		$(KERNEL_CFLAGS) -fno-builtin $< -o $@
+		$(KERNEL_CFLAGS) -O2 -mgeneral-regs-only -fno-builtin $< -o $@
 
 build/impl/%.o: src/impl/%.asm src/impl/simd_save.inc
 	mkdir -p $(dir $@)
@@ -191,11 +203,7 @@ build/resources/%.o: src/resources/%.wav tools/audioconverter/wavtoadi.py
 	python3 tools/audioconverter/wavtoadi.py --format IADPCM --object-file $< $@
 
 .PHONY: minimaSSL-slib
-minimaSSL-slib: Minimal-OS-SDK/libraries/minimaSSL/src/crypto.c \
-	Minimal-OS-SDK/libraries/minimaSSL/src/evp.c \
-	Minimal-OS-SDK/libraries/minimaSSL/src/rand.c \
-	Minimal-OS-SDK/libraries/minimaSSL/src/sha.c \
-	Minimal-OS-SDK/libraries/minimaSSL/src/tls_gcm.c
+minimaSSL-slib: $(wildcard Minimal-OS-SDK/libraries/minimaSSL/src/*.c) $(minimassl_kernel_sources)
 	CC=$(CC) LD=$(LD) Minimal-OS-SDK/build.sh --slib Minimal-OS-SDK/libraries/minimaSSL
 	mkdir -p $(dir $(minimassl_slib))
 	cp Minimal-OS-SDK/minimaSSL.slib $(minimassl_slib)
@@ -772,6 +780,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 		build/tests/host/video_gpu_tests build/tests/host/audio_stream_tests build/tests/host/hid_mouse_tests \
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
 		build/tools/mosmedia build/tests/host/os0_tests
+	bash tests/host/tls13_tests.sh
 	./build/tests/host/gfx_blit_tests
 	./build/tests/host/fgpu_raster_tests
 	./build/tests/host/fgpu_bin_tests

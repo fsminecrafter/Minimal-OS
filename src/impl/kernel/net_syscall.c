@@ -607,7 +607,8 @@ static uint64_t net_tls_dispatch(syscall_net_request_t* request) {
 
 static uint64_t net_tls13_dispatch(syscall_net_request_t* request) {
     switch (request->op) {
-    case SYS_NET_TLS13_CONNECT: {
+    case SYS_NET_TLS13_CONNECT:
+    case SYS_NET_TLS13_CONNECT_INSECURE: {
         if (!request->out_handle || !request->host || !request->ip || !request->port)
             return SYS_ERR_INVAL;
         if (!ip_is_configured()) return SYS_ERR_GENERIC;
@@ -622,10 +623,16 @@ static uint64_t net_tls13_dispatch(syscall_net_request_t* request) {
         }
         if (idx < 0) return SYS_ERR_GENERIC;
 
-        tls13_client_t* client = tls13_connect(request->ip, request->port,
-                                               request->host,
-                                               request->timeout_ms ? request->timeout_ms : 15000);
-        if (!client) return SYS_ERR_GENERIC;
+        tls13_error_t error;
+        uint32_t timeout = request->timeout_ms ? request->timeout_ms : 15000;
+        tls13_client_t* client = request->op == SYS_NET_TLS13_CONNECT
+            ? tls13_connect(request->ip, request->port, request->host, timeout, &error)
+            : tls13_connect_insecure(request->ip, request->port, request->host, timeout, &error);
+        if (!client) {
+            if (error.cert == MSSL_OK) return SYS_ERR_GENERIC;
+            *request->out_handle = (uint64_t)error.cert;
+            return SYS_ERR_CERT;
+        }
 
         net_tls13_slot_t* slot = &g_tls13_slots[idx];
         slot->in_use = true;
@@ -748,6 +755,7 @@ static bool net_request_pointers_ok(const syscall_net_request_t* r) {
                    OUT(r->out_from_ip, uint32_t) && OUT(r->out_from_port, uint16_t);
         }
         case SYS_NET_TLS13_CONNECT:
+        case SYS_NET_TLS13_CONNECT_INSECURE:
             return (!r->host || syscall_user_str_ok(r->host, NET_HOST_MAX)) &&
                    OUT(r->out_handle, uint64_t);
         default:
@@ -1025,6 +1033,7 @@ uint64_t sys_net_impl(syscall_net_request_t* user_request) {
             break;
 
         case SYS_NET_TLS13_CONNECT:
+        case SYS_NET_TLS13_CONNECT_INSECURE:
         case SYS_NET_TLS13_SEND:
         case SYS_NET_TLS13_RECV:
         case SYS_NET_TLS13_CLOSE:

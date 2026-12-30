@@ -47,8 +47,9 @@ widget.
   callback, [`easyui.current`](#easyui-current) says which widget fired, so
   one function can serve several widgets.
 - **The main loop** is [`easyui.run`](#easyui-run). It handles events,
-  runs timers, redraws only when something changed and sleeps between
-  frames. Callbacks can change any widget; the window is repainted
+  runs timers, redraws only when something changed and sleeps until the
+  next event or timer, so an app that nobody touches uses no processor
+  time. Callbacks can change any widget; the window is repainted
   afterwards.
 - **Memory.** Widgets live in a fixed table (`EASYUI_MAX_WIDGETS`, 128).
   Widget text holds up to 127 bytes. List and dropdown items are copied to
@@ -85,7 +86,8 @@ include if they clash with your own names.
 | `ONBLUR` | It lost keyboard focus | `0` |
 | `ONKEY` | A key went down while it had focus (on `EASYUI_WINDOW`: any key) | `key \| (modifiers << 8)` |
 | `ONDRAW` | Canvas only: draw your content now | `0` |
-| `ONFRAME` | Window only: once per frame, about 60 times a second | uptime in ms |
+| `ONMOUSE` | Canvas only: the pointer moved over it, moved with a button held that was pressed on it, or a button changed. It does not repaint by itself: call `redraw` if something changed | the buttons held (bit 0 left, 1 right) |
+| `ONFRAME` | Window only: about 60 times a second. The app never sleeps longer while it is set, so set it only while something moves, and remove it with `recallfunc(EASYUI_WINDOW, ONFRAME, 0)` | uptime in ms |
 | `ONCLOSE` | Window only: the close button was clicked | `0` |
 | `ONRESIZE` | Window only: the window changed size | the new width |
 | `ONWHEEL` | Canvas only: the mouse wheel turned over it | `1` up, `-1` down |
@@ -114,16 +116,19 @@ Without an `ONCLOSE` callback, clicking the close button ends `run()`.
 ## Keyboard
 
 Click a widget or press Tab (Shift+Tab backwards) to give it focus; a ring
-in the accent colour shows which one has it.
+in the accent colour shows which one has it, once the keyboard was used.
+[`easyui.keeptab`](#easyui-keeptab) gives Tab to an editor instead.
 
 | Widget | Keys |
 | --- | --- |
 | Button, checkbox, toggle | Space or Enter clicks it |
 | Radio button | Space selects; arrow keys move to the previous/next button of the same group and select it |
 | Slider | Arrows step by `setstep` (default 1); Home and End jump to the ends |
-| Text input | Typing, Backspace, Delete, Left, Right, Home, End; Enter submits; Escape leaves the field |
-| Dropdown | Space or Enter opens it; Up and Down change the selection |
+| Text input | Typing, Backspace, Delete, Left, Right, Home, End; with Shift they select, with Ctrl Left and Right go by words. Ctrl+A selects all, Ctrl+C copies, Ctrl+X cuts, Ctrl+V pastes. Enter submits; Escape leaves the field |
+| Dropdown | Space or Enter opens it; in the open list Up and Down move the mark, Enter chooses and Escape closes. Closed, Up and Down change the selection |
 | List box | Up and Down move the selection; Enter submits |
+
+The number pad types digits and signs, and its Enter is `EASYUI_KEY_ENTER`.
 
 Key codes are USB HID usage codes. `easyui.h` defines the common ones:
 `EASYUI_KEY_ENTER` (40), `_ESCAPE` (41), `_BACKSPACE` (42), `_TAB` (43),
@@ -134,7 +139,7 @@ Key codes are USB HID usage codes. `easyui.h` defines the common ones:
 
 MOSdesk stores the chosen theme as an accent colour in
 `0:/programs/mosdesk/settings.dat`. easyui reads it when the window opens
-and again twice a second, and repaints when it changes. Without MOSdesk
+and again once a second, and repaints when it changes. Without MOSdesk
 (no settings file), the accent is MOSdesk's default blue, `0xFF3DAEE9`.
 
 The other colours match mosWM: the light palette of its dialogs and the
@@ -252,6 +257,38 @@ easyui.pickfile("Open a note", 0, "txt;md", opened);
 While a picker is up the window's widgets ignore input; timers and
 `ONFRAME` keep running. One picker at a time.
 
+The save dialog selects the name without its ending, and asks for a second
+Save before it returns the name of a file that exists.
+
+## An app with a toolbar and a start page
+
+Most MOSdesk apps have the same parts: a toolbar along the top, and a start
+page while nothing is open.
+
+```c
+static int start, save;
+
+static void opened(int chosen) {
+    if (!chosen) return;
+    load(easyui.pickedpath());
+    easyui.setvisible(start, 0);
+    easyui.setenabled(save, 1);
+}
+static void open_file(int v) { easyui.pickfile("Open a note", 0, "txt", opened); }
+static void recent(int row)  { load(easyui.getitem(start, row)); }
+
+int bar = easyui.createtoolbar();
+easyui.addtool(bar, EASYUI_ICON_OPEN, "Open", open_file);
+save = easyui.addtool(bar, EASYUI_ICON_SAVE, "Save", save_file);
+easyui.setenabled(save, 0);
+
+start = easyui.createstartpage(EASYUI_ICON_TEXT, "Open a note",
+                               "Notes are .txt files.", "Open note");
+easyui.recallfunc(start, ONCLICK, open_file);    /* its button */
+easyui.recallfunc(start, ONCHANGE, recent);      /* a file in its list */
+easyui.additem(start, "0:/users/ann/Documents/todo.txt");
+```
+
 ## Limits
 
 | Limit | Value |
@@ -303,8 +340,9 @@ is called, then closes the window.
 **Returns** `0`, so `return easyui.run();` ends `main` with exit code 0.
 
 **Notes** Each frame handles all pending window events, polls the theme,
-runs due timers, fires `ONFRAME`, repaints if anything changed and sleeps
-16 ms.
+runs due timers, fires `ONFRAME`, repaints if anything changed and then
+sleeps until something happens (16 ms at most while `ONFRAME` is set). When
+another thread of the program changes widgets, it looks every 16 ms.
 
 ## `easyui.update`
 
@@ -313,7 +351,7 @@ int easyui.update(void);
 ```
 
 One frame of [`easyui.run`](#easyui-run) without the sleep, for programs
-with their own loop.
+with their own loop. [`easyui.wait`](#easyui-wait) is the sleep.
 
 **Returns** `1` while the app should keep running, `0` once it is closing.
 
@@ -694,8 +732,8 @@ int easyui.createdropdown(int x, int y, int w, int h);
 
 A drop-down list. Add choices with `additem`. Until one is selected it
 shows its text (`"Choose..."`; change it with `settext`). Clicking opens a
-list of up to 8 rows below it (above, if there is no room), which scrolls
-with the wheel.
+list of up to 8 rows below it (above, if there is more room), which scrolls
+with the wheel and shows a check mark at the selected item.
 
 **Returns** the widget, or `0`. `getvalue` is the selected index (`-1` for
 none) and `gettext` the selected item's text.
@@ -1180,6 +1218,8 @@ is running. The value passed is the timer number.
 **Returns** a timer number (1 … 8), or `0` if all timers are in use.
 
 **Notes** Timers run between frames, so their resolution is about 16 ms.
+The window is repainted after each one, unless it called
+[`easyui.unchanged`](#easyui-unchanged).
 To run something once, stop the timer in its own callback.
 
 **Example**
@@ -1482,8 +1522,14 @@ void easyui.setlook(int look);
 ```
 
 `EASYUI_LOOK_AUTO` (the default) follows MOSdesk's window style;
-`EASYUI_LOOK_MODERN` or `EASYUI_LOOK_AERO` keeps one look whatever the user
-picks.
+`EASYUI_LOOK_MODERN`, `EASYUI_LOOK_AERO` or `EASYUI_LOOK_LIQUID` keeps one
+look whatever the user picks.
+
+The modern look is lightly tinted by the colour theme picked in Settings >
+Appearance. The Liquid Glass look is dark frosted glass: the window
+background is see-through and mosWM shows its blurred glass behind it, so
+draw your own backgrounds with some transparency if you want the glass to
+show through them too.
 
 ## `easyui.look`
 
@@ -1491,7 +1537,8 @@ picks.
 int easyui.look(void);
 ```
 
-**Returns** the look in use: `EASYUI_LOOK_MODERN` or `EASYUI_LOOK_AERO`.
+**Returns** the look in use: `EASYUI_LOOK_MODERN`, `EASYUI_LOOK_AERO` or
+`EASYUI_LOOK_LIQUID`.
 
 ## `easyui.pickfile`
 
@@ -1548,5 +1595,127 @@ void easyui.mouse(int* x, int* y, int* buttons);
 
 The pointer in window coordinates (`-1, -1` when it is outside the
 window) and its buttons (bit 0 = left). Any argument may be `NULL`. Useful
-in a canvas's `ONPRESS` or `ONFRAME` to see where a click landed or to
+in a canvas's `ONPRESS` or `ONMOUSE` to see where a click landed or to
 follow a drag.
+
+## `easyui.wait`
+
+```c
+void easyui.wait(int max_ms);
+```
+
+Sleeps until `update()` has something to do, `max_ms` at most: an event, a
+timer, the text cursor. For programs with their own loop:
+
+```c
+while (easyui.update()) easyui.wait(60000);     /* what easyui.run() does */
+```
+
+## `easyui.createtoolbar`
+
+```c
+int easyui.createtoolbar(void);
+int easyui.addtool(int toolbar, int icon, const char* text, easyui_callback clicked);
+void easyui.addtotoolbar(int toolbar, int widget);
+void easyui.addtoolgap(int toolbar);
+```
+
+A bar along the top of the window, `EASYUI_TOOLBAR_HEIGHT` (44) pixels high.
+`addtool` adds a button with an icon (`EASYUI_ICON_...`, or 0) and a text, and
+returns it. `addtotoolbar` puts any widget in: a slider, a toggle, a
+separator (`createseparator(0, 0, 9)`). What comes after `addtoolgap` is at
+the right end.
+
+When the window is too narrow the buttons lose their texts, and show them
+when the pointer rests on them. `easyui.setvalue(tool, 1)` keeps a button
+highlighted, for a tool that is chosen.
+
+## `easyui.createstartpage`
+
+```c
+int easyui.createstartpage(int icon, const char* title, const char* text, const char* button);
+```
+
+What an app shows while nothing is open: an icon, a title, one line of
+explanation and a button (`NULL` for none). It fills the window under the
+toolbar. Paths added with `additem` are listed below the button, at most 6.
+
+**Events** `ONCLICK` for the button, `ONCHANGE` with the index of the path
+that was clicked. Hide it with `setvisible(page, 0)`.
+
+## `easyui.seticon`
+
+```c
+void easyui.seticon(int widget, int icon);
+void easyui.drawicon(int icon, int x, int y, int size, uint32_t argb);
+```
+
+`seticon` puts an icon on a button, before its text or alone when the text is
+empty. `drawicon` draws one in `ONDRAW`, `size` pixels wide and high. The
+icons are the `EASYUI_ICON_...` names in `easyui.h`; they are lines, sharp at
+every size.
+
+## `easyui.selectall`
+
+```c
+void easyui.selectall(int textinput);
+```
+
+Selects the text of an input, so that typing replaces it.
+
+## `easyui.ask`
+
+```c
+void easyui.ask(const char* title, const char* text, const char* yes, const char* no,
+                easyui_callback done);
+```
+
+A question with three buttons. `done` gets `1` for `yes`, `0` for `no` and
+`-1` for Cancel or Escape.
+
+```c
+static void answered(int answer) {
+    if (answer == 1 && !save_file()) return;
+    if (answer >= 0) easyui.quit();
+}
+static void closing(int v) {
+    if (!changed) easyui.quit();
+    else easyui.ask("Save your changes?", path, "Save", "Don't save", answered);
+}
+easyui.recallfunc(EASYUI_WINDOW, ONCLOSE, closing);
+```
+
+## `easyui.keeptab`
+
+```c
+void easyui.keeptab(int on);
+```
+
+`1`: while no widget has the focus, the Tab key goes to the window's `ONKEY`
+and does not move the focus. For editors and terminals.
+
+## `easyui.active`
+
+```c
+int easyui.active(void);
+```
+
+**Returns** `1` while the window has the keyboard. Stop blinking when it
+does not.
+
+## `easyui.unchanged`
+
+```c
+void easyui.unchanged(void);
+```
+
+Called in a timer: nothing changed, so the window need not be repainted
+because of it.
+
+```c
+static void look(int timer) {
+    int now = songs_playing();
+    if (now == shown) easyui.unchanged();
+    else show(now);
+}
+```

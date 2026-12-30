@@ -5,7 +5,9 @@
 #include "x86_64/scheduler.h"
 #include "x86_64/spinlock.h"
 #include "x86_64/uvm.h"
+#include "x86_64/waitq.h"
 #include "string.h"
+#include "time.h"
 
 #define WINDOW_MIN_WIDTH 64u
 #define WINDOW_MIN_HEIGHT 48u
@@ -180,7 +182,7 @@ static uint64_t enter_shared(managed_window_t* window) {
     return SYS_SUCCESS;
 }
 
-static bool push_event(managed_window_t* window,
+static bool queue_event(managed_window_t* window,
                        const syscall_window_event_t* event) {
     if (event->type == SYSCALL_WINDOW_EVENT_RESIZED ||
         event->type == SYSCALL_WINDOW_EVENT_MINIMIZED ||
@@ -220,6 +222,57 @@ static bool push_event(managed_window_t* window,
     window->events[index].id = window->info.id;
     window->event_count++;
     return true;
+}
+
+// The owner may be asleep in SYS_WINDOW_WAIT_EVENT. (Lock order: the window
+// lock, then the wait queue's.)
+static void wake_owner(const managed_window_t* window) {
+    waitq_wake(g_windows, window->info.owner_pid, UINT32_MAX);
+}
+
+static bool push_event(managed_window_t* window,
+                       const syscall_window_event_t* event) {
+    const bool queued = queue_event(window, event);
+    wake_owner(window);         // also when it is full: it is not reading
+    return queued;
+}
+
+// SYS_WINDOW_WAIT_EVENT: sleeps until one of the caller's windows (or just
+// `id`) has an event to read, or `timeout_ms` is over.
+typedef struct {
+    uint64_t pid;
+    uint32_t id;
+    bool found;
+} event_wait_t;
+
+// Runs under the wait queue's lock, so without the window lock. A stale look
+// is harmless: queueing an event wakes whoever went to sleep before it.
+static bool nothing_to_read(void* ctx) {
+    event_wait_t* wait = (event_wait_t*)ctx;
+    wait->found = false;
+    for (uint32_t i = 0; i < SYSCALL_WINDOW_MAX_WINDOWS; i++) {
+        const volatile managed_window_t* window = &g_windows[i];
+        if (!window->active || window->info.owner_pid != wait->pid ||
+            (wait->id && window->info.id != wait->id))
+            continue;
+        wait->found = true;
+        if (__atomic_load_n(&window->event_count, __ATOMIC_ACQUIRE))
+            return false;
+    }
+    return wait->found;         // no such window (any more): nothing to wait for
+}
+
+static uint64_t wait_event(uint32_t id, uint32_t timeout_ms, uint64_t pid) {
+    if (timeout_ms > SYSCALL_WINDOW_MAX_WAIT_MS)
+        timeout_ms = SYSCALL_WINDOW_MAX_WAIT_MS;
+    event_wait_t wait = {.pid = pid, .id = id};
+    const uint64_t deadline = time_get_uptime_ms() + timeout_ms + 1u;
+    while (nothing_to_read(&wait)) {
+        if (waitq_wait(g_windows, pid, nothing_to_read, &wait, deadline) ==
+            WAITQ_TIMEOUT)
+            return SYS_ERR_TIMEDOUT;
+    }
+    return wait.found ? SYS_SUCCESS : SYS_ERR_NOTFOUND;
 }
 
 // For an event the window must get: with the queue full, the oldest pointer
@@ -443,6 +496,9 @@ uint64_t window_manager_syscall(const syscall_window_request_t* request,
         return SYS_SUCCESS;
     }
 
+    if (request->op == SYS_WINDOW_WAIT_EVENT)
+        return wait_event(request->id, request->capacity, caller_pid);
+
     uint64_t lock_flags = spinlock_acquire(&g_window_lock);
     bool is_manager = caller_pid && caller_pid == g_window_manager_pid &&
                       is_window_manager;
@@ -479,6 +535,8 @@ uint64_t window_manager_syscall(const syscall_window_request_t* request,
     uint64_t result = SYS_SUCCESS;
     switch (request->op) {
         case SYS_WINDOW_CLOSE:
+            __atomic_store_n(&window->active, false, __ATOMIC_RELEASE);
+            wake_owner(window);         // it may be waiting for its events
             window_free(window);
             if (g_focused_window == window->info.id) g_focused_window = 0;
             memset(window, 0, sizeof(*window));

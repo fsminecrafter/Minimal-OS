@@ -21,7 +21,7 @@ If only ten things get done, take these, in this order:
 4. Turn on SMEP, SMAP and the stack protector in the kernel.
 5. Make MinimaFS survive a power cut, and add a disk check tool.
 6. Fix the known bugs of the Files windows.
-7. One clipboard for all apps.
+7. ~~One clipboard for all apps.~~ Done.
 8. PNG and JPEG in Photos.
 9. Job system, allocator and profiler for the engine (E0).
 10. USB hubs and gamepads (OS-8).
@@ -49,6 +49,16 @@ Settings > Display changes the resolution
 every window, with the programs' own icons. Alt+Tab, Alt+F4 and the Windows key
 work, and typing in the open menu searches it.
 
+## Done: apps that belong together
+
+Every built-in app has the same toolbar, start page, file dialogs and colours,
+made with [easyui](easyui.md). Paint saves pictures. All programs share one
+[clipboard](clipboard.md) for text. Programs wait for events
+([windows.md](windows.md#mos_window_wait_event)) instead of looking 60 times a
+second: twelve open and unused apps took about 90 % of a processor core in QEMU
+before, and take under 3 % now. Settings > Display has a drop-down list of
+resolutions.
+
 ## 1. Minimal-OS core
 
 | When | Item | Why | Where | Size | Done when |
@@ -73,7 +83,8 @@ work, and typing in the open menu searches it.
 | Now | Fix the Files window bugs | On the 0.4.54 list | `mosWM/main.c` (`browser_*`) | S | Each has a written reproduction that no longer works |
 | Now | Test compositing from shared frames (H4) | It replaces a copy per frame, but nobody has tested it | `mosWM/main.c` | S | Screenshots match the old path; the frame time is measured |
 | Now | Split `mosWM/main.c` | 10,782 lines: compositor, Files, menus and settings in one file make every change risky | `mosWM/` | M | One file per part, same screenshots before and after |
-| Next | One clipboard for all apps | Text can't be copied from one app to another; Files has a clipboard only for files | mosWM window protocol, `easyui`, Edit, Code, Terminal, Mxplorer | M | Copy in Mxplorer, paste in Edit |
+| Next | Select and copy text on web pages; pictures on the clipboard | All apps share one text clipboard now, but Mxplorer copies only its address | `Mxplorer`, `SYS_CLIPBOARD` | M | Copy a sentence in Mxplorer, paste it in Edit |
+| Next | A light or dark setting for all apps | Each app decides for itself now | Settings, `easyui`, `mosWM` | S | One switch changes every app |
 | Next | Snap windows with the keyboard | Alt+Tab, Alt+F4 and the Windows key work; snapping still needs the mouse | `mosWM` | S | A key puts the window on a side |
 | Next | Notifications with a history | Pop-ups vanish; there is no place to look them up | `mosWM`, `popup` service | M | A missed message can be read later |
 | Next | Screenshots and a lock screen | Basic, and the lock needs only the existing login | `mosdesk/main.c`, `mosWM` | S each | Print Screen saves a picture; Super+L asks for the password |
@@ -102,14 +113,14 @@ export work. The gaps, checked against the engine's source:
 
 | App | Now | Next | Later |
 | --- | --- | --- | --- |
-| **Photos** | PNG and JPEG (Mxplorer already decodes them: share `image_decode.c`), zoom and pan | Slideshow, full screen | Crop, rotate, save |
+| **Photos** | PNG and JPEG (Mxplorer already decodes them: share `image_decode.c`) | Slideshow, full screen | Crop, rotate, save |
 | **Video** | Full screen, volume | Speed, resume where you stopped | Subtitles |
 | **Code** | Search in all files, UTF-8 (drawn as `?` today), build output in a panel | Split view, go to definition | Debugger |
 | **Tasks** | Details for one process: its threads, start time, path | History graphs per process | Limits per process |
-| **Edit** | UTF-8 (drawn as `?` today), mouse wheel in the text | Files over 256 KB | Recover unsaved text after a crash |
-| **Paint** | Open, save, undo | Shapes, fill, text, colour picker | Layers |
+| **Edit** | UTF-8 (drawn as `?` today) | Files over 256 KB | Recover unsaved text after a crash |
+| **Paint** | Shapes, text, any colour | Select and move, picture size | Layers |
 | **Mxplorer** | Certificate details behind the padlock | POST forms, WebP and SVG pictures, web fonts | Canvas, WebSockets, `<audio>`, one process per tab |
-| **Terminal** | Copy and paste (needs the shared clipboard) | Tabs, search in the output | - |
+| **Terminal** | Tabs | Search in the output | - |
 | **New apps** | Archives (unpack `.mpkg` and `.zip`) | An app store on top of Deliver, **after** packages are signed | Mail, calendar |
 
 Mxplorer should be the first app in a process of its own per tab: it runs code

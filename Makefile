@@ -349,7 +349,7 @@ tools-payload:
 	root=$$(Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"); \
 	mkdir -p $(dir $(tools_mpkg)); \
 	if [ "$(SDK)" = 1 ]; then \
-		"$$root/../cross/bin/x86_64-minimalos-linux-musl-gcc" -O2 -s -Wall -o $(msdk_program) Minimal-OS-SDK/programs/msdk/msdk.c; \
+		"$$root/../cross/bin/x86_64-minimalos-linux-musl-gcc" --sysroot="$$root/../sysroot" -O2 -s -Wall -o $(msdk_program) Minimal-OS-SDK/programs/msdk/msdk.c; \
 	fi; \
 	$(MKPKG) "$$root" $(tools_mpkg) --store $(addprefix --add ,$(if $(filter 1,$(SDK)),$(sdk_add)) $(TOOLS_ADD)); \
 	if ! [ $(tools_mpkg).gz -nt $(tools_mpkg) ]; then \

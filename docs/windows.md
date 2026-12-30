@@ -142,6 +142,48 @@ window, a short pitch or a NULL buffer, `SYS_ERR_NOTFOUND` /
 mos_window_present(id, px, W * 4, cx, cy, 32, 32);
 ```
 
+## Shared frames (`mos_window_surface_*`)
+
+`mos_window_present` copies your pixels into the window. To avoid the copy, map the
+window's frame buffers and draw into them directly:
+
+```c
+mos_window_surface_t sf;
+if (mos_window_surface_map(id, &sf) == SYS_SUCCESS) {
+    uint32_t* px = mos_window_surface_back(&sf);      /* rows: sf.info.pitch bytes */
+    /* ... draw ... */
+    mos_window_surface_present(id, &sf, x, y, w, h);  /* damage rect; swaps buffers */
+}
+```
+
+A window has two buffers (double buffering). The manager shows the front one, you draw
+into the other, and `mos_window_surface_present` publishes it (the kernel only records
+which buffer and which rectangle changed; mosWM recomposites just that rectangle). The
+damage is what differs from the buffer shown before: after drawing only a rectangle,
+copy the old front buffer into the back buffer first, or present everything
+(`width == height == 0`).
+
+| Call | Purpose |
+| --- | --- |
+| `mos_window_map_frame(id, &shared)` | Raw `SYS_WINDOW_MAP_FRAME`: fills `syscall_window_shared_t` (`address`, `buffer_stride`, `width`, `height`, `pitch`, `generation`, `front`) |
+| `mos_window_present_shared(id, buffer, x, y, w, h)` | Raw `SYS_WINDOW_PRESENT_SHARED` |
+| `mos_window_take_damage(id, &shared)` | Window manager only: damage since the last call |
+| `mos_window_surface_map` / `_back` / `_present` / `_unmap` | The convenient form above |
+
+**Resizing.** A resize replaces both buffers. After `SYSCALL_WINDOW_EVENT_RESIZED`
+call `mos_window_surface_map` again (new address and size, `generation` + 1, front 0,
+the old picture copied into buffer 0) and `mos_window_surface_unmap` the old surface
+first. A stale mapping stays readable and writable until you unmap it, but nothing you
+write there is shown. Closing the window does not unmap anything; the frames are freed
+when the last mapping (yours, the window manager's) is gone or its process ends.
+
+`mos_window_present` still works on a mapped window (it writes into the front buffer).
+Errors: `SYS_ERR_NOMEM` (no contiguous memory, or over the 128 MiB limit of shared
+frames), `SYS_ERR_INVAL` (bad buffer number or rectangle, or not mapped yet),
+`SYS_ERR_PERM`. `mos_vm_decommit` of the mapping is refused (`SYS_ERR_INVAL`), and
+`mos_vm_unmap` / `mos_vm_protect` must cover the whole mapping; protect may only
+lower access.
+
 ## `mos_window_next_event`
 
 ```c
@@ -194,6 +236,13 @@ Event types:
   merged (only the newest resize is kept), and consecutive mouse moves with
   the same buttons are merged, so a slow program loses detail but not
   clicks. Drain the queue every frame.
+- Key repeat: while a key is held, the window manager (mosWM) sends it
+  again as a key-down (`buttons` 1) after about 420 ms, then about 30
+  times a second, until it is released. These repeats have
+  `reserved[0] == 1`; `SYSCALL_WINDOW_KEY_IS_REPEAT(&ev)` tests it. Text
+  input should take them; toggles and game actions that should happen once
+  per press skip them. Modifier keys never repeat. easyui apps get the
+  repeats as ordinary `ONKEY` calls.
 - Common HID codes: `a`-`z` 4-29, `1`-`9` 30-38, `0` 39, Enter 40,
   Escape 41, Backspace 42, Tab 43, Space 44, Right 79, Left 80, Down 81,
   Up 82.
@@ -209,6 +258,35 @@ while (mos_window_next_event(id, &ev) == SYS_SUCCESS) {
     else if (ev.type == SYSCALL_WINDOW_EVENT_RESIZED) resize_buffer(ev.width, ev.height);
 }
 ```
+
+## `mos_window_wait_event`
+
+```c
+uint64_t mos_window_wait_event(uint32_t id, uint32_t timeout_ms);
+```
+
+Sleeps until the window has an event, without using the processor.
+
+| Parameter | Description |
+| --- | --- |
+| `id` | Window, or `0` for any window of this program |
+| `timeout_ms` | How long at most, up to `SYSCALL_WINDOW_MAX_WAIT_MS` (60000) |
+
+**Returns** `SYS_SUCCESS` when there is an event (take it with
+`mos_window_next_event`), `SYS_ERR_AGAIN` when the time was up.
+
+**Example**
+
+```c
+for (;;) {
+    while (mos_window_next_event(id, &ev) == SYS_SUCCESS) handle(&ev);
+    if (changed) draw();
+    mos_window_wait_event(id, 60000);
+}
+```
+
+Do not `mos_sleep(16)` in a loop instead: a dozen open programs that do so
+keep the processor busy all the time.
 
 ## `mos_window_dispatch_events`
 

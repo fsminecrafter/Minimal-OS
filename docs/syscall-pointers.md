@@ -63,6 +63,7 @@ after the checks.
 | SYS_MOUSE GET_STATE | `arg1` | write | `sizeof(syscall_mouse_state_t)` | none | checked |
 | SYS_INPUT_READ | request; `events` (write); `dropped_count` (write, optional) | | `capacity * sizeof(event)`, 8 | yes | yes; request copied |
 | SYS_WINDOW | request; PRESENT `pixels` (read); GET_INFO `info`, LIST `windows`, NEXT_EVENT `event` (write); GET_FRAME `frame` struct (read) and `frame->pixels` (write); POST_EVENT `event` (read) | | formulas in `sys_window_impl` | yes | yes; request, frame struct and posted event copied |
+| SYS_CLIPBOARD | SET `text` (read), GET `text` (write, optional) | | `length` (at most 1 MiB) | - | yes; the text is copied into and out of the kernel |
 | SYS_GPU | request; INFO `out`; UPLOAD_BUFFER, CREATE_PROGRAM, SUBMIT, WRITE_SURFACE `data` (read); READBACK `out` (write) | | `bytes`, `pitch*(h-1)+row` | yes | yes; request copied once, only `handle` is written back |
 | SYS_MEDIA | request; DECODE_TILES `frame` (read), `pixels` (write); CONVERT_YCBCR planes struct and planes; DECODE_H264 `frame` struct, `data`, `pixels` | | `frame_bytes`, `w*h*4`, plane sizes | yes | yes; request copied; tile frame copied into the kernel (see FGPU/media below) |
 | SYS_STORAGE | request; LIST `devices` | write | `capacity * sizeof` | yes | yes; fields read once |

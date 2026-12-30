@@ -293,6 +293,7 @@ typedef struct {
 #define SYSCALL_WINDOW_MAX_TITLE 64u
 #define SYSCALL_WINDOW_MAX_WINDOWS 64u
 #define SYSCALL_WINDOW_MAX_EVENTS 16u
+#define SYSCALL_WINDOW_MAX_WAIT_MS 60000u
 
 typedef enum {
     SYS_WINDOW_CREATE = 1,
@@ -312,6 +313,10 @@ typedef enum {
     SYS_WINDOW_MAP_FRAME,        // map the window's frame buffers (owner: RW, manager: RO)
     SYS_WINDOW_PRESENT_SHARED,   // owner: buffer `flags` is ready, damage x/y/width/height
     SYS_WINDOW_TAKE_DAMAGE,      // manager: damage since the last call + current buffer
+    // Sleep until window `id` (0: any window the caller created) has an event
+    // to read, at most `capacity` milliseconds (SYSCALL_WINDOW_MAX_WAIT_MS).
+    // SYS_SUCCESS, SYS_ERR_TIMEDOUT, or SYS_ERR_NOTFOUND without such a window.
+    SYS_WINDOW_WAIT_EVENT,
 } syscall_window_op_t;
 
 // A window that has been mapped with SYS_WINDOW_MAP_FRAME has two buffers
@@ -1430,6 +1435,21 @@ typedef struct {
     char     name[32];         // the screen's name, "" = not known
     char     adapter[64];      // the graphics card
 } syscall_display_info_t;
+
+// SYS_CLIPBOARD: the text every program copies to and pastes from. It is
+// kept in memory only, and any program can read it (as on other systems).
+//   SYS_CLIPBOARD_SET:     rsi = text, rdx = its length in bytes, at most
+//                          SYS_CLIPBOARD_MAX (0 empties it). SYS_SUCCESS or
+//                          an error, which leaves the old text.
+//   SYS_CLIPBOARD_GET:     rsi = buffer, rdx = its size. Copies as much as
+//                          fits (no terminating 0) and returns the whole
+//                          length: call with a size of 0 to ask for it.
+//   SYS_CLIPBOARD_CHANGES: a number that changes with every SET.
+#define SYS_CLIPBOARD 59
+#define SYS_CLIPBOARD_SET     1u
+#define SYS_CLIPBOARD_GET     2u
+#define SYS_CLIPBOARD_CHANGES 3u
+#define SYS_CLIPBOARD_MAX (1024u * 1024u)
 
 // The environment: a program's entry point gets it as its third argument
 // (RDI = argc, RSI = argv, RDX = envp), a NULL-terminated array of

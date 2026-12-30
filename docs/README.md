@@ -15,6 +15,7 @@ truth; these pages describe them as of SDK v1.1 and the kernel's
 | [Strings and memory](strings.md) | `string.h` | `strlen`, `strcmp`, `strstr`, `memcpy`, constant-time compare … |
 | [Formatted output](output.md) | `stdio.h`, `iostream` | `printf` and `std::cout` |
 | [Windows](windows.md) | `window.h` | mosWM windows: create, draw, present, events |
+| [Clipboard](clipboard.md) | `clipboard.h` | Copy and paste text between programs |
 | [easyui widgets](easyui.md) | `easyui.h` | Buttons, sliders, text inputs, radio buttons, lists and more, in the MOSdesk theme |
 | [Pop-ups](popup.md) | `popup.h` | Message, warning, error and crash pop-ups in a window of their own; the automatic crash pop-up; which programs crashed |
 | [Text in your own pixels](font.md) | `font.h` | `draw_text` / `text_width`: smooth Inter text (bitmap fallback) in any pixel buffer |

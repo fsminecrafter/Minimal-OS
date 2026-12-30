@@ -1,5 +1,6 @@
 #include "x86_64/bootanim.h"
 #include "x86_64/display.h"
+#include "x86_64/clipboard.h"
 #include "x86_64/syscall.h"
 #include "x86_64/cpu_simd.h"
 #include "x86_64/wm_watchdog.h"
@@ -1689,6 +1690,9 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
                 default:              regs->rax = SYS_ERR_INVAL; return;
             }
         }
+        case SYS_CLIPBOARD:
+            regs->rax = clipboard_syscall(regs->rdi, regs->rsi, regs->rdx);
+            return;
         case SYS_DISPLAY:
             regs->rax = sys_display_impl(regs->rdi, regs->rsi, regs->rdx, regs->r10);
             return;

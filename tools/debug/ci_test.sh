@@ -15,7 +15,7 @@ READY="=== TERMINAL READY ==="
 BROKEN="KERNEL PANIC|UNHANDLED CPU EXCEPTION"
 
 echo "[ci] Building kernel..."
-make -C "$WORKDIR" build-x86_64
+make -C "$WORKDIR" TOOLS="${TOOLS:-0}" build-x86_64
 
 echo "[ci] Starting QEMU (headless), logging serial to $SERIAL_OUT"
 rm -f "$SERIAL_OUT"

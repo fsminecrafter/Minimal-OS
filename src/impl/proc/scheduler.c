@@ -155,11 +155,18 @@ static process_t* rq_pop(percpu_runqueue_t* rq, uint32_t level) {
 // The best queued process that no CPU is still switching away from (a
 // process another CPU queued for us while its registers and stack are
 // still live over there must wait; `self` is the one running here).
-static process_t* rq_pop_runnable(percpu_runqueue_t* rq, process_t* self) {
+// The boot core's idle loop is in the queue like a process, but it is only
+// taken with `idle_too`, and then only if there is nothing else: in line with
+// the rest it got a turn, asleep until the next tick, after every short task,
+// which cost a busy program on that core a third of its time.
+static process_t* g_boot_idle;
+
+static process_t* rq_take(percpu_runqueue_t* rq, process_t* self, bool idle_loop) {
     for (uint32_t level = 0; level < SCHED_NUM_LEVELS; level++) {
         process_t* prev = NULL;
         for (process_t* p = rq->head[level]; p; prev = p, p = p->rq_next) {
             if (p->on_cpu && p != self) continue;
+            if ((p == g_boot_idle) != idle_loop) continue;
             if (prev) prev->rq_next = p->rq_next;
             else      rq->head[level] = p->rq_next;
             if (rq->tail[level] == p) rq->tail[level] = prev;
@@ -169,6 +176,11 @@ static process_t* rq_pop_runnable(percpu_runqueue_t* rq, process_t* self) {
         }
     }
     return NULL;
+}
+
+static process_t* rq_pop_runnable(percpu_runqueue_t* rq, process_t* self, bool idle_too) {
+    process_t* p = rq_take(rq, self, false);
+    return p || !idle_too || !g_boot_idle ? p : rq_take(rq, self, true);
 }
 
 static uint32_t rq_total(percpu_runqueue_t* rq) {
@@ -247,7 +259,7 @@ static void kick_if_idle(uint32_t cpu) {
     if (cpu >= MAX_CPUS || smp_is_master_core_id(cpu) || !g_cpus[cpu].online) return;
     if (cpu == smp_current_cpu_id()) return;
     process_t* cur = smp_current_process_for_cpu(cpu);
-    if (!cur || scheduler_is_idle_process(cur)) smp_send_resched(cpu);
+    if (!cur || scheduler_is_idle_process(cur) || cur == g_boot_idle) smp_send_resched(cpu);
 }
 
 // Queues a not-yet-queued process on `cpu`. With require_ready the push is
@@ -723,9 +735,8 @@ bool scheduler_is_idle_process(const process_t* proc) {
 
 // The boot core has no idle context of its own: once main() is done, the process it carries on as
 // ("busy", renamed "idle") becomes its idle loop (scheduler_boot_idle_loop). It counts as idle in the
-// core's usage and gets no CPU time, like the APs' idle contexts.
-static process_t* g_boot_idle;
-
+// core's usage and gets no CPU time, like the APs' idle contexts. rq_pop_runnable() keeps it out of
+// the way of real work.
 bool scheduler_is_boot_idle(const process_t* proc) { return proc && proc == g_boot_idle; }
 
 void scheduler_boot_idle_loop(void) {
@@ -904,7 +915,10 @@ static void schedule_irqs_off(void) {
 
     process_t* next = NULL;
     for (;;) {
-        next = rq_pop_runnable(rq, old);
+        bool old_goes_on = old && old != idle && old != g_boot_idle &&
+                           (old->state == PROCESS_RUNNING || old->state == PROCESS_READY) &&
+                           (old->privilege != PROC_PRIVILEGE_USER || scheduler_cpu_allowed(old, cpu_id));
+        next = rq_pop_runnable(rq, old, !old_goes_on);
         if (!next) break;
 
         if (next->state == PROCESS_ZOMBIE || next->state == PROCESS_TERMINATED) {
@@ -1332,7 +1346,7 @@ void scheduler_ipi(void) {
     if (!p) return;
     uint32_t cpu = smp_current_cpu_id();
     if (p->state == PROCESS_ZOMBIE || p->state == PROCESS_TERMINATED) { schedule(); return; }
-    if (scheduler_is_idle_process(p)) {
+    if (scheduler_is_idle_process(p) || scheduler_is_boot_idle(p)) {
         if (cpu < MAX_CPUS && rq_total(&g_runqueues[cpu]) > 0) schedule();
         return;
     }

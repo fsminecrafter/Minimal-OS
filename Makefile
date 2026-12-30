@@ -175,6 +175,9 @@ build/impl/%.o: src/impl/%.c $(header_files)
 
 build/impl/kernel/main.o: FORCE
 
+# Folders are searched as text, with interrupts off.
+build/impl/filesystem/minimafs.o: KERNEL_CFLAGS += -O2 -mgeneral-regs-only
+
 # -O2: public-key arithmetic is slow without it, and syscalls run it with
 # interrupts off.
 build/minimaSSL/%.o: Minimal-OS-SDK/libraries/minimaSSL/src/%.c $(header_files) $(minimassl_headers)
@@ -318,6 +321,42 @@ gpu-setup:
 gpu-remove:
 	tools/gpu/setup-gpu.sh --out $(GPU_FIRMWARE_DIR) --remove
 
+# What developers get on the ISO: the boot module "mostools", which setup
+# unpacks at the root of the drive.
+#   TOOLS=1   (the default) the C and C++ compiler, 0:/gcc. The SDK's
+#             toolchain/build.sh makes it from source, once: 15 to 40 minutes.
+#             After that it comes from TOOLCHAIN_CACHE. TOOLS=0 leaves it out.
+#   SDK=1     the SDK as well, 0:/sdk, with msdk, which builds .run apps.
+# TOOLS_ADD puts more on the drive: TOOLS_ADD="work/a.c=path/to/a.c".
+TOOLS ?= 1
+SDK ?= 0
+TOOLS_ADD ?=
+TOOLCHAIN_CACHE ?= $(HOME)/.cache/minimal-os/toolchain
+tools_on = $(filter 1,$(TOOLS) $(SDK))
+tools_mpkg := build/tools/mostools.mpkg
+msdk_program := build/tools/msdk
+sdk_parts := include docs examples crt0.c slibcrt.c link.ld README.md LICENSE
+sdk_add = $(foreach part,$(sdk_parts),sdk/$(part)=Minimal-OS-SDK/$(part)) gcc/bin/msdk=$(msdk_program)
+# The package stays in build/ and is put on the ISO by name.
+tools_graft = $(if $(tools_on),boot/mostools.mpkg.gz=$(tools_mpkg).gz)
+
+.PHONY: toolchain tools-payload
+toolchain:
+	@Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"
+
+tools-payload:
+	@if [ -z "$(tools_on)" ]; then exit 0; fi; set -e; \
+	root=$$(Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"); \
+	mkdir -p $(dir $(tools_mpkg)); \
+	if [ "$(SDK)" = 1 ]; then \
+		"$$root/../cross/bin/x86_64-minimalos-linux-musl-gcc" -O2 -s -Wall -o $(msdk_program) Minimal-OS-SDK/programs/msdk/msdk.c; \
+	fi; \
+	$(MKPKG) "$$root" $(tools_mpkg) --store $(addprefix --add ,$(if $(filter 1,$(SDK)),$(sdk_add)) $(TOOLS_ADD)); \
+	if ! [ $(tools_mpkg).gz -nt $(tools_mpkg) ]; then \
+		gzip -9 -n -c $(tools_mpkg) > $(tools_mpkg).part; mv $(tools_mpkg).part $(tools_mpkg).gz; \
+	fi; \
+	echo "tools: the compiler$(if $(filter 1,$(SDK)), and the SDK) on the ISO as boot/mostools.mpkg.gz"
+
 .PHONY: build-x86_64
 build-x86_64: minimaSSL-slib $(source_object_files) $(audio_object_files)
 	mkdir -p dist/x86_64
@@ -326,9 +365,10 @@ build-x86_64: minimaSSL-slib $(source_object_files) $(audio_object_files)
 	$(MAKE) --no-print-directory installer-payload
 	$(MAKE) --no-print-directory firmware-payload
 	$(MAKE) --no-print-directory games-payload
+	$(MAKE) --no-print-directory tools-payload
 	# grub-mkrescue makes a BIOS + UEFI hybrid image when both GRUB
 	# platforms are installed (grub-pc-bin, grub-efi-amd64-bin, mtools).
-	grub-mkrescue -o dist/x86_64/kernel.iso targets/x86_64/iso
+	grub-mkrescue -o dist/x86_64/kernel.iso targets/x86_64/iso $(tools_graft)
 
 .PHONY: clean
 clean:
@@ -780,7 +820,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 		build/tests/host/fgpu_bin_tests build/tests/host/fgpu_mip_tests build/tests/host/fgpu_ir_tests build/tests/host/fgpu_jit_tests build/tests/host/nv_hw_tests build/tests/host/nv_sass_tests \
 		build/tests/host/video_gpu_tests build/tests/host/audio_stream_tests build/tests/host/hid_mouse_tests \
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
-		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests
+		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests build/tests/host/minimafs_tests
 	bash tests/host/tls13_tests.sh
 	./build/tests/host/gfx_blit_tests
 	./build/tests/host/fgpu_raster_tests
@@ -800,6 +840,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/hid_mouse_tests
 	./build/tests/host/os0_tests
 	./build/tests/host/bootcfg_tests
+	./build/tests/host/minimafs_tests
 
 build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules/Audio/audio_streams.c $(header_files)
 	mkdir -p $(dir $@)
@@ -808,6 +849,10 @@ build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules
 build/tests/host/bootcfg_tests: tests/host/bootcfg_tests.c src/impl/install/bootcfg.c src/impl/storage/fat32.c $(header_files)
 	mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+build/tests/host/minimafs_tests: tests/host/minimafs_tests.c src/impl/filesystem/minimafs.c $(header_files)
+	mkdir -p $(dir $@)
+	$(HOSTCC) -std=gnu11 -g -O1 -fsanitize=address,undefined -DMINIMAFS_HOST_TEST -fno-builtin -iquote src/intf $(filter %.c,$^) -lpthread -o $@
 
 build/tests/host/hid_mouse_tests: tests/host/hid_mouse_tests.c src/modules/USB/hid_mouse.c src/intf/mouse/hid_mouse.h
 	mkdir -p $(dir $@)

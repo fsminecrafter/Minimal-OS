@@ -112,7 +112,7 @@ jobs:
 
       # ===== Build project =====
       - name: Build
-        run: make
+        run: make TOOLS=0
 
       # ===== Host unit tests =====
       - name: Host tests

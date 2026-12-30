@@ -22,6 +22,7 @@ typedef struct stdio_sink stdio_sink_t;
 uint64_t proc_spawn(const syscall_spawn_t* request);
 uint64_t proc_wait_child(uint64_t pid, uint64_t flags, syscall_wait_t* out);
 uint64_t proc_spawn_read(uint64_t pid, void* out, uint64_t size);
+uint64_t proc_stdin(uint64_t op, uint64_t a, uint64_t b, uint64_t c);
 uint64_t proc_chdir(const char* path);
 uint64_t proc_getcwd(char* out, uint64_t capacity);
 
@@ -39,6 +40,9 @@ int proc_stdio_write(process_t* proc, int fd, const char* buf, uint64_t len);
 // working directory, environment and output, and the caller may SYS_WAIT
 // for it. `path` is already normalized. Returns the pid or an error.
 uint64_t proc_exec_inherit(const char* path, int extra_argc, const char** extra_argv);
+
+// Ends a program together with the helpers it started (see spawn.c).
+void proc_end_family(process_t* proc);
 
 // Drops a reference to a sink, writing out what is buffered when it was
 // the last one. Process context only (may do disk I/O).

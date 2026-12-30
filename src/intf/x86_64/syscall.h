@@ -1180,7 +1180,7 @@ typedef struct {
     const char* stdout_path;        // NULL: wherever the caller's output goes; else a
                                     // file (replaced) that receives the child's output
     const char* stderr_path;        // the same for stderr; may name the same file
-    uint64_t flags;                 // 0, or SYS_SPAWN_PIPE
+    uint64_t flags;                 // SYS_SPAWN_PIPE, SYS_SPAWN_STDIN
     uint64_t stack_size;            // bytes of main stack; 0: the default (8 MiB).
                                     // Between 64 KiB and 1 GiB. Stack pages only
                                     // take memory once they are used.
@@ -1192,6 +1192,12 @@ typedef struct {
 // write to the same pipe. A full pipe makes the writer wait; output written
 // after the caller waited for the child (or ended) is dropped.
 #define SYS_SPAWN_PIPE (1ull << 0)
+
+// syscall_spawn_t.flags: the child gets a standard input that the caller fills
+// with SYS_STDIN_WRITE. Without this it shares the caller's. A program that
+// was started without any (by the kernel's own terminal, from the desktop)
+// finds its input empty and at its end.
+#define SYS_SPAWN_STDIN (1ull << 1)
 
 // SPAWN_READ: rdi = child pid, rsi = buffer, rdx = its size. Takes what a
 // child started with SYS_SPAWN_PIPE has printed. Never sleeps. Returns the
@@ -1450,6 +1456,25 @@ typedef struct {
 #define SYS_CLIPBOARD_GET     2u
 #define SYS_CLIPBOARD_CHANGES 3u
 #define SYS_CLIPBOARD_MAX (1024u * 1024u)
+
+// FTRUNCATE: rdi = file opened for writing, rsi = length. Shorter drops the
+// end, longer adds zeros. (Writing alone never makes a file shorter.) Like
+// every write it reaches the disk when the file is closed.
+#define SYS_FTRUNCATE 60
+
+// SYS_STDIN: what is typed for a program, or otherwise given to it to read.
+//   SYS_STDIN_READ:  rsi = buffer, rdx = its size. Waits until there is
+//                    something and returns the number of bytes; 0 at the end
+//                    of the input.
+//   SYS_STDIN_WRITE: rsi = pid of a child started with SYS_SPAWN_STDIN,
+//                    rdx = bytes, r10 = how many. Never sleeps. Returns how
+//                    many it took; SYS_ERR_AGAIN when the child has to read
+//                    some first; SYS_ERR_NOTFOUND when there is no such child.
+//   SYS_STDIN_END:   rsi = pid: nothing more will come.
+#define SYS_STDIN 61
+#define SYS_STDIN_READ  1u
+#define SYS_STDIN_WRITE 2u
+#define SYS_STDIN_END   3u
 
 // The environment: a program's entry point gets it as its third argument
 // (RDI = argc, RSI = argv, RDX = envp), a NULL-terminated array of

@@ -39,6 +39,20 @@ and every folder has a file called folder.desc which is HIDDEN
 it has every child in it but not the children of the children. so if a folder is in another folder the folder.desc will only
 mention the child folder and not its contents.
 
+A folder looks like this on the disk:
+
+FOLDER:/dir
+ENTRIES:2
+ENTRY:etc,DIR,BLOCK:3,COUNT:1,HIDDEN:0
+ENTRY:hello.txt,FILE,BLOCK:8,COUNT:1,HIDDEN:0
+@END
+
+One block (4 KB) holds about 60 entries. A larger folder goes on in more
+blocks: a line NEXT:57 names the next one, and each block after the first has
+a line PART:1, PART:2, ... A folder holds up to 1024 entries, a name up to 63
+characters. Kernels from before this only see the first block of such a
+folder, and must not change it.
+
 `.run` applications are regular MinimaFS files, not directories. Their data
 is a `MINIRUN1` archive containing `main.elf` and any resource files. Use
 `tools/runbundle.py <application-directory> <application>.run` to create one

@@ -29,6 +29,9 @@
 #   Test map    (in MOSdesk) the Farcade Engine's example world, Are Valley, lite
 #               or full, as a project in 0:/projects (make mosdesk-fe TESTMAP=).
 #               Its free assets are downloaded once, into ~/.cache.
+#   Compiler    gcc and g++ that run on Minimal-OS, in 0:/gcc (make TOOLS=1, the
+#               default). Built from source once, then kept in ~/.cache.
+#   SDK         the Minimal-OS-SDK in 0:/sdk, with msdk to build .run apps (SDK=1).
 #   CPU, Audio, ...
 #               source files under src/modules/<Name>/, written to config.mk
 #               (the same file config.sh edits; dependencies come from config.sh).
@@ -217,7 +220,7 @@ config_text() {
 }
 
 # ---------------------------------------------------------------- menu state
-declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 )
+declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 [tools]=1 [sdk]=0 )
 TEST_MAP=none               # none, lite or full: the Farcade example world on the ISO
 GPU_IDX=-1                  # chosen row of GPU_DB, -1 = none
 SCREEN=main
@@ -262,6 +265,10 @@ build_items() {
         if (( SEL[desktop] )); then note="($(desk_children_on) apps selected)"; else note="(off)"; fi
         add_item drop mosdesk "MOSdesk" "$note" \
             "The desktop: window manager plus the apps you tick inside." 0
+        add_item check tools "C and C++ compiler" "(gcc, g++)" \
+            "Compile programs on Minimal-OS itself. The first build makes it from source: 15 to 40 minutes." "${SEL[tools]}"
+        add_item check sdk "Minimal-OS-SDK" "(headers, guides, msdk)" \
+            "For apps with windows, written on Minimal-OS: 0:/sdk, and msdk, which builds .run apps." "${SEL[sdk]}"
         for cat in "${categories[@]}"; do
             read -r on total <<< "$(count_enabled "$cat")"
             if (( total == 0 )); then note="(no modules yet)"; else note="($on/$total on)"; fi
@@ -384,6 +391,9 @@ compute_plan() {
     else
         MAKE_TARGET=build-x86_64
     fi
+    MAKE_ARGS+=("TOOLS=${SEL[tools]}")
+    (( SEL[sdk] )) && MAKE_ARGS+=("SDK=1")
+    return 0
 }
 
 plan_text() {
@@ -651,6 +661,12 @@ activate() {   # activate <key: SPACE|ENTER>
                         SEL[gpu]=0; GPU_IDX=-1
                     fi ;;
                 desktop|fe|mxplorer|doom|extras) toggle_desktop_item "$id" ;;
+                tools)
+                    SEL[tools]=$(( ! SEL[tools] ))
+                    if (( ! SEL[tools] && SEL[sdk] )); then SEL[sdk]=0; MSG="Minimal-OS-SDK off too: it needs the compiler."; fi ;;
+                sdk)
+                    SEL[sdk]=$(( ! SEL[sdk] ))
+                    if (( SEL[sdk] && ! SEL[tools] )); then SEL[tools]=1; MSG="The compiler turned on too: the SDK needs it."; fi ;;
                 file:*) toggle_module "${id#file:}" ;;
             esac ;;
     esac
@@ -728,7 +744,9 @@ check_tools() {
         say "Run ./setup.sh once to install the build tools and build it."
         (( DRY_RUN )) || exit 1
     fi
-    for tool in make nasm python3 xorriso grub-mkrescue git; do
+    local need=(make nasm python3 xorriso grub-mkrescue git)
+    (( SEL[tools] )) && need+=(gcc g++ m4 curl xz)      # to build the compiler that goes on the ISO
+    for tool in "${need[@]}"; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if (( ${#missing[@]} )); then
@@ -778,6 +796,9 @@ do_build() {
     else
         say "  MOSdesk              no"
     fi
+    local onoff=(no yes)
+    say "  C and C++ compiler   ${onoff[SEL[tools]]}"
+    say "  Minimal-OS-SDK       ${onoff[SEL[sdk]]}"
     local cat on total
     for cat in "${categories[@]}"; do
         read -r on total <<< "$(count_enabled "$cat")"

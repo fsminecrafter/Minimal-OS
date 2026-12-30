@@ -67,6 +67,7 @@ existing file; use `mos_create()` before opening a new file for writing.
 | `mos_seek(fd, offset)` | `SYS_SEEK` | changes the current file position |
 | `mos_tell(fd)` | `SYS_TELL` | returns the current position |
 | `mos_size(fd)` | `SYS_SIZE` | returns file data size |
+| `mos_ftruncate(fd, size)` | `SYS_FTRUNCATE` | makes a file opened for writing exactly `size` bytes long |
 | `mos_feof(fd)` | `SYS_EOF` | reports whether the handle is at EOF |
 | `mos_exists(path)` | `SYS_EXISTS` | tests path existence |
 | `mos_is_dir(path)` | `SYS_IS_DIR` | tests whether a path is a directory |

@@ -316,6 +316,8 @@ static uint32_t ramfs_mib(void) {
     memlayout_module_t m;
     if (kernel_multiboot_info && memlayout_find_module(kernel_multiboot_info, "mosgames", &m) && m.end > m.start)
         need += (m.end - m.start) + (m.end - m.start) / 16u;            // stored; plus file system overhead
+    if (kernel_multiboot_info && memlayout_find_module(kernel_multiboot_info, "mostools", &m) && m.end > m.start)
+        need += (m.end - m.start) + (m.end - m.start) / 8u;             // the same, but thousands of small files
     if (kernel_multiboot_info && memlayout_find_module(kernel_multiboot_info, "mosfirmware", &m) && m.end > m.start)
         need += (m.end - m.start) * 2u;                                 // compressed
     uint32_t mib = (uint32_t)(need >> 20) + RAMDISK_DEFAULT_MIB;

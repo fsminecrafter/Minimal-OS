@@ -368,7 +368,10 @@ static bool pkg_zip_add_item(pkg_zip_item_t** items, uint32_t* count, uint32_t* 
 
 static bool pkg_zip_collect_dir(const char* full_dir_path, const char* rel_prefix,
                                 pkg_zip_item_t** items, uint32_t* count, uint32_t* capacity) {
-    minimafs_dir_entry_t entries[MINIMAFS_MAX_ROOT_ENTRIES];
+    // One per folder level, and too big for the stack.
+    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)alloc_unzeroed(
+        MINIMAFS_MAX_ROOT_ENTRIES * sizeof(minimafs_dir_entry_t));
+    if (!entries) return false;
 
     uint32_t n = minimafs_list_dir(full_dir_path, entries, MINIMAFS_MAX_ROOT_ENTRIES);
     bool ok = true;
@@ -401,6 +404,7 @@ static bool pkg_zip_collect_dir(const char* full_dir_path, const char* rel_prefi
             }
         }
     }
+    free_mem(entries);
     return ok;
 }
 

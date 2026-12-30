@@ -175,6 +175,7 @@ static size_t run_reserved_for(size_t block_bytes) {
 static void run_drop_sinks(const run_launch_t* launch) {
     if (launch->out_sink) stdio_sink_put(launch->out_sink);
     if (launch->err_sink) stdio_sink_put(launch->err_sink);
+    if (launch->in_sink) stdio_sink_put(launch->in_sink);
 }
 
 static char* run_dup_bytes(const char* data, size_t len) {
@@ -253,6 +254,7 @@ process_t* run_launch_ex(const run_launch_t* launch) {
         // Reaping frees all of these, also when the launch fails below.
         proc->out_sink = launch->out_sink;
         proc->err_sink = launch->err_sink;
+        proc->in_sink = launch->in_sink;
         proc->env = run_dup_bytes(launch->env, launch->env_len);
         proc->env_len = proc->env ? launch->env_len : 0;
         proc->cwd = launch->cwd ? run_dup_bytes(launch->cwd, strlen(launch->cwd)) : NULL;

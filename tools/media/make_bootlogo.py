@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Icon.png -> src/resources/bootlogo.h: the boot animation's logo as an 8-bit coverage mask
 (0 = background, 255 = the logo's white), so the kernel can draw it at any size and brightness.
+And the pictures GRUB shows (targets/x86_64/iso/boot/grub/theme): the same logo at the same place, so nothing
+moves when the kernel takes over. logo.png is behind the menu; the others are for the loading time, one per
+screen shape because GRUB stretches them over the screen.
 
-    python3 tools/media/make_bootlogo.py [Icon.png] [src/resources/bootlogo.h] [size]
+    python3 tools/media/make_bootlogo.py [Icon.png] [src/resources/bootlogo.h] [size] [theme folder]
 """
 import sys
 from pathlib import Path
@@ -10,11 +13,12 @@ from PIL import Image
 
 src = Path(sys.argv[1] if len(sys.argv) > 1 else "Icon.png")
 out = Path(sys.argv[2] if len(sys.argv) > 2 else "src/resources/bootlogo.h")
-size = int(sys.argv[3]) if len(sys.argv) > 3 else 320
+size = int(sys.argv[3]) if len(sys.argv) > 3 else 500
+theme = Path(sys.argv[4] if len(sys.argv) > 4 else "targets/x86_64/iso/boot/grub/theme")
 
 im = Image.open(src).convert("RGB")
 bg = im.getpixel((2, 2))                       # the icon's dark background
-im = im.resize((size, size), Image.LANCZOS)
+if im.size != (size, size): im = im.resize((size, size), Image.LANCZOS)
 lum_bg = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
 data = []
 for y in range(size):
@@ -41,3 +45,18 @@ for i in range(0, len(data), 24):
 lines.append("};")
 out.write_text("\n".join(lines) + "\n")
 print("wrote %s: %dx%d, rows %d..%d" % (out, size, size, rows[0], rows[-1]))
+
+# GRUB's pictures. The place and the colour are bootanim.c's (logo_place, COLOR_LINE).
+mask = Image.frombytes("L", (size, size), bytes(data))
+def picture(w, h):
+    side = min(w, h) * 34 // 100
+    im = Image.new("RGB", (w, h))
+    im.paste(Image.new("RGB", (side, side), (0xE8, 0xEE, 0xF3)), ((w - side) // 2, (h - side) // 2 - side // 10),
+             mask.resize((side, side), Image.LANCZOS))
+    return im
+theme.mkdir(parents=True, exist_ok=True)
+for name, w, h in (("logo", 1440, 1440), ("l169", 1920, 1080), ("l1610", 1920, 1200), ("l32", 1920, 1280),
+                   ("l43", 1600, 1200), ("l219", 2560, 1080)):
+    picture(w, h).save(theme / (name + ".png"), optimize=True)
+Image.new("RGB", (4, 4)).save(theme / "black_c.png")
+print("wrote %s: logo.png and the loading pictures" % theme)

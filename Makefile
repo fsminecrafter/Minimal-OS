@@ -267,7 +267,7 @@ $(install3_object): $(install3_mpkg)
 GRUB_PC_DIR ?= /usr/lib/grub/i386-pc
 GRUB_EFI_DIR ?= /usr/lib/grub/x86_64-efi
 GRUB_INSTALL_MODULES := part_gpt part_msdos fat normal multiboot2 configfile \
-	all_video boot echo test
+	all_video boot echo test gfxterm gfxterm_background gfxmenu png font smbios regexp
 installer_dir := build/installer
 installer_mpkg := targets/x86_64/iso/boot/mosinst.mpkg
 
@@ -278,6 +278,7 @@ installer-payload:
 	# The kernel itself is not in here: GRUB loads boot/kernel.bin a second
 	# time as the "moskernel" module, so it is not stored twice.
 	cp $(GRUB_PC_DIR)/boot.img $(installer_dir)/boot.img
+	cp targets/x86_64/iso/boot/grub/theme/* $(installer_dir)/
 	grub-mkimage -d $(GRUB_PC_DIR) -O i386-pc -o $(installer_dir)/core.img \
 		-p '(,1)/boot/grub' biosdisk $(GRUB_INSTALL_MODULES)
 	@if [ -d "$(GRUB_EFI_DIR)" ]; then \
@@ -779,7 +780,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 		build/tests/host/fgpu_bin_tests build/tests/host/fgpu_mip_tests build/tests/host/fgpu_ir_tests build/tests/host/fgpu_jit_tests build/tests/host/nv_hw_tests build/tests/host/nv_sass_tests \
 		build/tests/host/video_gpu_tests build/tests/host/audio_stream_tests build/tests/host/hid_mouse_tests \
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
-		build/tools/mosmedia build/tests/host/os0_tests
+		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests
 	bash tests/host/tls13_tests.sh
 	./build/tests/host/gfx_blit_tests
 	./build/tests/host/fgpu_raster_tests
@@ -798,8 +799,13 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/vimg_tests_asan
 	./build/tests/host/hid_mouse_tests
 	./build/tests/host/os0_tests
+	./build/tests/host/bootcfg_tests
 
 build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules/Audio/audio_streams.c $(header_files)
+	mkdir -p $(dir $@)
+	$(HOSTCC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+build/tests/host/bootcfg_tests: tests/host/bootcfg_tests.c src/impl/install/bootcfg.c src/impl/storage/fat32.c $(header_files)
 	mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 

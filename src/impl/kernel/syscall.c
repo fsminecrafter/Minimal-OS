@@ -1,3 +1,5 @@
+#include "x86_64/bootanim.h"
+#include "x86_64/display.h"
 #include "x86_64/syscall.h"
 #include "x86_64/cpu_simd.h"
 #include "x86_64/wm_watchdog.h"
@@ -181,6 +183,11 @@ static uint64_t sys_graphics_impl(const syscall_graphics_request_t* user_request
         (!graphics_has_screen_owner() || graphics_screen_owner_pid() != getCurrentPID())) {
         return SYS_ERR_PERM;
     }
+    // Everything but the back buffer draws straight onto the screen: the boot animation, if it still plays,
+    // ends here. (PRESENT fades it out instead.)
+    if (requires_screen_owner && request->op != SYS_GRAPHICS_BLIT &&
+        request->op != SYS_GRAPHICS_PRESENT && bootanim_running())
+        bootanim_stop(false);
 
     switch (request->op) {
         case SYS_GRAPHICS_GET_WIDTH:
@@ -1247,6 +1254,36 @@ static uint64_t sys_exec_impl(const char* path, const char** argv, uint64_t argc
     return started_pid;
 }
 
+static uint64_t sys_display_impl(uint64_t op, uint64_t display, uint64_t arg, uint64_t arg2) {
+    if (op == SYS_DISPLAY_COUNT) return graphics_get_width() ? 1u : 0u;
+    if (display > UINT32_MAX) return SYS_ERR_NOTFOUND;
+    switch (op) {
+        case SYS_DISPLAY_INFO: {
+            syscall_display_info_t* out = (syscall_display_info_t*)arg;
+            syscall_display_info_t info;
+            if (!out || !user_range_ok(out, sizeof(*out), true) || out->size != sizeof(*out)) return SYS_ERR_INVAL;
+            uint64_t result = display_info((uint32_t)display, &info);
+            if (result == SYS_SUCCESS) *out = info;
+            return result;
+        }
+        case SYS_DISPLAY_MODES: {
+            syscall_display_mode_t modes[24];
+            const uint32_t cap = arg2 < 24u ? (uint32_t)arg2 : 24u;
+            if (!arg || !user_range_ok((void*)arg, cap * sizeof(modes[0]), true)) return SYS_ERR_INVAL;
+            const uint32_t n = display_modes((uint32_t)display, modes, cap);
+            memcpy((void*)arg, modes, n * sizeof(modes[0]));
+            return n;
+        }
+        case SYS_DISPLAY_SET: {
+            syscall_display_mode_t mode;
+            if (!graphics_has_screen_owner() || graphics_screen_owner_pid() != getCurrentPID()) return SYS_ERR_PERM;
+            if (arg2 > UINT32_MAX || !syscall_user_copy_in(&mode, (const void*)arg, sizeof(mode))) return SYS_ERR_INVAL;
+            return display_set((uint32_t)display, mode.width, mode.height, (uint32_t)arg2);
+        }
+        default: return SYS_ERR_INVAL;
+    }
+}
+
 static uint64_t sys_stat_impl(const char* path, syscall_stat_t* out) {
     if (!path || !out) return SYS_ERR_INVAL;
     // (the path string is checked by syscall_resolve_path)
@@ -1652,6 +1689,9 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
                 default:              regs->rax = SYS_ERR_INVAL; return;
             }
         }
+        case SYS_DISPLAY:
+            regs->rax = sys_display_impl(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+            return;
         case SYS_STAT:
             regs->rax = sys_stat_impl((const char*)regs->rdi, (syscall_stat_t*)regs->rsi);
             return;

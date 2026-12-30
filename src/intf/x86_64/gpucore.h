@@ -74,6 +74,13 @@ struct gpu_adapter {
     // Shows the buffer at offset (page flip). NULL when unsupported.
     bool (*flip)(gpu_adapter_t* adapter, uint64_t offset);
 
+    // Shows w x h pixels of 4 bytes from offset 0, rows without a gap (GPU_CAP_MODESET). Use
+    // gpu_core_set_mode(), which tells everyone else.
+    bool (*set_mode)(gpu_adapter_t* adapter, uint32_t w, uint32_t h);
+    uint32_t native_width;     // the screen's own resolution, 0 if unknown
+    uint32_t native_height;
+    char screen_name[14];      // the monitor's name, "" if unknown
+
     char notes[96];            // shown by the 'gpu' command
 };
 
@@ -86,6 +93,10 @@ typedef struct {
 // Probes every display controller. Call after the display driver
 // (gpu_manager) has set the system framebuffer.
 void gpu_core_init(void);
+
+// Changes the resolution: the mode, the system framebuffer, the back buffer and the VRAM heap. False (and
+// nothing changed) when a program's surface is in the memory the new picture needs, or the mode was refused.
+bool gpu_core_set_mode(gpu_adapter_t* adapter, uint32_t w, uint32_t h);
 
 uint32_t gpu_adapter_count(void);
 gpu_adapter_t* gpu_adapter_get(uint32_t index);
@@ -105,10 +116,6 @@ uint64_t gpu_vram_used(const gpu_adapter_t* adapter);
 static inline void* gpu_vram_ptr(gpu_adapter_t* adapter, uint64_t offset) {
     return (void*)(adapter->aperture + offset);
 }
-
-// Moves the kernel's screen back buffer into VRAM when the adapter reads
-// VRAM cheaply. Returns true if it moved.
-bool gpu_core_place_backbuffer(void);
 
 // Writes a pattern to a VRAM range and reads it back.
 bool gpu_vram_probe_range(gpu_adapter_t* adapter, uint64_t offset, uint64_t length);

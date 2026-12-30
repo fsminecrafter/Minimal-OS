@@ -40,6 +40,15 @@ BearSSL inside MinimaSSL. `wget`, the clock sync and Mxplorer use it. See
 | Notice revoked certificates | A stolen certificate works until it expires | M | A revoked test certificate is refused (CRL sets or short-lived certificates) |
 | Test on real machines | Only QEMU has run it | S | `wget https://...` works on a PC with RTL8168 |
 
+## Done: starting, displays and the desktop's basics
+
+The start is one continuous picture in the screen's own resolution, from GRUB to
+the desktop ([boot-and-kernel.md](boot-and-kernel.md#the-picture-while-it-starts)).
+Settings > Display changes the resolution
+([installing.md](installing.md#resolution)) and the scale. The panel has room for
+every window, with the programs' own icons. Alt+Tab, Alt+F4 and the Windows key
+work, and typing in the open menu searches it.
+
 ## 1. Minimal-OS core
 
 | When | Item | Why | Where | Size | Done when |
@@ -65,12 +74,12 @@ BearSSL inside MinimaSSL. `wget`, the clock sync and Mxplorer use it. See
 | Now | Test compositing from shared frames (H4) | It replaces a copy per frame, but nobody has tested it | `mosWM/main.c` | S | Screenshots match the old path; the frame time is measured |
 | Now | Split `mosWM/main.c` | 10,782 lines: compositor, Files, menus and settings in one file make every change risky | `mosWM/` | M | One file per part, same screenshots before and after |
 | Next | One clipboard for all apps | Text can't be copied from one app to another; Files has a clipboard only for files | mosWM window protocol, `easyui`, Edit, Code, Terminal, Mxplorer | M | Copy in Mxplorer, paste in Edit |
-| Next | Keyboard window switching and shortcuts | Everything needs the mouse | `mosWM` | S | Alt+Tab switches; a key snaps the window to a side |
+| Next | Snap windows with the keyboard | Alt+Tab, Alt+F4 and the Windows key work; snapping still needs the mouse | `mosWM` | S | A key puts the window on a side |
 | Next | Notifications with a history | Pop-ups vanish; there is no place to look them up | `mosWM`, `popup` service | M | A missed message can be read later |
 | Next | Screenshots and a lock screen | Basic, and the lock needs only the existing login | `mosdesk/main.c`, `mosWM` | S each | Print Screen saves a picture; Super+L asks for the password |
 | Next | "Open with" and default apps | File types are fixed in the code | Files, settings | S | A double-click respects the user's choice |
-| Later | Virtual desktops, several monitors | Monitors wait for GPU mode setting | `mosWM`, GPU drivers | L | - |
-| Later | Accessibility: scaling, high contrast, full keyboard use | Small text on 4K screens; some people can't use a mouse | `easyui`, `mosWM` | L | Every built-in app is usable at 200 % and without a mouse |
+| Later | Virtual desktops, several monitors, refresh rate | `SYS_DISPLAY` has room for both, but a PC needs a display driver (NVIDIA first) to set a mode itself | `mosWM`, GPU drivers | L | - |
+| Later | Accessibility: high contrast, full keyboard use | There is a 200 % scale now; some people can't use a mouse | `easyui`, `mosWM` | L | Every built-in app is usable at 200 % and without a mouse |
 
 ## 3. Farcade Engine
 

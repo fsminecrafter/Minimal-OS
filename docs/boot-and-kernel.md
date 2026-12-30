@@ -22,6 +22,24 @@ The GRUB menu provides three entries: `Minimal-OS` for normal startup,
 and `Minimal-OS (No Disk)` to boot without probing or mounting storage. The
 memory test reserves only free PMM pages and halts after reporting PASS or FAIL.
 
+### The picture while it starts
+
+GRUB sets the screen's own resolution (`gfxmode` in `grub.cfg`), shows its menu
+and then the logo while it loads the files (`boot/grub/theme/mos.cfg`). The
+kernel is started with `bootlogo` on its command line, which tells it that the
+logo is already there: `src/impl/kernel/bootanim.c` draws the same logo in the
+same place and goes on from it, also while the graphics driver starts. mosWM's
+first frame is faded in from the last one.
+
+- Drivers that take over the same framebuffer must not clear it
+  (`src/modules/GPU/gpu.c`).
+- `tools/media/make_bootlogo.py` makes the kernel's logo and GRUB's pictures
+  from `Icon.png`. GRUB stretches a picture over the screen, so there is one per
+  screen shape; the installer and Settings > Display pick it, the ISO assumes
+  16:9.
+- With a BIOS and no monitor data, GRUB's "auto" is 640x480. `mos.cfg` asks for
+  1024x768 on VirtualBox and VMware.
+
 ## Startup Order
 
 `kernel_main()` in `src/impl/kernel/main.c` performs the high-level startup:

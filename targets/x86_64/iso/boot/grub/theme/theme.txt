@@ -1,0 +1,33 @@
+# GRUB's boot menu: the logo (the same picture and place as the kernel's boot
+# animation) with the entries under it. The pictures come from
+# tools/media/make_bootlogo.py; sans18.pf2 is Inter (SIL Open Font License,
+# MOSdesk/mosdesk/fonts/Inter-LICENSE.txt), Latin letters only:
+#   grub-mkfont -s 18 -r 0x20-0x7e -n "MOS Sans" -o sans18.pf2 Inter-Medium.otf
+# mono13.pf2 is JetBrains Mono (same licence, JetBrainsMono-LICENSE.txt), made
+# the same way with -s 13. GRUB hangs when its text terminal has fewer than
+# about 40 columns, so that font has to be narrow enough for 640 x 480.
+title-text: ""
+desktop-image: "logo.png"
+desktop-image-scale-method: "fitheight"
+desktop-color: "#000000"
+terminal-font: "MOS Mono Regular 13"
+terminal-box: "black_*.png"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
++ boot_menu {
+	left = 50%-190
+	top = 68%
+	width = 380
+	height = 26%
+	item_font = "MOS Sans Regular 18"
+	selected_item_font = "MOS Sans Regular 18"
+	item_color = "#8c98a3"
+	selected_item_color = "#ffffff"
+	item_height = 28
+	item_spacing = 2
+	item_padding = 8
+	scrollbar = false
+}

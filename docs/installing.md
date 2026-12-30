@@ -35,6 +35,26 @@ empty 8 GiB `install-target.img` as a second disk for this; afterwards
 `make run-installed` (BIOS) or `make run-installed-uefi` (needs the
 `ovmf` package) boots it without the CD.
 
+## Resolution
+
+Minimal-OS starts in the resolution the screen asks for. **Settings > Display**
+(or `chgres` in the system terminal, not in the Terminal app) changes it:
+
+- **In QEMU** (Bochs/standard VGA) it changes at once, and goes back after 15
+  seconds unless you press Keep.
+- **On a PC** it counts from the next start, because the graphics card is still
+  driven by the firmware. That start is a trial: it asks whether to keep the
+  resolution. If you see nothing, switch the PC off and on; the start after a
+  trial uses the screen's own resolution again.
+- **From the ISO** on a PC it cannot be changed.
+
+The installer writes the choice as two lines of a fixed width at the top of
+`BOOT/GRUB/GRUB.CFG` on the boot partition. Changing it overwrites those few
+characters in place and reads them back; no file is created or moved, and if
+the partition holds anything unexpected nothing is written
+(`src/impl/install/bootcfg.c`). Systems installed by an older version do not
+have these lines: install again to get the setting.
+
 ## Building
 
 The ISO is BIOS + UEFI bootable and the installer can write UEFI boot

@@ -25,11 +25,13 @@ header_start:
 
 	; Request a bootloader-provided linear framebuffer. Optional so a
 	; machine without a usable graphics mode can still boot headless.
+	; No size: GRUB takes the screen's own resolution (or, with gfxpayload
+	; set in grub.cfg, the one it already shows).
 	dw 5 ; framebuffer header tag
 	dw 1 ; optional
 	dd 20
-	dd 1024
-	dd 768
+	dd 0
+	dd 0
 	dd 32
 	dd 0 ; align the next header tag to 8 bytes
 

@@ -19,6 +19,7 @@ truth; these pages describe them as of SDK v1.1 and the kernel's
 | [Pop-ups](popup.md) | `popup.h` | Message, warning, error and crash pop-ups in a window of their own; the automatic crash pop-up; which programs crashed |
 | [Text in your own pixels](font.md) | `font.h` | `draw_text` / `text_width`: smooth Inter text (bitmap fallback) in any pixel buffer |
 | [Graphics](graphics.md) | `graphics.h`, `x86_64/user_graphics.h` | Full-screen framebuffer: acquire, blit, present, primitives |
+| [Displays](display.md) | `display.h` | Screens and their resolutions: list, read, and set one as the window manager |
 | [Input](input.md) | `x86_64/user_syscalls.h`, `user_mouse.h`, `user_usb.h` | Raw keyboard and mouse events for full-screen programs |
 | [Networking](network.md) | `net.h` | DNS, TCP client and server, UDP, the ktls transport |
 | [System information](sysinfo.md) | `user_sysinfo.h` | CPU, RAM, heap, cores, uptime, processes |

@@ -26,6 +26,7 @@ The target builds and runs:
 | `nv_hw_tests` | NVIDIA firmware, VBIOS, and resource-manager data parsing |
 | `hid_mouse_tests` | HID mouse report decoding |
 | `media_tests` | Host-testable media interfaces |
+| `bootcfg_tests` | The saved resolution on the boot partition: only its own characters change, failed writes are undone, damaged volumes are left alone |
 | `os0_tests` | OS0 host helpers: time conversion, path resolution and the program argument block |
 
 These are ordinary host binaries under `build/tests/host`. The Makefile uses

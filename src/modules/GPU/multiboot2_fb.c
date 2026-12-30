@@ -3,6 +3,7 @@
 #include "graphics.h"
 #include "prochandler.h"
 #include "serial.h"
+#include "x86_64/bootanim.h"
 #include "x86_64/gpu.h"
 #include "x86_64/gpu_hw.h"
 #include "x86_64/mmio.h"
@@ -60,18 +61,27 @@ static bool framebuffer_init(void) {
     if (framebuffer_size > SIZE_MAX - physical_offset - 0xFFF) return false;
     size_t mapping_size = (physical_offset + (size_t)framebuffer_size + 0xFFF) &
                           ~(size_t)0xFFF;
-    void* virtual_base = mmio_alloc_va(mapping_size);
-    // Write-combining: pixel writes go out in bursts instead of one bus
+    // The boot animation has it mapped already and is drawing on it: go on with that mapping, and without
+    // clearing it, so nothing blinks. Write-combining: pixel writes go out in bursts instead of one bus
     // transaction each (a large speedup on real graphics cards).
-    if (!virtual_base || !map_mmio_page_wc((uintptr_t)virtual_base,
-                                            physical_base, mapping_size)) {
-        serial_write_str("GPU (Multiboot2): framebuffer mapping failed\n");
-        return false;
+    const gpu_device_t* early = bootanim_framebuffer();
+    volatile uint32_t* pixels = NULL;
+    if (early && early->fb_phys == info.address && early->pitch == info.pitch &&
+        early->width == info.width && early->height == info.height) {
+        pixels = early->fb;
+    } else {
+        void* virtual_base = mmio_alloc_va(mapping_size);
+        if (!virtual_base || !map_mmio_page_wc((uintptr_t)virtual_base,
+                                                physical_base, mapping_size)) {
+            serial_write_str("GPU (Multiboot2): framebuffer mapping failed\n");
+            return false;
+        }
+        pixels = (volatile uint32_t*)((uintptr_t)virtual_base + physical_offset);
     }
 
     g_framebuffer_gpu = (gpu_device_t){
         .pci_dev = NULL,
-        .fb = (volatile uint32_t*)((uintptr_t)virtual_base + physical_offset),
+        .fb = pixels,
         .width = info.width,
         .height = info.height,
         .pitch = info.pitch,
@@ -85,7 +95,7 @@ static bool framebuffer_init(void) {
         .fb_phys = info.address,
     };
 
-    gpu_clear(&g_framebuffer_gpu, 0xFF000000);
+    if (!bootanim_running()) gpu_clear(&g_framebuffer_gpu, 0xFF000000);
     graphics_set_gpu(&g_framebuffer_gpu);
     setSystemGPU(&g_framebuffer_gpu);
     graphics_init();

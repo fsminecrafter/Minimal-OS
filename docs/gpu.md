@@ -31,9 +31,9 @@ for what running it on the card itself takes.
 
 ### QEMU / Bochs
 
-`gpu_bochs.c` reads the VRAM size and can page flip (show any line of
-VRAM). Because VRAM is ordinary host memory there, the kernel's screen
-back buffer is moved into VRAM as well. Give QEMU more VRAM with
+`gpu_bochs.c` reads the VRAM size and the screen's EDID, can page flip (show
+any line of VRAM), and is the one driver that sets modes while the desktop
+runs (`gpu_core_set_mode`, used by `SYS_DISPLAY`). Give QEMU more VRAM with
 `-vga none -device VGA,vgamem_mb=64` (`make run` does).
 
 ## FGPU command processor

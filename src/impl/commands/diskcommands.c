@@ -459,8 +459,7 @@ bool storage_populate_system(uint8_t drive_number, storage_progress_fn progress)
     p += sprintf(p, "hostname=MinimalDevice\n");
     p += sprintf(p, "drive=%u\n", (unsigned int)drive_number);
     p += sprintf(p, "fs=MinimaFS\n");
-    p += sprintf(p, "DisplayWidth=1280\n");
-    p += sprintf(p, "DisplayHeight=720\n");
+    p += sprintf(p, "DisplayMode=auto\n");
     /* Default keyboard layout selector. May be a built-in name (e.g.
      * "US", "SE") or a path to a .kbr file (e.g. "0:/kbr/german.kbr").
      * Change with the 'kbrlayout set <name|path>' terminal command,

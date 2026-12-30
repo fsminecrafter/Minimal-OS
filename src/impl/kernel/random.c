@@ -1,4 +1,5 @@
 #include "x86_64/random.h"
+#include "minimaSSL/drbg.h"
 #include "x86_64/rtc.h"
 #include "x86_64/spinlock.h"
 #include "time.h"
@@ -6,8 +7,9 @@
 #include "serial.h"
 
 static spinlock_t g_random_lock = SPINLOCK_INIT;
-static uint64_t g_state;
+static mssl_drbg g_drbg;        // see minimaSSL/drbg.h
 static bool g_has_rdrand = false;
+static bool g_has_rdseed = false;
 static bool g_initialized = false;
 
 static inline uint64_t read_tsc(void) {
@@ -24,6 +26,14 @@ static bool cpu_has_rdrand(void) {
     return (ecx & (1u << 30)) != 0;   // CPUID.01H:ECX.RDRAND[bit 30]
 }
 
+static bool cpu_has_rdseed(void) {
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7) return false;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+    return (ebx & (1u << 18)) != 0;   // CPUID.07H.0:EBX.RDSEED[bit 18]
+}
+
 // RDRAND can legitimately fail (entropy pool drained); the ISA
 // recommends retrying a bounded number of times and then falling back.
 static bool rdrand64(uint64_t* out) {
@@ -36,49 +46,66 @@ static bool rdrand64(uint64_t* out) {
     return false;
 }
 
-// SplitMix64 - small, fast, good avalanche. Not a stream cipher; it is
-// the mixing function over a pool that gets reseeded, which is enough
-// for the threat model here (a LAN peer guessing a session key).
-static uint64_t splitmix64(uint64_t* state) {
-    uint64_t z = (*state += 0x9E3779B97F4A7C15ull);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
+static bool rdseed64(uint64_t* out) {
+    for (int attempt = 0; attempt < 100; attempt++) {
+        uint64_t value;
+        uint8_t ok;
+        asm volatile("rdseed %0; setc %1" : "=r"(value), "=qm"(ok));
+        if (ok) { *out = value; return true; }
+        asm volatile("pause");
+    }
+    return false;
+}
+
+// Mixes 256 bits from the CPU into the state, when it can give them.
+// Caller holds the lock.
+static bool mix_hardware(bool reseed) {
+    uint64_t hw[4];
+    bool any = false;
+    for (int i = 0; i < 4; i++) {
+        hw[i] = read_tsc();
+        if (reseed && g_has_rdseed && rdseed64(&hw[i])) any = true;
+        else if (g_has_rdrand && rdrand64(&hw[i])) any = true;
+    }
+    mssl_drbg_add(&g_drbg, hw, sizeof(hw));
+    memset(hw, 0, sizeof(hw));
+    return any;
 }
 
 void random_init(void) {
     uint64_t flags = spinlock_acquire(&g_random_lock);
 
     g_has_rdrand = cpu_has_rdrand();
-
-    uint64_t seed = 0x243F6A8885A308D3ull;
-    seed ^= read_tsc();
-    seed ^= (uint64_t)time_get_uptime_ms() << 17;
+    g_has_rdseed = cpu_has_rdseed();
 
     datetime_t dt;
+    memset(&dt, 0, sizeof(dt));
     rtc_get_datetime(&dt);
-    seed ^= ((uint64_t)dt.year << 40) ^ ((uint64_t)dt.month << 32) ^
-            ((uint64_t)dt.day << 24) ^ ((uint64_t)dt.hour << 16) ^
-            ((uint64_t)dt.minute << 8) ^ (uint64_t)dt.second;
+    mssl_drbg_add(&g_drbg, &dt, sizeof(dt));
+    uint64_t now = time_get_uptime_ms();
+    mssl_drbg_add(&g_drbg, &now, sizeof(now));
 
-    // TSC jitter: the low bits of successive reads are genuinely noisy
-    // on real hardware and at least non-trivial under emulation.
-    for (int i = 0; i < 64; i++) {
-        seed = (seed << 1) | (read_tsc() & 1ull);
-        seed ^= read_tsc() >> 3;
+    // How long the same small piece of work takes varies a little from run
+    // to run on real hardware (caches, refresh, interrupts on other cores).
+    // Without RDRAND this is most of what there is, so take a lot of it.
+    uint64_t jitter[16] = {0};
+    for (int round = 0; round < 256; round++) {
+        for (int i = 0; i < 16; i++) {
+            (void)*(volatile uint32_t*)&jitter[(i * 7 + round) & 15];
+            jitter[i] = read_tsc();
+        }
+        mssl_drbg_add(&g_drbg, jitter, sizeof(jitter));
     }
 
-    if (g_has_rdrand) {
-        uint64_t hw;
-        if (rdrand64(&hw)) seed ^= hw;
-    }
-
-    g_state = seed;
+    bool hardware = mix_hardware(true);
+    g_has_rdrand = hardware && g_has_rdrand;
     g_initialized = true;
     spinlock_release(&g_random_lock, flags);
 
-    serial_write_str(g_has_rdrand ? "[random] seeded (RDRAND present)\n"
-                                  : "[random] seeded (no RDRAND - TSC/RTC fallback)\n");
+    serial_write_str(hardware
+        ? "[random] seeded from the CPU's random number generator\n"
+        : "[random] WARNING: this CPU has no working random number generator. "
+          "Keys rest on timing alone and may be guessable early after boot\n");
 }
 
 bool random_has_hardware(void) {
@@ -86,34 +113,29 @@ bool random_has_hardware(void) {
 }
 
 void random_add_entropy(uint64_t value) {
+    uint64_t in[2] = { value, read_tsc() };
     uint64_t flags = spinlock_acquire(&g_random_lock);
-    g_state ^= value * 0x9E3779B97F4A7C15ull;
-    g_state ^= read_tsc();
+    mssl_drbg_add(&g_drbg, in, sizeof(in));
     spinlock_release(&g_random_lock, flags);
-}
-
-uint64_t random_u64(void) {
-    if (!g_initialized) random_init();
-
-    uint64_t flags = spinlock_acquire(&g_random_lock);
-    g_state ^= read_tsc();
-    uint64_t out = splitmix64(&g_state);
-    if (g_has_rdrand) {
-        uint64_t hw;
-        if (rdrand64(&hw)) out ^= hw;
-    }
-    spinlock_release(&g_random_lock, flags);
-    return out;
 }
 
 void random_bytes(void* buf, size_t len) {
+    if (!g_initialized) random_init();
     uint8_t* p = (uint8_t*)buf;
-    size_t produced = 0;
-    while (produced < len) {
-        uint64_t chunk = random_u64();
-        size_t n = len - produced;
-        if (n > sizeof(chunk)) n = sizeof(chunk);
-        memcpy(p + produced, &chunk, n);
-        produced += n;
-    }
+    do {
+        // In pieces, so a big request does not keep interrupts off for long.
+        size_t n = len < 4096 ? len : 4096;
+        uint64_t flags = spinlock_acquire(&g_random_lock);
+        mix_hardware(false);
+        mssl_drbg_generate(&g_drbg, p, n);
+        spinlock_release(&g_random_lock, flags);
+        p += n;
+        len -= n;
+    } while (len);
+}
+
+uint64_t random_u64(void) {
+    uint64_t value;
+    random_bytes(&value, sizeof(value));
+    return value;
 }

@@ -97,18 +97,31 @@ a tap or bridged network configuration.
 
 ## TLS And Wget
 
-The kernel `wget` command performs a TLS 1.3 client handshake over TCP. The
-current tested cipher path is `TLS_AES_128_GCM_SHA256`:
+The kernel has a TLS 1.3 client (`src/impl/net/tls13.c`) for `wget`, HTTPS time
+sync and programs (`mos_tls13_connect()`, Mxplorer uses it). It speaks
+`TLS_AES_128_GCM_SHA256` with X25519. The cryptography is MinimaSSL, which uses
+BearSSL inside.
 
-1. create a ClientHello with X25519 key share;
-2. parse ServerHello and derive handshake traffic secrets;
-3. authenticate encrypted handshake records;
-4. verify the server Finished message;
-5. derive application traffic secrets;
-6. send the HTTP request in an encrypted application record;
-7. decrypt the HTTP response.
+The server must prove who it is before any data is sent:
 
-The TLS client defers certificate verification. It is suitable for the current
-controlled integration test but should not be treated as a complete web PKI
-client. `tools/debug/https_test.sh` runs an OpenSSL TLS 1.3 server and verifies
-this path end to end.
+1. its certificate chain leads to a root in MinimaSSL's list (Mozilla's);
+2. every certificate is in date, by this computer's clock;
+3. the first one is for the host in the address;
+4. the server signs the handshake with that certificate's key;
+5. the Finished message matches.
+
+If one of these fails there is no connection. `wget` prints the reason and
+programs get `SYS_ERR_CERT`. A clock that is far off makes certificates look
+expired: set it by hand or sync over `http://` first.
+
+`wget --insecure` and `mos_tls13_connect_insecure()` skip checks 1-4. Then anyone
+on the network path can pose as the server.
+
+Limits: no TLS 1.2, no revocation checks, no certificates for IP addresses, and
+no outside audit. See `SECURITY.md` in MinimaSSL.
+
+The older `mos_tls_*` calls (KTLS, `src/impl/net/tls.c`) that Deliver uses are
+**not secure**: the session key is sent unencrypted.
+
+`make test-host` runs the client against good and bad servers. `tools/debug/https_test.sh`
+does the same in QEMU.

@@ -3,6 +3,7 @@
 #include "keyboard.h"
 #include "x86_64/idt.h"
 #include "x86_64/ps2.h"
+#include "x86_64/random.h"
 
 #define KEYBOARD_EXTENDED_SCAN_CODE 0xE0
 
@@ -12,6 +13,7 @@ void keyboard_handler() {
 	static bool is_extended = 0;
 	
 	uint8_t scan_code = ps2_read_scan_code();
+	random_add_entropy(scan_code);          // when a key is hit is hard to guess
 	
 	if (scan_code == KEYBOARD_EXTENDED_SCAN_CODE) {
 		is_extended = true;

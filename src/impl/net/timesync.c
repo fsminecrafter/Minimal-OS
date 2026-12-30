@@ -175,11 +175,19 @@ static bool fetch_unix_ms(const char* url, uint64_t* unix_ms) {
     if (!net_stack_claim()) { set_error("Network busy"); return false; }
     tcp_conn_t* conn = NULL;
     tls13_client_t* tls = NULL;
-    if (https) tls = tls13_connect(ip, port, host, TIMESYNC_CONNECT_TIMEOUT_MS);
+    tls13_error_t tls_error = {"", MSSL_OK};
+    if (https) tls = tls13_connect(ip, port, host, TIMESYNC_CONNECT_TIMEOUT_MS, &tls_error);
     else conn = tcp_connect(ip, port, TIMESYNC_CONNECT_TIMEOUT_MS);
     net_stack_release();
     if (https ? !tls : !conn) {
-        set_error(https ? "TLS connection failed" : "Connection failed");
+        // A clock that is far off makes every certificate look expired. The
+        // check is not skipped for that: whoever could fake this answer
+        // could then also make expired certificates valid. Set the clock
+        // roughly by hand, or use an http:// address.
+        if (tls_error.cert == MSSL_ERR_DATE || tls_error.cert == MSSL_ERR_CLOCK)
+            set_error("Certificate not valid today: set the clock by hand first");
+        else
+            set_error(https ? tls_error.stage : "Connection failed");
         return false;
     }
 

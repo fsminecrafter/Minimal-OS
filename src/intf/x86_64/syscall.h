@@ -110,6 +110,9 @@
 #define SYS_ERR_NOMEM    ((uint64_t)-8)
 // A timed wait ran out (SYS_FUTEX_WAIT with a timeout).
 #define SYS_ERR_TIMEDOUT ((uint64_t)-9)
+// SYS_NET_TLS13_CONNECT: the server could not prove who it is. *out_handle
+// holds the reason, an mssl_result from minimaSSL/x509.h.
+#define SYS_ERR_CERT     ((uint64_t)-10)
 
 typedef enum {
     SYS_GRAPHICS_GET_WIDTH = 1,
@@ -543,11 +546,14 @@ typedef enum {
     SYS_NET_TLS_RECV,           // handle/buf/len -> bytes, 0 = nothing yet, SYS_ERR_NOTFOUND = closed/dead
     SYS_NET_TLS_CLOSE,          // handle
 
-    // Blocking TLS 1.3 client sessions for ordinary HTTPS servers.
-    SYS_NET_TLS13_CONNECT = 0x40, // ip/port/host/timeout_ms -> out_handle
+    // Blocking TLS 1.3 client sessions for ordinary HTTPS servers. The
+    // server's certificate must be valid for `host`.
+    SYS_NET_TLS13_CONNECT = 0x40, // ip/port/host/timeout_ms -> out_handle, or SYS_ERR_CERT
     SYS_NET_TLS13_SEND,           // handle/buf/len -> bytes
     SYS_NET_TLS13_RECV,           // handle/buf/len/timeout_ms -> bytes or SYS_ERR_NOTFOUND
     SYS_NET_TLS13_CLOSE,          // handle
+    SYS_NET_TLS13_CONNECT_INSECURE, // same as TLS13_CONNECT, but does NOT check who the
+                                  // server is. For tests and explicit user choice only
 
     SYS_NET_ADAPTERS = 0x50,      // buf/len = syscall_net_adapters_t; no side effects
 } syscall_net_op_t;

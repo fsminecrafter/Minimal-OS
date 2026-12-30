@@ -6,19 +6,16 @@
 #include <stdbool.h>
 
 /*
- * Kernel entropy source.
+ * The kernel's random numbers, also used for keys (TLS, SYS_RANDOM).
  *
- * Nothing in the kernel needed random numbers until userland started
- * generating session keys (see the Deliver port - the client picks a
- * fresh AES-256 key per connection, and a predictable key is the same
- * as no key at all).
+ * A ChaCha20 generator with a 256-bit state (MinimaSSL's drbg.h) whose key
+ * changes after every request. It is seeded at boot from RDSEED/RDRAND, the
+ * clock and timing jitter; every request mixes RDRAND in again, and key
+ * presses and network packets add their timing.
  *
- * Design: a SplitMix64 pool reseeded from whatever the platform
- * actually offers. RDRAND when the CPU has it (QEMU exposes it with
- * -cpu host and most named models), otherwise TSC jitter mixed with
- * the RTC and the PIT tick counter. The fallback is NOT
- * cryptographically strong on its own - random_has_hardware() reports
- * which case you are in so callers doing key generation can warn.
+ * Without RDRAND the seed rests on timing alone, which may be guessable
+ * early after boot, above all in a virtual machine. random_has_hardware()
+ * says which case it is, so code that makes long-lived keys can warn.
  */
 
 void random_init(void);

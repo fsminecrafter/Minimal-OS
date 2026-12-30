@@ -113,7 +113,7 @@ static void help_networking(void) {
     help_item("ifconfig static <ip> <mask> <gw> [dns]", "Use a fixed address.");
     help_item("pppoe <user> <password>", "Connect with your ISP login (DSL/fibre); 'pppoe stop'.");
     help_item("vlan <id>|off", "Tag frames with the VLAN your ISP requires.");
-    help_item("wget <url> [-d <path>]", "Fetch an HTTP or HTTPS URL; print or save to file.");
+    help_item("wget <url> [-d <path>] [--insecure]", "Fetch a URL; print or save it. --insecure skips the HTTPS check.");
 }
 
 typedef void (*help_page_func_t)(void);

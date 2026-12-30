@@ -288,7 +288,7 @@ static bool parse_unix_timestamp(const uint8_t* body, uint32_t body_len,
 
 void cmd_wget(int argc, const char** argv) {
     if (argc < 2) {
-        graphics_write_textr("Usage: wget <url> [-d|--download <path>]\n");
+        graphics_write_textr("Usage: wget <url> [-d|--download <path>] [--insecure]\n");
         return;
     }
     if (!ip_is_configured()) {
@@ -298,7 +298,9 @@ void cmd_wget(int argc, const char** argv) {
 
     const char* url = argv[1];
     const char* save_path = NULL;
+    bool insecure = false;
     for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--insecure") == 0) insecure = true;
         if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--download") == 0) && i + 1 < argc) {
             save_path = argv[i + 1];
             i++;
@@ -335,15 +337,19 @@ void cmd_wget(int argc, const char** argv) {
 
     tcp_conn_t* conn = NULL;
     tls13_client_t* tls = NULL;
-    if (https) tls = tls13_connect(target_ip, port, host, 15000);
+    tls13_error_t tls_error = {"", MSSL_OK};
+    if (https && insecure) {
+        graphics_write_textr("wget: WARNING: not checking who the server is\n");
+        tls = tls13_connect_insecure(target_ip, port, host, 15000, &tls_error);
+    } else if (https) tls = tls13_connect(target_ip, port, host, 15000, &tls_error);
     else conn = tcp_connect(target_ip, port, 5000);
     if ((!https && !conn) || (https && !tls)) {
         if (https) {
             graphics_write_textr("wget: TLS connection failed (stage: ");
-            graphics_write_textr(tls13_last_error());
+            graphics_write_textr(tls_error.stage);
             graphics_write_textr(")\n");
             serial_write_str("wget: TLS connection failed (stage: ");
-            serial_write_str(tls13_last_error());
+            serial_write_str(tls_error.stage);
             serial_write_str(")\n");
         } else graphics_write_textr("wget: connection failed\n");
         return;
@@ -406,9 +412,7 @@ void cmd_wget(int argc, const char** argv) {
         int32_t got = https ? tls13_recv(tls, chunk, sizeof(chunk), 8000)
                     : tcp_recv(conn, chunk, sizeof(chunk));
         if (got < 0) {
-            if (https && (strcmp(tls13_last_error(), "handshake record authentication") == 0 ||
-                          strcmp(tls13_last_error(), "application record authentication") == 0))
-                receive_failed = true;
+            if (https && tls13_recv_error(tls)) receive_failed = true;
             break;
         }
         if (got == 0) {
@@ -465,9 +469,7 @@ void cmd_wget(int argc, const char** argv) {
     if (https) tls13_close(tls); else tcp_close(conn);
 
     if (receive_failed) {
-        graphics_write_textr("wget: TLS receive failed (stage: ");
-        graphics_write_textr(tls13_last_error());
-        graphics_write_textr(")\n");
+        graphics_write_textr("wget: the connection was tampered with or damaged\n");
         return;
     }
     if (!headers_done) {

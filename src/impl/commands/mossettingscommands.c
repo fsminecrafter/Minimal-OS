@@ -9,6 +9,7 @@
  *     bootupanim     true|false               the animation while the system starts
  *     bootanimstyle  logo|pulse|hourglass     which one (bootanim=<style> on the kernel line also works)
  *     nvidiaboot   true|false   the NVIDIA bring-up ('gpu nvidia boot') at every boot
+ *     nvidiadisplay true|false  its display driver too ('gpu nvidia display')
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -37,6 +38,9 @@ static const setting_t k_settings[] = {
       "logo|pulse|hourglass" },
     { "nvidiaboot", "NvidiaAutoBoot", SET_BOOL, "false",
       "Runs the NVIDIA bring-up ('gpu nvidia boot') at every boot; turned on when it first works", NULL },
+    { "nvidiadisplay", "NvidiaDisplay", SET_BOOL, "false",
+      "The NVIDIA card's display driver (modes, refresh rates, several screens) at every boot; try it with "
+      "'gpu nvidia display' first", NULL },
 };
 #define SETTING_COUNT (sizeof(k_settings) / sizeof(k_settings[0]))
 

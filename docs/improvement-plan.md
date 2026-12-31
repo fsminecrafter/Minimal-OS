@@ -121,7 +121,7 @@ the picture decoder.
 | Next | Notifications with a history | Pop-ups vanish; there is no place to look them up | `mosWM`, `popup` service | M | A missed message can be read later |
 | Next | Screenshots and a lock screen | Basic, and the lock needs only the existing login | `mosdesk/main.c`, `mosWM` | S each | Print Screen saves a picture; Super+L asks for the password |
 | Next | "Open with" and default apps | File types are fixed in the code | Files, settings | S | A double-click respects the user's choice |
-| Later | Virtual desktops, several monitors, refresh rate | `SYS_DISPLAY` has room for both, but a PC needs a display driver (NVIDIA first) to set a mode itself | `mosWM`, GPU drivers | L | - |
+| Later | Virtual desktops; plugging a screen in while the system runs; display drivers for more cards | Several monitors and refresh rates are in. On a PC they need the NVIDIA driver (`gpu nvidia display`), which still has to be tried on a card | `mosWM`, GPU drivers | L | - |
 | Later | Accessibility: high contrast, full keyboard use | There is a 200 % scale now; some people can't use a mouse | `easyui`, `mosWM` | L | Every built-in app is usable at 200 % and without a mouse |
 
 ## 3. Farcade Engine

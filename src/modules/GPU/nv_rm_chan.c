@@ -239,8 +239,9 @@ static uint32_t rm_alloc(uint32_t parent, uint32_t handle, uint32_t cls, const v
 }
 
 // Returns the reply's parameters, NULL on error.
-static void* rm_control_as(uint32_t client, uint32_t object, uint32_t cmd, const void* params, uint32_t size,
-                           const char* what) {
+// `error` not NULL: an RM error is no failure, it is stored there.
+static void* rm_control_status(uint32_t client, uint32_t object, uint32_t cmd, const void* params, uint32_t size,
+                               const char* what, uint32_t* error) {
     nv_rm_control_rpc_t* h = (nv_rm_control_rpc_t*)g_buf;
     if (sizeof(*h) + size > sizeof(g_buf)) return NULL;
     memset(g_buf, 0, sizeof(*h) + size);
@@ -254,11 +255,17 @@ static void* rm_control_as(uint32_t client, uint32_t object, uint32_t cmd, const
     if (!r) { say("  %s: no answer from GSP-RM\n", what); return NULL; }
     nv_rm_control_rpc_t* rep = (nv_rm_control_rpc_t*)(r + 1);
     uint32_t status = r->rpc_result ? r->rpc_result : rep->status;
-    if (status) {
+    if (error) *error = status;
+    else if (status) {
         say("  %s (control 0x%x): RM error 0x%x\n", what, cmd, status);
         return NULL;
     }
     return rep + 1;
+}
+
+static void* rm_control_as(uint32_t client, uint32_t object, uint32_t cmd, const void* params, uint32_t size,
+                           const char* what) {
+    return rm_control_status(client, object, cmd, params, size, what, NULL);
 }
 
 static void* rm_control(uint32_t object, uint32_t cmd, const void* params, uint32_t size, const char* what) {
@@ -718,10 +725,13 @@ static void unlock(void) {
     __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
 }
 
+static bool g_holding;                      // nv_rm_take
+
 void nv_rm_job_abandon(uint64_t pid) {
     if (!pid || !g_busy || g_busy_pid != pid) return;
     g_abandoned = true;
-    unlock();
+    if (g_holding) nv_rm_give();
+    else unlock();
 }
 
 static bool rect_ok(uint64_t vram_offset, uint32_t width, uint32_t height, uint32_t pitch_bytes) {
@@ -1378,3 +1388,45 @@ bool nv_rm_screen_test(gpu_adapter_t* a, void (*print)(const char* text)) {
     }
     return good == 4;
 }
+
+/* ------------------------------------------------- for the display driver */
+
+bool nv_rm_take(gpu_adapter_t* a, uint32_t ms) {
+    if (!c.ready || c.a != a) return false;
+    const uint64_t end = time_get_uptime_ms() + ms;
+    while (!lock()) {
+        if (time_get_uptime_ms() >= end) return false;
+        sleep(1);
+    }
+    nv_gsp_rm_hold(true);
+    g_holding = true;
+    return true;
+}
+
+void nv_rm_give(void) {
+    g_holding = false;
+    nv_gsp_rm_hold(false);
+    unlock();
+}
+
+uint32_t nv_rm_new(uint32_t parent, uint32_t handle, uint32_t cls, const void* params, uint32_t size,
+                   const char* what) {
+    return rm_alloc(parent ? parent : H_DEVICE, handle, cls, params, size, what);
+}
+
+void* nv_rm_ask(uint32_t object, uint32_t cmd, const void* params, uint32_t size, const char* what) {
+    return rm_control(object, cmd, params, size, what);
+}
+
+void* nv_rm_ask_status(uint32_t object, uint32_t cmd, const void* params, uint32_t size, const char* what,
+                       uint32_t* error) {
+    return rm_control_status(H_CLIENT, object, cmd, params, size, what, error);
+}
+
+void* nv_rm_ask_internal(uint32_t cmd, const void* params, uint32_t size, const char* what) {
+    uint32_t client, subdevice;
+    if (!nv_gsp_rm_internal_handles(c.a, &client, &subdevice)) return NULL;
+    return rm_control_as(client, subdevice, cmd, params, size, what);
+}
+
+uint32_t nv_rm_client(void) { return H_CLIENT; }

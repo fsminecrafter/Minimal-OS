@@ -15,6 +15,7 @@
 #include "prochandler.h"
 #include "x86_64/mmio.h"
 #include "x86_64/gpucore.h"
+#include "x86_64/acpi.h"
 #include "x86_64/nv_gpu.h"
 #include "x86_64/fgpu.h"
 #include "x86_64/fgpu_jit_x64.h"
@@ -295,6 +296,8 @@ static bool conf_true(const char* key) {
 
 // At boot, once 0: is mounted: the bring-up again when it worked before (NvidiaAutoBoot=true). A boot that
 // hung or crashed in it leaves NvidiaAutoBootTrying=true behind; the next boot then skips it and turns it off.
+static void nvidia_display_autostart(void);
+
 void gpu_nvidia_autoboot(void) {
     if (!conf_true("NvidiaAutoBoot")) return;
     bool nvidia = false;
@@ -314,10 +317,78 @@ void gpu_nvidia_autoboot(void) {
     sysconf_set("NvidiaAutoBootTrying", "false");
     serial_write_str(ok ? "gpu: NVIDIA bring-up at boot done: FarcadeGL draws on the card\n"
                         : "gpu: NVIDIA bring-up at boot did not finish; FarcadeGL stays on the CPU\n");
+    nvidia_display_autostart();
+}
+
+// The card's display driver, at boot: only after it was confirmed once ('gpu nvidia display'). The same guard
+// against a start that hangs in it; a start without a picture turns it off and restarts the PC.
+static void nvidia_display_autostart(void) {
+    if (!conf_true("NvidiaDisplay")) return;
+    if (conf_true("NvidiaDisplayTrying")) {
+        serial_write_str("gpu: the NVIDIA display driver did not finish at the last boot; it is off now\n");
+        sysconf_set("NvidiaDisplay", "false");
+        sysconf_set("NvidiaDisplayTrying", "false");
+        return;
+    }
+    for (uint32_t i = 0; i < gpu_adapter_count(); i++) {
+        gpu_adapter_t* a = gpu_adapter_get(i);
+        if (a->vendor != GPU_VENDOR_NVIDIA || !nv_rm_chan_ready(a)) continue;
+        if (!sysconf_set("NvidiaDisplayTrying", "true")) return;
+        bool dark = nv_disp_start(a, serial_say) && !display_driver_started();
+        sysconf_set("NvidiaDisplayTrying", "false");
+        if (dark && sysconf_set("NvidiaDisplay", "false")) {
+            serial_write_str("gpu: the NVIDIA display driver gives no picture; restarting without it\n");
+            acpi_reboot();
+        }
+        return;
+    }
+}
+
+static void nvidia_display(int argc, const char** argv) {
+    if (argc >= 4 && strcmp(argv[3], "keep") == 0) {
+        info_text(display_driver_keep() ? "The display driver stays.\n" : "Nothing is being tried out.\n");
+        return;
+    }
+    if (argc >= 4 && strcmp(argv[3], "off") == 0) {
+        info_text(sysconf_set("NvidiaDisplay", "false") ? "The next start is without the display driver.\n"
+                                                        : "This could not be saved.\n");
+        return;
+    }
+    if (argc != 3) {
+        info_text("Usage: gpu nvidia display [keep|off]\n");
+        return;
+    }
+    for (uint32_t i = 0; i < gpu_adapter_count(); i++) {
+        gpu_adapter_t* a = gpu_adapter_get(i);
+        if (a->vendor != GPU_VENDOR_NVIDIA) continue;
+        if (nv_disp_ready(a)) {
+            info_text("The display driver is already running.\n");
+            return;
+        }
+        if (!nv_rm_chan_ready(a)) {
+            info_text("Run 'gpu nvidia boot' first: the display driver needs the card's firmware.\n");
+            return;
+        }
+        a->driver_trial = !conf_true("NvidiaDisplay");
+        if (!nv_disp_start(a, info_text)) return;
+        if (a->driver_trial)
+            info_text("\nThis driver is new on this PC. When it first changes the picture, you have 30 seconds to say\n"
+                      "that you can see it (the desktop asks; in the terminal: 'gpu nvidia display keep'). Otherwise\n"
+                      "the PC restarts without it. Save your work first.\n"
+                      "Choose a mode in Settings > Display, or with 'chgres'. With several screens the desktop\n"
+                      "starts to use them now.\n");
+        display_rescan();
+        return;
+    }
+    info_text("No NVIDIA GPU found.\n");
 }
 
 void cmd_gpu(int argc, const char** argv) {
     uint32_t count = gpu_adapter_count();
+    if (argc >= 3 && strcmp(argv[1], "nvidia") == 0 && strcmp(argv[2], "display") == 0) {
+        nvidia_display(argc, argv);
+        return;
+    }
     if (argc >= 3 && strcmp(argv[1], "nvidia") == 0 && strcmp(argv[2], "boot") == 0) {
         if (!nvidia_boot(info_text)) return;
         // Worked once: run it at every boot from now on (mossettings set nvidiaboot false stops that).
@@ -361,7 +432,7 @@ void cmd_gpu(int argc, const char** argv) {
         return;
     }
     if (argc >= 2) {
-        info_text("Usage: gpu [nvidia [boot] | jit | perf | verify [frames|report]]\n");
+        info_text("Usage: gpu [nvidia [boot | display] | jit | perf | verify [frames|report]]\n");
         return;
     }
     if (count == 0) info_text("No GPU adapter found.\n");
@@ -478,6 +549,7 @@ void cmd_cgres(int argc, const char** argv) {
     }
     // Where it only counts from the next start nobody has seen it yet: that start is a trial.
     const bool saved = save && display_set(0, w, h, refresh, SYS_DISPLAY_SET_SAVE | (now ? 0 : SYS_DISPLAY_SET_TRIAL)) == SYS_SUCCESS;
+    if (now) display_changed();
     if (now) graphics_terminal_clear();         // the cursor is at the top again: not over the old text
     if (now) info_text(saved ? "Resolution changed and saved.\n" : "Resolution changed until the next start.\n");
     else info_text(!saved ? "chgres: the boot partition could not be changed\n"

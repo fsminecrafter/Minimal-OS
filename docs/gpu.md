@@ -626,6 +626,7 @@ find out what the hardware disagrees with.
 | Copy engine fills: test pattern on screen, FGPU clears of VRAM surfaces | `nv_push_ce_fill`, `nv_rm_ce_fill`, `fgpu_backend_nv.c` | works on an RTX 2060 (test squares read back right) |
 | 3D class (TURING_A): graphics context buffers, golden context, 3D channel, first clear | `nv_rm_chan.c` | written, not yet run on a card |
 | Video decoder (NVDEC, `NVC4B0_VIDEO_DECODER`): channel, H.264 picture setup (`nvdec_h264_pic_s`) and decode jobs, NV12 to RGB on the 3D engine | `nv_nvdec.h`, `nv_nvdec.c`, `nv_rm_chan.c`, `fgpu_backend_nv.c` | written, not yet run on a card |
+| Display driver: resolutions, refresh rates and several screens, with DisplayPort link training and HDMI | `nv_disp.h`, `nv_disp_fmt.c`, `nv_disp.c` | written, formats tested on the build PC, not yet run on a card |
 | Readback: the copy engine copies VRAM to staging memory in system RAM (16 MiB, mapped once), so presenting a frame never reads through BAR1 | `nv_rm_ce_read` | written, not yet run on a card |
 
 `gpu nvidia` prints the bring-up state. It only reads registers, so it is
@@ -715,6 +716,36 @@ serial port only. `mossettings set nvidiaboot false` turns it off (and
 `gpu nvidia boot` succeeding turns it on again). A boot that hangs or
 crashes in the bring-up leaves `NvidiaAutoBootTrying=true` behind; the next
 boot then skips it and switches `NvidiaAutoBoot` off.
+
+#### The display driver
+
+Without it the picture stays as the firmware set it up: one resolution, one
+refresh rate, often one screen. `gpu nvidia display`, after `gpu nvidia boot`
+(`root gpu nvidia display` in the desktop's Terminal), asks GSP-RM what is
+plugged in and lists every screen it can use. The picture only changes when a
+mode is chosen, or when the desktop starts to use a second screen.
+
+It **has not run on a card yet**, so the first try is careful:
+
+- From the first change of the picture on, the desktop asks "Keep this
+  driver?". Without an answer (*Keep*, or `gpu nvidia display keep`) the PC
+  restarts after 30 seconds, without the driver.
+- Only *Keep* turns it on for later starts (`NvidiaDisplay=true` in
+  `0:/etc/System.conf`, on an installed system). A start that hangs in it or
+  gets no picture turns it off again. `gpu nvidia display off` and
+  `mossettings set nvidiadisplay false` do so by hand.
+
+It lists each screen's modes from its EDID, less those the connection cannot
+carry. Not done yet:
+
+- HDMI above 340 MHz, which includes 4K at 60 Hz (DisplayPort does it)
+- several screens on one DisplayPort cable, and compressed streams
+- screens plugged in after the driver started
+- more than 8 bits per colour
+- cards other than RTX 20 and GTX 16
+
+If it does not work, the lines it printed say how far it came; they are also on
+the serial port.
 
 #### Checking the card against the CPU
 

@@ -1,16 +1,22 @@
 #include "x86_64/display.h"
+#include "x86_64/acpi.h"
 #include "x86_64/bootanim.h"
 #include "x86_64/boot_options.h"
 #include "x86_64/bootcfg.h"
 #include "x86_64/edid.h"
 #include "x86_64/gpucore.h"
 #include "x86_64/partition.h"
+#include "x86_64/scheduler.h"
 #include "x86_64/sysconf.h"
 #include "graphics.h"
 #include "minimafshandler.h"
 #include "prochandler.h"
 #include "serial.h"
 #include "string.h"
+#include "time.h"
+
+#define DRIVER_TRIAL_MS 30000u
+static volatile uint64_t g_driver_until;    // the PC restarts then, unless the user says it works (0: no trial)
 
 static uint32_t g_trial_w, g_trial_h;       // this start tries that mode (0: no trial)
 
@@ -67,6 +73,7 @@ uint32_t display_count(void) {
 }
 
 uint64_t display_changes(void) { return g_changes; }
+void display_changed(void) { g_changes++; }
 
 static gpu_device_t* screen_of(display_t* d) { return d == &g_displays[0] ? getSystemGPU() : &d->fb; }
 static const edid_t* edid_of(const display_t* d) { return &d->a->heads[d->head].edid; }
@@ -201,6 +208,11 @@ uint64_t display_info(uint32_t display, syscall_display_info_t* out) {
     }
     const gpu_adapter_t* a = d->a ? d->a : gpu_primary_adapter();
     if (a) strncpy(out->adapter, a->name, sizeof(out->adapter) - 1);
+    const uint64_t until = g_driver_until, uptime = time_get_uptime_ms();
+    if (until) {
+        out->flags |= SYS_DISPLAY_DRIVER_TRIAL;
+        out->trial_ms = until > uptime ? (uint32_t)(until - uptime) : 0;
+    }
     if (display) return SYS_SUCCESS;                    // the rest is about how the PC starts
     if (!kernel_boot_ramfs && !kernel_boot_no_disk && (d->a || boot_partition())) {
         uint32_t refresh;
@@ -215,7 +227,50 @@ uint64_t display_info(uint32_t display, syscall_display_info_t* out) {
     return SYS_SUCCESS;
 }
 
+/* ------------------------------------------------------------ a display driver's first try */
+
+static void driver_trial_task(void) {
+    while (g_driver_until) {
+        if (time_get_uptime_ms() >= g_driver_until) {
+            serial_write_str("display: nobody confirmed the display driver; restarting without it\n");
+            acpi_reboot();
+            break;
+        }
+        sleep(200);
+    }
+}
+
+static bool driver_trial_start(void) {
+    g_driver_until = time_get_uptime_ms() + DRIVER_TRIAL_MS;
+    if (createProcess("display_trial", driver_trial_task)) return true;
+    g_driver_until = 0;
+    return false;
+}
+
+bool display_driver_keep(void) {
+    if (!g_driver_until) return false;
+    g_driver_until = 0;
+    for (uint32_t i = 0; i < gpu_adapter_count(); i++) gpu_adapter_get(i)->driver_trial = false;
+    if (!kernel_boot_ramfs && !kernel_boot_no_disk) sysconf_set("NvidiaDisplay", "true");
+    return true;
+}
+
 /* ------------------------------------------------------------ setting one */
+
+static uint64_t set_now(display_t* d, uint32_t w, uint32_t h, uint32_t refresh_mhz);
+
+// Before the first mode on another output: display 0 as it looks now, but shown by the driver.
+static uint64_t take_over(display_t* d) {
+    display_t* main = &g_displays[0];
+    if (d == main || main->a != d->a || !d->a->firmware_picture) return SYS_SUCCESS;
+    const gpu_device_t* screen = getSystemGPU();
+    const edid_t* e = edid_of(main);
+    const edid_mode_t* same = edid_find(e, screen->width, screen->height, 60000u);
+    if (!same) same = edid_find(e, screen->width, screen->height, 0);
+    const uint64_t result = same ? set_now(main, same->width, same->height, same->refresh_mhz) : set_now(main, 0, 0, 0);
+    g_changes++;                                        // its size may be another now
+    return result;
+}
 
 // 0 x 0: the screen's own mode.
 static uint64_t set_now(display_t* d, uint32_t w, uint32_t h, uint32_t refresh_mhz) {
@@ -235,6 +290,9 @@ static uint64_t set_now(display_t* d, uint32_t w, uint32_t h, uint32_t refresh_m
     gpu_device_t* screen = screen_of(d);
     if (screen->fb && screen->width == mode.width && screen->height == mode.height &&
         d->refresh_mhz == mode.refresh_mhz) return SYS_SUCCESS;
+    const uint64_t taken = take_over(d);
+    if (taken != SYS_SUCCESS) return taken;
+    if (d->a->driver_trial && !g_driver_until && !driver_trial_start()) return SYS_ERR_AGAIN;
     gpu_device_t now;
     if (!gpu_core_set_mode(d->a, d->head, &mode, &now)) return SYS_ERR_AGAIN;
     d->refresh_mhz = mode.refresh_mhz;
@@ -247,6 +305,7 @@ static uint64_t set_now(display_t* d, uint32_t w, uint32_t h, uint32_t refresh_m
 uint64_t display_set(uint32_t display, uint32_t width, uint32_t height, uint32_t refresh_mhz, uint32_t flags) {
     display_t* d = display_at(display);
     if (!d) return SYS_ERR_NOTFOUND;
+    if (flags == SYS_DISPLAY_SET_DRIVER) return display_driver_keep() ? SYS_SUCCESS : SYS_ERR_INVAL;
     if (!flags || (flags & ~(SYS_DISPLAY_SET_NOW | SYS_DISPLAY_SET_SAVE | SYS_DISPLAY_SET_TRIAL)) ||
         (!width != !height) || (width && (width < 640u || height < 400u || width > 8192u || height > 8192u)))
         return SYS_ERR_INVAL;
@@ -316,10 +375,23 @@ void display_apply_saved(void) {
         serial_write_str("display: this start tries another resolution\n");
     }
     display_t* d = display_at(0);
-    if (d && d->a && w && fits(d->a, w, h) && (w != screen->width || h != screen->height)) {
+    if (d && d->a && w && fits(d->a, w, h)) {
         bootanim_pause(true);
         if (set_now(d, w, h, refresh) != SYS_SUCCESS)
             serial_write_str("display: the saved resolution could not be set\n");
         bootanim_pause(false);
     }
+}
+
+bool display_driver_started(void) {
+    display_rescan();
+    display_t* d = display_at(0);
+    if (!d || !d->a) return false;
+    uint32_t w, h, refresh;
+    saved_mode(&w, &h, &refresh);
+    bootanim_pause(true);
+    bool ok = w && set_now(d, w, h, refresh) == SYS_SUCCESS;
+    if (!ok) ok = set_now(d, 0, 0, 0) == SYS_SUCCESS;
+    bootanim_pause(false);
+    return ok;
 }

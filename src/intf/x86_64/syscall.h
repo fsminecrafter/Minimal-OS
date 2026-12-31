@@ -1424,6 +1424,8 @@ typedef struct {
 #define SYS_DISPLAY_SET_SAVE  (1u << 1)  // keep it for the next starts (SYS_DISPLAY_CAN_SAVE)
 #define SYS_DISPLAY_SET_TRIAL (1u << 2)  // with SAVE: only for the next start, unless that one
                                          // saves it again (SYS_DISPLAY_ON_TRIAL)
+#define SYS_DISPLAY_SET_DRIVER (1u << 3) // alone: the user sees a picture, so keep the display
+                                         // driver being tried (SYS_DISPLAY_DRIVER_TRIAL)
 
 #define SYS_DISPLAY_CAN_SWITCH (1u << 0)
 #define SYS_DISPLAY_CAN_SAVE   (1u << 1)
@@ -1431,6 +1433,10 @@ typedef struct {
                                           // the user, and SAVE it if they want to keep it
 
 #define SYS_DISPLAY_SHOWN      (1u << 3)  // it shows a part of the desktop
+#define SYS_DISPLAY_DRIVER_TRIAL (1u << 4)  // the graphics card's display driver is used for the
+                                            // first time: ask the user. Without a
+                                            // SYS_DISPLAY_SET_DRIVER the PC restarts, without the
+                                            // driver, in trial_ms
 
 #define SYS_DISPLAY_MODE_CURRENT   (1u << 0)
 #define SYS_DISPLAY_MODE_PREFERRED (1u << 1)  // the screen's own, as far as it is known
@@ -1454,7 +1460,8 @@ typedef struct {
     uint32_t wanted_height;
     int32_t  x;                // where it is on the desktop
     int32_t  y;
-    uint32_t reserved[5];
+    uint32_t trial_ms;         // DRIVER_TRIAL
+    uint32_t reserved[4];
     char     name[32];         // the screen's name, "" = not known
     char     adapter[64];      // the graphics card
 } syscall_display_info_t;

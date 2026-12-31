@@ -27,5 +27,14 @@ uint32_t display_modes(uint32_t display, syscall_display_mode_t* out, uint32_t c
 // SYS_ERR_AGAIN when a 3D program uses the video memory the new mode needs.
 uint64_t display_set(uint32_t display, uint32_t width, uint32_t height, uint32_t refresh_mhz, uint32_t flags);
 uint64_t display_layout(const syscall_display_place_t* places, uint32_t count);
+// A command changed a display behind the window manager's back: it looks at them again.
+void display_changed(void);
+// A graphics card's own display driver (nv_disp.c) is new on every PC, so its first mode starts a trial
+// (gpu_adapter_t.driver_trial): unless the user says that there is a picture, the PC restarts after 30 s, and the
+// driver stays off. Saying so (true when there was a trial) writes NvidiaDisplay=true to System.conf: the driver
+// then starts with the PC.
+bool display_driver_keep(void);
+// At boot, that driver has started: display 0 gets the saved mode, or the screen's own. False: no picture.
+bool display_driver_started(void);
 // An adapter's outputs changed (its driver started, a screen was plugged in).
 void display_rescan(void);

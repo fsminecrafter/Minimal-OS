@@ -17,13 +17,10 @@
  *  - hands the rest of the window out as VRAM for buffers,
  *  - reads the core temperature.
  *
- * What it does not do (yet): change display modes, page flip, or run work
- * on the GPU's own engines. Since Maxwell 2 the graphics engine only runs
- * NVIDIA-signed firmware, which has to be loaded through the secure boot
- * falcon (Pascal) or GSP (Turing). That work is under way in
- * fgpu_backend_nv.c, nv_falcon.c and nv_fw.c ('gpu nvidia' shows how far
- * it got); until then rendering uses the FGPU CPU backend, drawing into
- * VRAM.
+ * The rest needs NVIDIA's signed firmware, on Turing GSP-RM ('gpu nvidia
+ * boot', nv_gsp_rm.c): 3D (fgpu_backend_nv.c), video (nv_nvdec.c) and
+ * display modes (nv_disp.c). Without it rendering uses the FGPU CPU backend,
+ * drawing into VRAM.
  *
  * Register offsets are from nouveau (drm/nouveau/nvkm).
  */

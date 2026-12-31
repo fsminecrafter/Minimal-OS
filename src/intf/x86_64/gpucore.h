@@ -92,6 +92,8 @@ struct gpu_adapter {
     gpu_head_t heads[GPU_MAX_HEADS];
     uint32_t main_head;        // the one that shows the system framebuffer
     bool edid_modes_only;      // it needs the timings, so it takes only what the EDID lists
+    bool firmware_picture;     // no mode set yet: the first one ends the firmware's picture on every head
+    bool driver_trial;         // its display driver has not been confirmed on this PC (display.h)
     void* driver_data;
 
     char notes[96];            // shown by the 'gpu' command

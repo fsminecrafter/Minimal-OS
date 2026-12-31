@@ -831,7 +831,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 		build/tests/host/video_gpu_tests build/tests/host/audio_stream_tests build/tests/host/hid_mouse_tests \
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
 		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests build/tests/host/minimafs_tests \
-		build/tests/host/edid_tests
+		build/tests/host/edid_tests build/tests/host/nv_disp_tests
 	bash tests/host/tls13_tests.sh
 	Minimal-OS-SDK/libraries/tests/build.sh
 	./build/tests/host/gfx_blit_tests
@@ -842,6 +842,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/fgpu_ir_tests
 	./build/tests/host/fgpu_jit_tests
 	./build/tests/host/nv_hw_tests
+	./build/tests/host/nv_disp_tests
 	./build/tests/host/nv_sass_tests
 	./build/tests/host/video_gpu_tests
 	./build/tests/host/audio_stream_tests
@@ -939,6 +940,10 @@ build/tests/host/nv_sass_tests: tests/host/nv_sass_tests.c src/modules/GPU/nv_sa
 build/tests/host/video_gpu_tests: tests/host/video_gpu_tests.c src/modules/GPU/fgpu_raster.c src/modules/GPU/fgpu_shader.c src/modules/GPU/fgpu_ir.c src/modules/GPU/nv_sass.c Minimal-OS-SDK/include/fglsl.h Minimal-OS-SDK/include/mosmedia.h Minimal-OS-SDK/include/mosmedia_motion.h $(header_files)
 	mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) -idirafter Minimal-OS-SDK/include $(filter %.c,$^) -lm -o $@
+
+build/tests/host/nv_disp_tests: tests/host/nv_disp_tests.c src/modules/GPU/nv_disp_fmt.c $(header_files)
+	mkdir -p $(dir $@)
+	$(HOSTCC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 
 build/tests/host/nv_hw_tests: tests/host/nv_hw_tests.c src/modules/GPU/nv_fw.c src/modules/GPU/nv_vbios.c src/modules/GPU/nv_rm_fmt.c $(header_files)
 	mkdir -p $(dir $@)

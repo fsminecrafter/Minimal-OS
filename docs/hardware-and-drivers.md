@@ -39,7 +39,10 @@ assumptions.
 
 The display itself still comes from the linear framebuffer the bootloader
 set up (VBE on BIOS, GOP on UEFI); the Bochs/VBE driver can also set modes
-on QEMU's `1234:1111` device. Framebuffers are mapped write-combining (PAT
+on QEMU's `1234:1111` device, and `nv_disp.c` those of NVIDIA's Turing cards
+(new, off until it is tried with `gpu nvidia display`; see
+[the display driver](gpu.md#the-display-driver)). With several displays there is
+one desktop over all of them, and the kernel sends each its part. Framebuffers are mapped write-combining (PAT
 entry 1), which makes pixel writes to a real graphics card much faster.
 
 On top of that, `gpucore.c` turns each display-class PCI device into a GPU
@@ -49,8 +52,8 @@ for the rest. Drivers:
 
 | Driver | Devices | What it knows |
 | --- | --- | --- |
-| `gpu_nvidia.c` | NVIDIA, tuned for GTX 10 (Pascal) and RTX 20 / GTX 16 (Turing) | chip and board name, VRAM size from the memory controller, BAR1 window, temperature |
-| `gpu_bochs.c` | QEMU/Bochs standard VGA | VRAM size, page flipping |
+| `gpu_nvidia.c` | NVIDIA, tuned for GTX 10 (Pascal) and RTX 20 / GTX 16 (Turing) | chip and board name, VRAM size from the memory controller, BAR1 window, temperature; with GSP-RM running also 3D, video and the displays |
+| `gpu_bochs.c` | QEMU/Bochs standard VGA, one or several | VRAM size, modes, page flipping |
 | `gpu_generic.c` | everything else | the framebuffer's BAR as VRAM window |
 
 Drawing commands go through the FGPU command processor (`SYS_GPU`,

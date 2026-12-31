@@ -205,7 +205,8 @@ static uint64_t sys_graphics_impl(const syscall_graphics_request_t* user_request
                 return SYS_ERR_INVAL;
             }
             gfx_display_info_t display;
-            if (!graphics_get_display_info(&display)) return SYS_ERR_GENERIC;
+            const bool owner = graphics_has_screen_owner() && graphics_screen_owner_pid() == getCurrentPID();
+            if (!graphics_get_display_info(&display, owner)) return SYS_ERR_GENERIC;
             output->width = display.width;
             output->height = display.height;
             output->pitch = display.pitch;
@@ -1256,7 +1257,8 @@ static uint64_t sys_exec_impl(const char* path, const char** argv, uint64_t argc
 }
 
 static uint64_t sys_display_impl(uint64_t op, uint64_t display, uint64_t arg, uint64_t arg2) {
-    if (op == SYS_DISPLAY_COUNT) return graphics_get_width() ? 1u : 0u;
+    if (op == SYS_DISPLAY_COUNT) return display_count();
+    if (op == SYS_DISPLAY_CHANGES) return display_changes();
     if (display > UINT32_MAX) return SYS_ERR_NOTFOUND;
     switch (op) {
         case SYS_DISPLAY_INFO: {
@@ -1268,8 +1270,8 @@ static uint64_t sys_display_impl(uint64_t op, uint64_t display, uint64_t arg, ui
             return result;
         }
         case SYS_DISPLAY_MODES: {
-            syscall_display_mode_t modes[24];
-            const uint32_t cap = arg2 < 24u ? (uint32_t)arg2 : 24u;
+            syscall_display_mode_t modes[SYS_DISPLAY_MODES_MAX];
+            const uint32_t cap = arg2 < SYS_DISPLAY_MODES_MAX ? (uint32_t)arg2 : SYS_DISPLAY_MODES_MAX;
             if (!arg || !user_range_ok((void*)arg, cap * sizeof(modes[0]), true)) return SYS_ERR_INVAL;
             const uint32_t n = display_modes((uint32_t)display, modes, cap);
             memcpy((void*)arg, modes, n * sizeof(modes[0]));
@@ -1279,7 +1281,15 @@ static uint64_t sys_display_impl(uint64_t op, uint64_t display, uint64_t arg, ui
             syscall_display_mode_t mode;
             if (!graphics_has_screen_owner() || graphics_screen_owner_pid() != getCurrentPID()) return SYS_ERR_PERM;
             if (arg2 > UINT32_MAX || !syscall_user_copy_in(&mode, (const void*)arg, sizeof(mode))) return SYS_ERR_INVAL;
-            return display_set((uint32_t)display, mode.width, mode.height, (uint32_t)arg2);
+            return display_set((uint32_t)display, mode.width, mode.height, mode.refresh_mhz, (uint32_t)arg2);
+        }
+        case SYS_DISPLAY_LAYOUT: {
+            syscall_display_place_t places[SYS_DISPLAY_MAX];
+            if (!graphics_has_screen_owner() || graphics_screen_owner_pid() != getCurrentPID()) return SYS_ERR_PERM;
+            if (arg2 > SYS_DISPLAY_MAX || (arg2 && !syscall_user_copy_in(places, (const void*)arg,
+                                                                        (size_t)arg2 * sizeof(places[0]))))
+                return SYS_ERR_INVAL;
+            return display_layout(places, (uint32_t)arg2);
         }
         default: return SYS_ERR_INVAL;
     }

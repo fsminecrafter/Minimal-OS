@@ -21,6 +21,11 @@ static size_t g_backbuffer_bytes = 0;
 static uint32_t g_backbuffer_width = 0;
 static uint32_t g_backbuffer_height = 0;
 static bool g_backbuffer_stale = false;      // the screen was written directly, see below
+// The desktop: every screen that shows a part of the back buffer. None: the back buffer is the main screen,
+// which is how a program finds it that does not know about several.
+static graphics_place_t g_places[GRAPHICS_MAX_PLACES];
+static uint32_t g_place_count = 0;
+static uint32_t g_desktop_width = 0, g_desktop_height = 0;
 static spinlock_t g_graphics_lock = SPINLOCK_INIT;
 bool graphics_safety_mode = true;
 static terminal_t g_terminal = {0};
@@ -56,6 +61,7 @@ bool graphics_release_screen(void) {
     if (g_screen_owner_pid == pid) {
         g_screen_owner_pid = UINT64_MAX;
         spinlock_release(&g_graphics_lock, flags);
+        graphics_set_places(NULL, 0);
         return true;
     }
     spinlock_release(&g_graphics_lock, flags);
@@ -68,6 +74,7 @@ void graphics_release_screen_for_pid(uint64_t pid) {
     if (released) g_screen_owner_pid = UINT64_MAX;
     spinlock_release(&g_graphics_lock, flags);
     if (!released) return;
+    graphics_set_places(NULL, 0);
     if (bootanim_running()) bootanim_stop(true);
     else graphics_terminal_redraw();
 }
@@ -778,19 +785,26 @@ void graphics_init(void) {
     serial_write_str("\n");
 }
 
-static bool graphics_backbuffer_ensure_locked(void) {
-    if (!g_gpu || !g_gpu->fb || !g_gpu->width || !g_gpu->height ||
-        g_gpu->width > INT32_MAX || g_gpu->height > INT32_MAX ||
-        g_gpu->bpp != sizeof(uint32_t) || (g_gpu->pitch & 3u) != 0u ||
-        (uint64_t)g_gpu->pitch < (uint64_t)g_gpu->width * sizeof(uint32_t)) {
-        return false;
-    }
+static bool graphics_device_ok(const gpu_device_t* g) {
+    return g && g->fb && g->width && g->height && g->width <= INT32_MAX && g->height <= INT32_MAX &&
+           g->bpp == sizeof(uint32_t) && (g->pitch & 3u) == 0u &&
+           (uint64_t)g->pitch >= (uint64_t)g->width * sizeof(uint32_t);
+}
 
-    const uint64_t pixels = (uint64_t)g_gpu->width * g_gpu->height;
+// The pixels can be copied as they are: the usual XRGB8888.
+static bool graphics_device_fast(const gpu_device_t* g) {
+    return g->red_position == 16 && g->red_mask_size == 8 && g->green_position == 8 && g->green_mask_size == 8 &&
+           g->blue_position == 0 && g->blue_mask_size == 8;
+}
+
+static bool graphics_backbuffer_ensure_locked(void) {
+    if (!graphics_device_ok(g_gpu)) return false;
+    const uint32_t width = g_place_count ? g_desktop_width : g_gpu->width;
+    const uint32_t height = g_place_count ? g_desktop_height : g_gpu->height;
+    const uint64_t pixels = (uint64_t)width * height;
     if (pixels > SIZE_MAX / sizeof(uint32_t)) return false;
     const size_t bytes = (size_t)pixels * sizeof(uint32_t);
-    if (g_backbuffer && g_backbuffer_width == g_gpu->width &&
-        g_backbuffer_height == g_gpu->height) {
+    if (g_backbuffer && g_backbuffer_width == width && g_backbuffer_height == height) {
         return true;
     }
 
@@ -801,37 +815,67 @@ static bool graphics_backbuffer_ensure_locked(void) {
     uint32_t* previous = g_backbuffer;
     g_backbuffer = replacement;
     g_backbuffer_bytes = bytes;
-    g_backbuffer_width = g_gpu->width;
-    g_backbuffer_height = g_gpu->height;
+    g_backbuffer_width = width;
+    g_backbuffer_height = height;
     free_mem(previous);
     return true;
 }
 
-// Changes the mode and the system framebuffer in one step: nothing draws in between. Black until the
-// owner of the screen (or the console) draws again.
-bool graphics_switch_mode(gpu_adapter_t* a, uint32_t w, uint32_t h) {
+// The main screen shows another framebuffer now (display.c set its mode). Black until the owner of the screen
+// (or the console) draws again.
+bool graphics_switch_screen(const gpu_device_t* now) {
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
-    if (!g_gpu || !a->set_mode(a, w, h)) {
+    if (!g_gpu || !graphics_device_ok(now)) {
         spinlock_release(&g_graphics_lock, flags);
         return false;
     }
-    g_gpu->fb = (volatile uint32_t*)a->aperture;
-    g_gpu->fb_phys = a->aperture_phys;
-    g_gpu->width = w;
-    g_gpu->height = h;
-    g_gpu->pitch = w * 4u;
-    g_gpu->bpp = 4;
-    g_gpu->red_position = 16;
-    g_gpu->green_position = 8;
-    g_gpu->blue_position = 0;
-    g_gpu->red_mask_size = g_gpu->green_mask_size = g_gpu->blue_mask_size = 8;
-    memset((void*)g_gpu->fb, 0, (size_t)w * h * 4u);
+    *g_gpu = *now;
+    memset((void*)g_gpu->fb, 0, (size_t)g_gpu->pitch * g_gpu->height);
     g_backbuffer_stale = false;
     bool ok = graphics_backbuffer_ensure_locked();
     if (!ok) serial_write_str("graphics: no memory for the back buffer of the new resolution\n");
     spinlock_release(&g_graphics_lock, flags);
-    graphics_set_resolution_quiet(w / 8, h / 8);
+    graphics_set_resolution_quiet(now->width / 8, now->height / 8);
     graphics_terminal_redraw();
+    return ok;
+}
+
+// Which screen shows which part of the desktop; 0 places: the main screen alone. Screens that no longer show
+// a part turn black. False, and nothing changed, when there is no memory for the back buffer.
+bool graphics_set_places(const graphics_place_t* places, uint32_t count) {
+    uint32_t width = 0, height = 0;
+    if (count > GRAPHICS_MAX_PLACES) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        const graphics_place_t* p = &places[i];
+        if (!graphics_device_ok(p->screen) || p->x < 0 || p->y < 0 ||
+            (uint32_t)p->x + p->screen->width > GRAPHICS_MAX_DESKTOP ||
+            (uint32_t)p->y + p->screen->height > GRAPHICS_MAX_DESKTOP) return false;
+        if ((uint32_t)p->x + p->screen->width > width) width = (uint32_t)p->x + p->screen->width;
+        if ((uint32_t)p->y + p->screen->height > height) height = (uint32_t)p->y + p->screen->height;
+    }
+    graphics_place_t old[GRAPHICS_MAX_PLACES];
+    uint64_t flags = spinlock_acquire(&g_graphics_lock);
+    const uint32_t old_count = g_place_count, old_width = g_desktop_width, old_height = g_desktop_height;
+    memcpy(old, g_places, sizeof(old));
+    for (uint32_t i = 0; i < count; i++) g_places[i] = places[i];
+    g_place_count = count;
+    g_desktop_width = width;
+    g_desktop_height = height;
+    const bool ok = !g_gpu || graphics_backbuffer_ensure_locked();
+    if (!ok) {
+        memcpy(g_places, old, sizeof(old));
+        g_place_count = old_count;
+        g_desktop_width = old_width;
+        g_desktop_height = old_height;
+    }
+    for (uint32_t i = 0; ok && i < old_count; i++) {
+        gpu_device_t* screen = old[i].screen;
+        bool still = screen == g_gpu;
+        for (uint32_t k = 0; k < count; k++) if (places[k].screen == screen) still = true;
+        if (!still && screen->fb) memset((void*)screen->fb, 0, (size_t)screen->pitch * screen->height);
+    }
+    spinlock_release(&g_graphics_lock, flags);
+    if (!ok) serial_write_str("graphics: no memory for a desktop across the screens\n");
     return ok;
 }
 
@@ -869,7 +913,8 @@ const gpu_device_t* graphics_panic_screen(void) {
     return g_gpu;
 }
 
-bool graphics_get_display_info(gfx_display_info_t* info) {
+// `desktop`: the back buffer the owner of the screen draws in, across all screens. Otherwise the main screen.
+bool graphics_get_display_info(gfx_display_info_t* info, bool desktop) {
     if (!info) return false;
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
     if (!g_gpu) {
@@ -888,6 +933,11 @@ bool graphics_get_display_info(gfx_display_info_t* info) {
         .blue_position = g_gpu->blue_position,
         .blue_mask_size = g_gpu->blue_mask_size
     };
+    if (desktop && g_place_count) {
+        info->width = g_desktop_width;
+        info->height = g_desktop_height;
+        info->pitch = g_desktop_width * 4u;
+    }
     spinlock_release(&g_graphics_lock, flags);
     return true;
 }
@@ -900,7 +950,7 @@ bool graphics_get_display_info(gfx_display_info_t* info) {
 // two kinds of present; claiming the screen forgets the old picture.
 static void graphics_backbuffer_sync(void) {
     uint64_t flags = spinlock_acquire(&g_graphics_lock);
-    if (!g_backbuffer_stale || !g_backbuffer || !g_gpu || !g_gpu->fb ||
+    if (!g_backbuffer_stale || g_place_count || !g_backbuffer || !g_gpu || !g_gpu->fb ||
         !graphics_backbuffer_ensure_locked()) {
         spinlock_release(&g_graphics_lock, flags);
         return;
@@ -955,7 +1005,10 @@ bool graphics_backbuffer_blit(const gfx_surface_t* src,
 // quarter of a second, and only the program that owns the screen gets here.
 #define BOOT_FADE_MS 260u
 static void graphics_boot_fade(void) {
-    const uint32_t w = g_backbuffer_width, h = g_backbuffer_height;
+    const uint32_t w = g_gpu->width, h = g_gpu->height;
+    uint32_t left = 0, top = 0;                             // the main screen's part of the desktop
+    for (uint32_t i = 0; i < g_place_count; i++)
+        if (g_places[i].screen == g_gpu) { left = (uint32_t)g_places[i].x; top = (uint32_t)g_places[i].y; }
     uint32_t* last = (uint32_t*)alloc((size_t)w * h * sizeof(uint32_t));
     uint32_t* line = (uint32_t*)alloc((size_t)w * sizeof(uint32_t));
     gpu_device_t copy = {
@@ -963,7 +1016,8 @@ static void graphics_boot_fade(void) {
         .red_position = 16, .red_mask_size = 8, .green_position = 8, .green_mask_size = 8,
         .blue_position = 0, .blue_mask_size = 8,
     };
-    if (last && line && g_backbuffer && w == g_gpu->width && h == g_gpu->height && bootanim_handover(&copy)) {
+    if (last && line && g_backbuffer && left + w <= g_backbuffer_width && top + h <= g_backbuffer_height &&
+        bootanim_handover(&copy)) {
         const uint64_t start = clock_monotonic_ns();
         for (;;) {
             const uint64_t ms = (clock_monotonic_ns() - start) / 1000000u;
@@ -971,7 +1025,7 @@ static void graphics_boot_fade(void) {
             const uint32_t t = (uint32_t)(ms * 256u / BOOT_FADE_MS), u = 256u - t;
             for (uint32_t y = 0; y < h; y++) {
                 const uint32_t* from = last + (size_t)y * w;
-                const uint32_t* to = g_backbuffer + (size_t)y * w;
+                const uint32_t* to = g_backbuffer + (size_t)(top + y) * g_backbuffer_width + left;
                 for (uint32_t x = 0; x < w; x++) {
                     const uint32_t a = from[x], b = to[x];
                     const uint32_t c = 0xFF000000u |
@@ -989,52 +1043,45 @@ static void graphics_boot_fade(void) {
     if (last) free_mem(last);
 }
 
-bool graphics_backbuffer_present(const gfx_rect_t* rect) {
-    if (!rect || rect->w <= 0 || rect->h <= 0) return false;
-    graphics_backbuffer_sync();
-    if (bootanim_running()) graphics_boot_fade();
-    uint64_t flags = spinlock_acquire(&g_graphics_lock);
-    if (!graphics_backbuffer_ensure_locked()) {
-        spinlock_release(&g_graphics_lock, flags);
-        return false;
-    }
-
-    const gfx_rect_t bounds = {
-        0, 0, (int32_t)g_gpu->width, (int32_t)g_gpu->height
-    };
-    gfx_rect_t clipped;
-    if (!gfx_clip_rect(rect, &bounds, &clipped)) {
-        spinlock_release(&g_graphics_lock, flags);
-        return true;
-    }
-
-    const bool fast_format = g_gpu->red_position == 16 &&
-        g_gpu->red_mask_size == 8 && g_gpu->green_position == 8 &&
-        g_gpu->green_mask_size == 8 && g_gpu->blue_position == 0 &&
-        g_gpu->blue_mask_size == 8;
+// Copies the part of the back buffer that a screen at (left, top) shows of `rect`.
+static void graphics_present_on(const gpu_device_t* screen, int32_t left, int32_t top, const gfx_rect_t* rect) {
+    const gfx_rect_t buffer = { 0, 0, (int32_t)g_backbuffer_width, (int32_t)g_backbuffer_height };
+    const gfx_rect_t bounds = { left, top, (int32_t)screen->width, (int32_t)screen->height };
+    gfx_rect_t shown, clipped;
+    if (!gfx_clip_rect(rect, &buffer, &shown) || !gfx_clip_rect(&shown, &bounds, &clipped)) return;
+    const bool fast_format = graphics_device_fast(screen);
     for (int32_t y = 0; y < clipped.h; ++y) {
-        const uint32_t row = (uint32_t)(clipped.y + y);
-        volatile uint32_t* dst = (volatile uint32_t*)((uintptr_t)g_gpu->fb +
-            (size_t)row * g_gpu->pitch);
-        const uint32_t* src = g_backbuffer + (size_t)row * g_backbuffer_width;
+        volatile uint32_t* dst = (volatile uint32_t*)((uintptr_t)screen->fb +
+            (size_t)(clipped.y - top + y) * screen->pitch) + (clipped.x - left);
+        const uint32_t* src = g_backbuffer + (size_t)(clipped.y + y) * g_backbuffer_width + (uint32_t)clipped.x;
         if (fast_format) {
             // Same layout as the framebuffer (its top byte is unused), so
             // the row can be copied as-is. This runs with interrupts off,
             // and a per-pixel loop here was costing most timer ticks.
-            memcpy((void*)(dst + (uint32_t)clipped.x),
-                   src + (uint32_t)clipped.x,
-                   (size_t)clipped.w * sizeof(uint32_t));
+            memcpy((void*)dst, src, (size_t)clipped.w * sizeof(uint32_t));
             continue;
         }
-        for (int32_t x = 0; x < clipped.w; ++x) {
-            const uint32_t color = src[(uint32_t)clipped.x + (uint32_t)x];
-            dst[(uint32_t)clipped.x + (uint32_t)x] = fast_format
-                ? color & 0x00FFFFFFu
-                : gpu_pack_color(g_gpu, color & 0x00FFFFFFu);
-        }
+        for (int32_t x = 0; x < clipped.w; ++x) dst[x] = gpu_pack_color(screen, src[x] & 0x00FFFFFFu);
     }
-    spinlock_release(&g_graphics_lock, flags);
-    return true;
+}
+
+bool graphics_backbuffer_present(const gfx_rect_t* rect) {
+    if (!rect || rect->w <= 0 || rect->h <= 0) return false;
+    graphics_backbuffer_sync();
+    if (bootanim_running()) graphics_boot_fade();
+    // The lock is dropped between screens: it keeps interrupts off.
+    for (uint32_t i = 0; ; i++) {
+        uint64_t flags = spinlock_acquire(&g_graphics_lock);
+        if (!graphics_backbuffer_ensure_locked()) {
+            spinlock_release(&g_graphics_lock, flags);
+            return false;
+        }
+        if (!g_place_count) graphics_present_on(g_gpu, 0, 0, rect);
+        else if (i < g_place_count) graphics_present_on(g_places[i].screen, g_places[i].x, g_places[i].y, rect);
+        const bool more = i + 1u < g_place_count;
+        spinlock_release(&g_graphics_lock, flags);
+        if (!more) return true;
+    }
 }
 
 // Presents `src` scaled by 1, 2 or 3 (nearest) with its top-left at (x, y),
@@ -1057,7 +1104,8 @@ bool graphics_present_scaled(const gfx_surface_t* src, uint32_t scale,
     const bool fast_format = g_gpu->red_position == 16 &&
         g_gpu->red_mask_size == 8 && g_gpu->green_position == 8 &&
         g_gpu->green_mask_size == 8 && g_gpu->blue_position == 0 &&
-        g_gpu->blue_mask_size == 8 && g_gpu->bpp == 4 && (g_gpu->pitch & 3u) == 0;
+        g_gpu->blue_mask_size == 8 && g_gpu->bpp == 4 && (g_gpu->pitch & 3u) == 0 &&
+        !g_place_count;     // a desktop across screens goes through the back buffer
     spinlock_release(&g_graphics_lock, flags);
 
     const uint32_t band = 16;   // source rows per lock hold

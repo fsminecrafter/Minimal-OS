@@ -817,13 +817,25 @@ void* nv_gsp_rpc(gpu_adapter_t* a, uint32_t function, const void* payload, uint3
     return r;
 }
 
+// The reply queue has one reader: a program waiting for its drawing polls it without the job lock.
+static volatile int g_reader;
+
+void nv_gsp_rm_hold(bool on) {
+    if (!on) { __atomic_store_n(&g_reader, 0, __ATOMIC_RELEASE); return; }
+    // A poll takes microseconds. One that was killed in the middle never ends.
+    const uint64_t end = time_get_uptime_ms() + 200u;
+    while (__atomic_exchange_n(&g_reader, 1, __ATOMIC_ACQUIRE) && time_get_uptime_ms() < end)
+        asm volatile("pause");
+}
+
 void nv_gsp_rm_poll(gpu_adapter_t* a) {
-    if (!g.running || g.a != a) return;
+    if (!g.running || g.a != a || __atomic_exchange_n(&g_reader, 1, __ATOMIC_ACQUIRE)) return;
     for (int i = 0; i < 16; i++) {
         nv_rpc_hdr_t* r = rpc_recv();
         if (!r) break;
         handle(r, 0xFFFFFFFFu);
     }
+    nv_gsp_rm_hold(false);
 }
 
 bool nv_gsp_rm_channel_error(gpu_adapter_t* a, uint32_t chid) {

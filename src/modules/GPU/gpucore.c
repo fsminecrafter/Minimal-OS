@@ -225,42 +225,62 @@ void gpu_core_init(void) {
     fgpu_backend_select();
 }
 
-/* Modes */
+/* ---------------------------------------------------------------- modes */
 
-extern bool graphics_switch_mode(gpu_adapter_t* a, uint32_t w, uint32_t h);
-
-bool gpu_core_set_mode(gpu_adapter_t* a, uint32_t w, uint32_t h) {
-    gpu_device_t* screen = getSystemGPU();
-    const uint64_t bytes = (uint64_t)w * h * 4u;
-    if (!a || !a->set_mode || !a->aperture || !screen || !w || !h || bytes > a->aperture_size) return false;
-
+bool gpu_core_set_mode(gpu_adapter_t* a, uint32_t head, const edid_mode_t* mode, gpu_device_t* out) {
+    if (!a || !a->set_mode || !a->aperture || head >= a->head_count || !mode || !mode->width || !mode->height)
+        return false;
+    const uint64_t bytes = (uint64_t)mode->width * mode->height * 4u;
+    if (bytes > a->aperture_size) return false;
     const uint32_t index = (uint32_t)(a - g_adapters);
-    bool free_there = true;
-    uint64_t flags = spinlock_acquire(&g_vram_lock);
-    for (int i = 0; i < GPU_VRAM_MAX_BLOCKS; i++)
-        if (g_blocks[i].used && g_blocks[i].adapter == index && g_blocks[i].offset < bytes) free_there = false;
-    if (free_there && a->heap_end) {
-        a->heap_start = (bytes + 0xFFFFF) & ~0xFFFFFull;        // nobody allocates in the new picture
-        if (a->heap_start > a->heap_end) a->heap_start = a->heap_end;
-    }
-    spinlock_release(&g_vram_lock, flags);
+    const bool main_screen = a->scanout_in_vram && head == a->main_head;
 
-    const uint32_t old_w = screen->width, old_h = screen->height;
-    bool ok = free_there && graphics_switch_mode(a, w, h);
-    if (ok) {
-        a->scanout_in_vram = true;
-        a->scanout_offset = 0;
-        a->scanout_size = bytes;
-        a->scanout_pitch = w * 4u;
-        a->caps |= GPU_CAP_SCANOUT;
-        serial_write_str("gpu: resolution ");
-        serial_write_dec(old_w); serial_write_str("x"); serial_write_dec(old_h);
-        serial_write_str(" -> ");
-        serial_write_dec(w); serial_write_str("x"); serial_write_dec(h);
-        serial_write_str("\n");
-    } else {
-        serial_write_str(free_there ? "gpu: the adapter refused the resolution\n"
-                                    : "gpu: a program uses the video memory the resolution needs\n");
+    if (a->vendor == GPU_VENDOR_QEMU) {                 // the picture always starts at offset 0
+        bool free_there = true;
+        uint64_t flags = spinlock_acquire(&g_vram_lock);
+        for (int i = 0; i < GPU_VRAM_MAX_BLOCKS; i++)
+            if (g_blocks[i].used && g_blocks[i].adapter == index && g_blocks[i].offset < bytes) free_there = false;
+        if (free_there && a->heap_end) {
+            a->heap_start = (bytes + 0xFFFFF) & ~0xFFFFFull;    // nobody allocates in the new picture
+            if (a->heap_start > a->heap_end) a->heap_start = a->heap_end;
+        }
+        spinlock_release(&g_vram_lock, flags);
+        if (!free_there) {
+            serial_write_str("gpu: a program uses the video memory the resolution needs\n");
+            return false;
+        }
     }
-    return ok;
+
+    uint64_t offset = 0;
+    uint32_t pitch = mode->width * 4u;
+    if (!a->set_mode(a, head, mode, &offset, &pitch)) {
+        serial_write_str("gpu: the adapter refused the resolution\n");
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->pci_dev = a->pci;
+    out->fb = (volatile uint32_t*)(a->aperture + offset);
+    out->fb_phys = a->aperture_phys + offset;
+    out->width = mode->width;
+    out->height = mode->height;
+    out->pitch = pitch;
+    out->bpp = 4;
+    out->red_position = 16;
+    out->green_position = 8;
+    out->red_mask_size = out->green_mask_size = out->blue_mask_size = 8;
+    if (main_screen) {
+        a->scanout_offset = offset;
+        a->scanout_size = (uint64_t)pitch * mode->height;
+        a->scanout_pitch = pitch;
+        a->caps |= GPU_CAP_SCANOUT;
+    }
+    serial_write_str("gpu: ");
+    serial_write_str(a->name);
+    serial_write_str(" output ");
+    serial_write_dec(head);
+    serial_write_str(": ");
+    serial_write_dec(mode->width); serial_write_str("x"); serial_write_dec(mode->height);
+    if (mode->refresh_mhz) { serial_write_str(" at "); serial_write_dec((mode->refresh_mhz + 500u) / 1000u); serial_write_str(" Hz"); }
+    serial_write_str("\n");
+    return true;
 }

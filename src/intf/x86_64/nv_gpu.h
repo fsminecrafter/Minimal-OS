@@ -88,6 +88,8 @@ void* nv_gsp_rpc(gpu_adapter_t* a, uint32_t function, const void* payload, uint3
                  uint32_t timeout_ms);
 // Handles messages GSP-RM has queued (events, error reports).
 void nv_gsp_rm_poll(gpu_adapter_t* a);
+// While on, nv_gsp_rm_poll does nothing: the replies belong to whoever holds the queue.
+void nv_gsp_rm_hold(bool on);
 // Did GSP-RM report an error on this channel (in an event handled so far)? It runs nothing any more.
 bool nv_gsp_rm_channel_error(gpu_adapter_t* a, uint32_t chid);
 
@@ -156,6 +158,18 @@ bool nv_rm_ce_read(gpu_adapter_t* a, uint64_t vram_offset, uint32_t row_bytes, u
 bool nv_rm_ce_copy_surface(gpu_adapter_t* a, uint64_t src_off, uint32_t src_pitch, uint64_t dst_off,
                            uint32_t dst_pitch, uint32_t bl_width_bytes, uint32_t bl_height, uint32_t row_bytes,
                            uint32_t rows);
+// GSP-RM for the display driver (nv_disp.c). take: no other job or call runs until give; false when that does
+// not come free in time. The others need it taken. new: parent 0 = the device; returns RM's error, 0 = fine.
+// ask: a control on an object; the reply's parameters, valid until the next call, or NULL.
+bool nv_rm_take(gpu_adapter_t* a, uint32_t ms);
+void nv_rm_give(void);
+uint32_t nv_rm_new(uint32_t parent, uint32_t handle, uint32_t cls, const void* params, uint32_t size,
+                   const char* what);
+void* nv_rm_ask(uint32_t object, uint32_t cmd, const void* params, uint32_t size, const char* what);
+void* nv_rm_ask_status(uint32_t object, uint32_t cmd, const void* params, uint32_t size, const char* what,
+                       uint32_t* error);     // the reply also with an RM error
+void* nv_rm_ask_internal(uint32_t cmd, const void* params, uint32_t size, const char* what);
+uint32_t nv_rm_client(void);
 // Prints a line where the bring-up messages go.
 void nv_rm_say(const char* text);
 // Step 3c: draws a test pattern on the screen with the copy engine
@@ -168,6 +182,11 @@ void nv_rm_chan_quiet(void);
 uint32_t nv_rm_log_count(void);
 const char* nv_rm_log_line(uint32_t i);
 bool nv_gsp_rm_rpc_ok(gpu_adapter_t* a);
+
+// The display driver (nv_disp.c), after nv_rm_chan_init. Looks at the outputs and offers their modes
+// (GPU_CAP_MODESET); what is on the screen stays the firmware's until the first gpu_core_set_mode.
+bool nv_disp_start(gpu_adapter_t* a, void (*print)(const char* text));
+bool nv_disp_ready(gpu_adapter_t* a);
 
 // Prints the bring-up status of an NVIDIA adapter, line by line.
 void nv_bringup_report(gpu_adapter_t* a, void (*print)(const char* text));

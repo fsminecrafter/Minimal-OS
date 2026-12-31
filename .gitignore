@@ -38,3 +38,4 @@ targets/x86_64/iso/boot/mosgames.mpkg
 src/resources/install1/minimaSSL.slib
 src/resources/install2/dlr.run
 src/resources/install2/dlrconnect.run
+src/resources/install2/libraries/

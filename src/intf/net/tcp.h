@@ -59,6 +59,7 @@ typedef struct {
     uint32_t snd_una;
     uint32_t rcv_nxt;
 
+    uint32_t rcv_edge;          /* the peer may send up to here: the last window told */
     uint8_t  rx_buf[TCP_RX_BUF_SIZE];
     uint32_t rx_len;
     // Segments that arrived ahead of rcv_nxt, already copied into rx_buf

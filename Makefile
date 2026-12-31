@@ -85,6 +85,12 @@ os0test_sources := $(wildcard Minimal-OS-SDK/programs/os0test/*.c) \
 delivermanager_run := $(install2_base_source)/DeliverManager.run
 delivermanager_sources := $(shell find Minimal-OS-SDK/programs/delivermanager -type f 2>/dev/null) \
 	$(dlr_source_files) Minimal-OS-SDK/include/easyui.h Minimal-OS-SDK/include/easyui_text.h
+# The SDK's shared libraries (Minimal-OS-SDK/libraries), installed as
+# 0:/programs/libraries/*.slib. Programs load them when they need them (slib.h).
+libraries_made := $(addprefix $(install2_base_source)/libraries/,$(addsuffix .slib,image archive json http config))
+libraries_sources := $(shell find Minimal-OS-SDK/libraries -name '*.[ch]' ! -path '*/tests/*' ! -path '*/minimaSSL/*' 2>/dev/null) \
+	$(wildcard Minimal-OS-SDK/include/slib/*.h) Minimal-OS-SDK/include/slib.h Minimal-OS-SDK/include/minimalos.h \
+	Minimal-OS-SDK/build.sh Minimal-OS-SDK/slib.ld Minimal-OS-SDK/slibcrt.c Minimal-OS-SDK/libraries/build.sh
 install3_base_source := src/resources/install3
 install3_source := $(install3_base_source)
 install3_mpkg := build/resources/install3.mpkg
@@ -226,12 +232,15 @@ $(install1_object): $(install1_mpkg)
 		--redefine-sym _binary_build_resources_install1_mpkg_end=_binary_install1_mpkg_end \
 		$< $@
 
-$(install2_mpkg): $(mode_stamp) $(mosdesk_install_dep) $(install2_tree_deps) $(dlr_run) $(dlrconnect_run) $(fglcube_run) $(os0test_run) $(delivermanager_run) tools/mkpkg/mkpkg.py
+$(install2_mpkg): $(mode_stamp) $(mosdesk_install_dep) $(install2_tree_deps) $(dlr_run) $(dlrconnect_run) $(fglcube_run) $(os0test_run) $(delivermanager_run) $(libraries_made) tools/mkpkg/mkpkg.py
 	mkdir -p $(dir $@)
 	$(MKPKG) $(install2_source) $@ --store
 
 $(dlr_run): $(dlr_source_files) Minimal-OS-SDK/build.sh Minimal-OS-SDK/crt0.c Minimal-OS-SDK/link.ld
 	CC=$(CC) LD=$(LD) Minimal-OS-SDK/build.sh Minimal-OS-SDK/programs/dlr
+
+$(libraries_made) &: $(libraries_sources)
+	CC=$(CC) LD=$(LD) Minimal-OS-SDK/libraries/build.sh $(CURDIR)/$(install2_base_source)/libraries
 
 $(fglcube_run): $(fglcube_sources) Minimal-OS-SDK/build.sh Minimal-OS-SDK/crt0.c Minimal-OS-SDK/link.ld
 	CC=$(CC) LD=$(LD) Minimal-OS-SDK/build.sh Minimal-OS-SDK/programs/fglcube --output $(CURDIR)/$@
@@ -335,7 +344,7 @@ TOOLCHAIN_CACHE ?= $(HOME)/.cache/minimal-os/toolchain
 tools_on = $(filter 1,$(TOOLS) $(SDK))
 tools_mpkg := build/tools/mostools.mpkg
 msdk_program := build/tools/msdk
-sdk_parts := include docs examples crt0.c slibcrt.c link.ld README.md LICENSE
+sdk_parts := include docs examples crt0.c slibcrt.c link.ld slib.ld README.md LICENSE
 sdk_add = $(foreach part,$(sdk_parts),sdk/$(part)=Minimal-OS-SDK/$(part)) gcc/bin/msdk=$(msdk_program)
 # The package stays in build/ and is put on the ISO by name.
 tools_graft = $(if $(tools_on),boot/mostools.mpkg.gz=$(tools_mpkg).gz)
@@ -375,6 +384,7 @@ clean:
 	rm -rf build dist Minimal-OS-SDK/build
 	find . -type f -name '*.run' -delete
 	rm -f Minimal-OS-SDK/minimaSSL.slib src/resources/install1/minimaSSL.slib
+	rm -rf src/resources/install2/libraries
 
 .PHONY: audio
 audio: $(audio_obj_files_build) $(audio_obj_files_src)
@@ -455,7 +465,7 @@ MXPLORER ?= 1
 EXTRAS ?= 1
 EXTRA_APPS ?= golf code snake cube paint calc clock
 
-mosdesk-stage: mosdesk-dlr $(mxplorer_run) $(dlr_run) $(dlrconnect_run) $(fglcube_run) $(os0test_run) $(delivermanager_run)
+mosdesk-stage: mosdesk-dlr $(mxplorer_run) $(dlr_run) $(dlrconnect_run) $(fglcube_run) $(os0test_run) $(delivermanager_run) $(libraries_made)
 	rm -rf build/resources/mosdesk-install
 	mkdir -p build/resources/mosdesk-install/install2/mosWM \
 		build/resources/mosdesk-install/install2/Mxplorer \
@@ -822,6 +832,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
 		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests build/tests/host/minimafs_tests
 	bash tests/host/tls13_tests.sh
+	Minimal-OS-SDK/libraries/tests/build.sh
 	./build/tests/host/gfx_blit_tests
 	./build/tests/host/fgpu_raster_tests
 	./build/tests/host/fgpu_bin_tests

@@ -111,6 +111,7 @@ static bool tcp_send_segment(tcp_conn_t* conn, uint8_t flags, const void* data, 
     uint32_t rx_space = (conn->rx_len < TCP_RX_BUF_SIZE)
                         ? (TCP_RX_BUF_SIZE - conn->rx_len) : 0;
     if (rx_space > 0xFFFFu) rx_space = 0xFFFFu;
+    conn->rcv_edge = conn->rcv_nxt + rx_space;
 
     return tcp_send_raw(conn->remote_ip, conn->remote_port, conn->local_port,
                         conn->snd_nxt, conn->rcv_nxt, flags, (uint16_t)rx_space,
@@ -437,6 +438,17 @@ int32_t tcp_recv(tcp_conn_t* conn, void* buf, uint32_t maxlen) {
     memmove(conn->rx_buf, conn->rx_buf + copy_len,
             conn->rx_len - copy_len + tcp_ooo_extent(conn));
     conn->rx_len -= copy_len;
+
+    /* The peer stops when the buffer is full and only learns from us that
+     * there is room again; without this it waits for its own timer, which
+     * takes seconds and grows. Told once the room has grown by half the
+     * buffer, so that small reads don't cost a segment each (RFC 1122
+     * 4.2.3.3). */
+    int32_t told = (int32_t)(conn->rcv_edge - conn->rcv_nxt);
+    int32_t space = (int32_t)(TCP_RX_BUF_SIZE - conn->rx_len);
+    if (!conn->remote_closed && space - told >= TCP_RX_BUF_SIZE / 2 &&
+        (conn->state == TCP_ESTABLISHED || conn->state == TCP_FIN_WAIT))
+        tcp_send_segment(conn, TCP_FLAG_ACK, NULL, 0);
     return (int32_t)copy_len;
 }
 

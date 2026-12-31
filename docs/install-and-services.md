@@ -97,5 +97,6 @@ make clean
 ```
 
 The current kernel links the freestanding minimaSSL crypto implementation
-statically. The installed `.slib` is the filesystem distribution artifact; the
-OS does not currently dynamically load `.slib` code.
+statically and does not use the installed `.slib`. Programs can load it, and the
+libraries in `0:/programs/libraries`, with the SDK's `slib.h`
+([user-programs.md](user-programs.md#slib-bundles)).

@@ -139,10 +139,15 @@ A `.slib` contains:
 - `exports.txt` with global symbols;
 - public headers under `include/`.
 
-The bundle format is `MINISLIB1`. It is package metadata for a future/runtime
-loader; Minimal-OS does not currently dynamically load `.slib` code. The current
-kernel TLS path statically links the freestanding minimaSSL implementation and
-also installs the `.slib` at `0:/etc/minimaSSL.slib` for distribution.
+Programs load libraries themselves, with the SDK's `slib.h`: the first call of a
+library's function finds `NAME.slib` in the working folder or in
+`0:/programs/libraries` and maps it. The kernel only provides the memory calls
+(`SYS_VM`). The build puts the SDK's five libraries (`image`, `archive`, `json`,
+`http`, `config`) into `0:/programs/libraries` on every ISO. How to use and make them:
+[Shared libraries](../Minimal-OS-SDK/docs/libraries.md).
+
+The kernel's own TLS code is linked into it. `minimaSSL.slib` is also installed, at
+`0:/etc/minimaSSL.slib`, for programs that want it.
 
 ## Writing A Program
 

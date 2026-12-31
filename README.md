@@ -91,9 +91,12 @@ During `make build-x86_64`, the SDK builds `minimaSSL.slib`, copies it into
 `src/resources/install1`, and packages that directory as an embedded
 `install1.mpkg`. Running `format` extracts the package into `0:/etc`, so the
 library is installed as `0:/etc/minimaSSL.slib`. The kernel TLS client is
-linked with the same freestanding minimaSSL crypto sources; the current OS has
-no dynamic `.slib` loader, so the filesystem copy is not executable code by
-itself.
+linked with the same freestanding minimaSSL crypto sources and does not use the
+installed copy.
+
+Programs share code through `.slib` libraries in `0:/programs/libraries`: pictures,
+zip and tar files, JSON, web requests and settings are there on every ISO. See
+[Shared libraries](Minimal-OS-SDK/docs/libraries.md).
 
 #### Keyboard and programs
 * ```kbrlayout``` [set | get | list] Manages keyboard layouts.

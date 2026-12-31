@@ -56,7 +56,7 @@ Updated after OS-0 to OS-5 (see the status list under Part A). Everything in the
 | OS-8 input and storage | Not started. |
 | OS-9 audio | The queue query exists; the rest not started. |
 | Dev loop | Done (H5): `make run` picks `-cpu host` with KVM or `-cpu max`; `make run-engine`. |
-| S1 to S4 (C library, GCC target, `msdk` in C, native toolchain) | Done with musl instead of mlibc (2026-12-30), except incremental builds and `.slib` in `msdk`. |
+| S1 to S4 (C library, GCC target, `msdk` in C, native toolchain) | Done with musl instead of mlibc (2026-12-30), except incremental builds in `msdk`. |
 | S5 FarcadeGL v3 + FGSL v2 SDK | Follows OS-6/OS-7. |
 | E0 core | Mostly open (only math exists). |
 | E1 FL0 Lua player | Mostly done: feplayer, .fepak packages + VFS, feature levels from caps (2026-11-17). |

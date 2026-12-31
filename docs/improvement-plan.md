@@ -22,7 +22,7 @@ If only ten things get done, take these, in this order:
 5. Make MinimaFS survive a power cut, and add a disk check tool.
 6. Fix the known bugs of the Files windows.
 7. ~~One clipboard for all apps.~~ Done.
-8. PNG and JPEG in Photos.
+8. ~~PNG and JPEG in Photos.~~ Done.
 9. Job system, allocator and profiler for the engine (E0).
 10. USB hubs and gamepads (OS-8).
 
@@ -76,8 +76,21 @@ is written, built and corrected without Terminal. What is still open:
 | Item | Why | Size | Done when |
 | --- | --- | --- | --- |
 | `make`, or incremental builds in `msdk` | Each build compiles every file | M | Changing one of ten files compiles one |
-| `.slib` libraries on the OS | They can only be built on a PC | M | `msdk --slib` works on the OS |
 | A ready-made compiler to download | The first build of an ISO takes 15 to 40 minutes longer | S | `build.sh` downloads it and checks it |
+
+## Done: shared libraries
+
+`.slib` libraries load when a program first calls them, and `msdk` makes them on the
+OS ([libraries.md](../Minimal-OS-SDK/docs/libraries.md)). Five come with the system:
+`image` (PNG, JPEG, GIF, BMP, IMG), `archive` (zip, tar, gz), `json`, `http` and
+`config`. Photos and Paint open all of these pictures and Paint saves PNG; the new app
+Archives looks into zip and tar files, unpacks them and makes zip files.
+
+Downloads no longer stall: the kernel now tells the server when its receive buffer has
+room again. 700 KB took 20 seconds in QEMU before, 4 MB take 0.1 seconds now.
+
+Open: WebP and saving JPEG, zip files over 4 GB, and Mxplorer still has its own copy of
+the picture decoder.
 
 ## 1. Minimal-OS core
 
@@ -132,7 +145,7 @@ export work. The gaps, checked against the engine's source:
 
 | App | Now | Next | Later |
 | --- | --- | --- | --- |
-| **Photos** | PNG and JPEG (Mxplorer already decodes them: share `image_decode.c`) | Slideshow, full screen | Crop, rotate, save |
+| **Photos** | Slideshow, full screen | WebP | Crop, rotate, save |
 | **Video** | Full screen, volume | Speed, resume where you stopped | Subtitles |
 | **Code** | UTF-8 (drawn as `?` today) | Split view, rename in all files | Debugger |
 | **Tasks** | Details for one process: its threads, start time, path | History graphs per process | Limits per process |
@@ -140,7 +153,7 @@ export work. The gaps, checked against the engine's source:
 | **Paint** | Shapes, text, any colour | Select and move, picture size | Layers |
 | **Mxplorer** | Certificate details behind the padlock | POST forms, WebP and SVG pictures, web fonts | Canvas, WebSockets, `<audio>`, one process per tab |
 | **Terminal** | Tabs | Search in the output | - |
-| **New apps** | Archives (unpack `.mpkg` and `.zip`) | An app store on top of Deliver, **after** packages are signed | Mail, calendar |
+| **New apps** | `.mpkg` in Archives | An app store on top of Deliver, **after** packages are signed | Mail, calendar |
 
 Mxplorer should be the first app in a process of its own per tab: it runs code
 from strangers, and a bug in its picture decoders or JavaScript engine reaches

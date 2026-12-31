@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "x86_64/edid.h"
+#include "x86_64/gpu.h"
 #include "x86_64/pci.h"
 
 /*
@@ -24,6 +26,7 @@
 
 #define GPU_MAX_ADAPTERS 4
 #define GPU_VRAM_MAX_BLOCKS 128
+#define GPU_MAX_HEADS 4            // screens one adapter can show at the same time
 
 // Capabilities
 #define GPU_CAP_SCANOUT        (1u << 0)   // drives the current display
@@ -44,6 +47,12 @@ typedef enum {
 } gpu_vendor_t;
 
 typedef struct gpu_adapter gpu_adapter_t;
+
+// One output of an adapter that can set modes (GPU_CAP_MODESET).
+typedef struct {
+    bool connected;
+    edid_t edid;               // no modes: the screen says nothing about itself
+} gpu_head_t;
 
 struct gpu_adapter {
     bool present;
@@ -74,12 +83,16 @@ struct gpu_adapter {
     // Shows the buffer at offset (page flip). NULL when unsupported.
     bool (*flip)(gpu_adapter_t* adapter, uint64_t offset);
 
-    // Shows w x h pixels of 4 bytes from offset 0, rows without a gap (GPU_CAP_MODESET). Use
-    // gpu_core_set_mode(), which tells everyone else.
-    bool (*set_mode)(gpu_adapter_t* adapter, uint32_t w, uint32_t h);
-    uint32_t native_width;     // the screen's own resolution, 0 if unknown
-    uint32_t native_height;
-    char screen_name[14];      // the monitor's name, "" if unknown
+    // GPU_CAP_MODESET: shows XRGB8888 pixels on a head and says where in the aperture they are. Use
+    // gpu_core_set_mode(), which tells everyone else. It may sleep.
+    bool (*set_mode)(gpu_adapter_t* adapter, uint32_t head, const edid_mode_t* mode,
+                     uint64_t* offset, uint32_t* pitch);
+    void (*head_off)(gpu_adapter_t* adapter, uint32_t head);
+    uint32_t head_count;
+    gpu_head_t heads[GPU_MAX_HEADS];
+    uint32_t main_head;        // the one that shows the system framebuffer
+    bool edid_modes_only;      // it needs the timings, so it takes only what the EDID lists
+    void* driver_data;
 
     char notes[96];            // shown by the 'gpu' command
 };
@@ -94,9 +107,10 @@ typedef struct {
 // (gpu_manager) has set the system framebuffer.
 void gpu_core_init(void);
 
-// Changes the resolution: the mode, the system framebuffer, the back buffer and the VRAM heap. False (and
-// nothing changed) when a program's surface is in the memory the new picture needs, or the mode was refused.
-bool gpu_core_set_mode(gpu_adapter_t* adapter, uint32_t w, uint32_t h);
+// Sets a mode on one head and fills `out` with the framebuffer it shows (black). The system framebuffer and
+// the back buffer are the caller's (display.c). False (and nothing changed) when a program's surface is in the
+// memory the new picture needs, or the mode was refused.
+bool gpu_core_set_mode(gpu_adapter_t* adapter, uint32_t head, const edid_mode_t* mode, gpu_device_t* out);
 
 uint32_t gpu_adapter_count(void);
 gpu_adapter_t* gpu_adapter_get(uint32_t index);

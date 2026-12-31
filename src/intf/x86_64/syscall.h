@@ -144,7 +144,7 @@ typedef enum {
 #define SYS_GRAPHICS_BLIT_ALPHA 2u
 #define SYS_GRAPHICS_PIXEL_FORMAT_ARGB8888 1u
 #define SYSCALL_GFX_MAX_DIMENSION 16384u
-#define SYSCALL_GFX_MAX_BUFFER_BYTES (64u * 1024u * 1024u)
+#define SYSCALL_GFX_MAX_BUFFER_BYTES (256u * 1024u * 1024u)
 
 #define SYS_INPUT_ABI_VERSION 1u
 #define SYSCALL_INPUT_KEY_DOWN 1u
@@ -1385,8 +1385,8 @@ typedef struct {
 } syscall_vm_map_t;
 
 // SYS_DISPLAY: the displays and their modes. Reading is open to every
-// program; only the one that owns the screen (mosWM) may set a mode.
-// Displays are numbered from 0; `count` of them exist (one for now).
+// program; only the one that owns the screen (mosWM) may set a mode or place
+// them. Displays are numbered from 0, the one the PC started on.
 //   SYS_DISPLAY_COUNT: how many displays there are.
 //   SYS_DISPLAY_INFO:  rsi = display, rdx = syscall_display_info_t* (its
 //                      `size` set). SYS_SUCCESS or an error.
@@ -1396,13 +1396,28 @@ typedef struct {
 //                      usual sizes: which of them the screen takes shows
 //                      only after the restart.
 //   SYS_DISPLAY_SET:   rsi = display, rdx = const syscall_display_mode_t*
-//                      (0 x 0 = the screen's own resolution), r10 =
+//                      (0 x 0 = the screen's own resolution; a
+//                      refresh_mhz of 0 = the fastest), r10 =
 //                      SYS_DISPLAY_SET_* bits.
+//   SYS_DISPLAY_LAYOUT: rdx = const syscall_display_place_t*, r10 = how
+//                      many, with display 0 among them. Makes one desktop
+//                      of these displays: SYS_GRAPHICS_INFO then gives its
+//                      whole size to the owner, whose drawing goes across
+//                      all of them. Displays with the same place show the
+//                      same picture; the ones left out are switched off.
+//                      Without a layout (0 of them, or a new owner) there
+//                      is display 0 alone. Read the size again after it,
+//                      and set the layout again after a SYS_DISPLAY_SET.
+//   SYS_DISPLAY_CHANGES: a number that changes when displays come or go.
 #define SYS_DISPLAY 58
 #define SYS_DISPLAY_COUNT 1u
 #define SYS_DISPLAY_INFO  2u
 #define SYS_DISPLAY_MODES 3u
 #define SYS_DISPLAY_SET   4u
+#define SYS_DISPLAY_LAYOUT  5u
+#define SYS_DISPLAY_CHANGES 6u
+#define SYS_DISPLAY_MAX 8u
+#define SYS_DISPLAY_MODES_MAX 64u
 
 #define SYS_DISPLAY_SET_NOW   (1u << 0)  // switch now (SYS_DISPLAY_CAN_SWITCH); the window
                                          // manager then reads SYS_GRAPHICS_INFO again
@@ -1414,6 +1429,8 @@ typedef struct {
 #define SYS_DISPLAY_CAN_SAVE   (1u << 1)
 #define SYS_DISPLAY_ON_TRIAL   (1u << 2)  // this start tries wanted_width x wanted_height: ask
                                           // the user, and SAVE it if they want to keep it
+
+#define SYS_DISPLAY_SHOWN      (1u << 3)  // it shows a part of the desktop
 
 #define SYS_DISPLAY_MODE_CURRENT   (1u << 0)
 #define SYS_DISPLAY_MODE_PREFERRED (1u << 1)  // the screen's own, as far as it is known
@@ -1435,12 +1452,19 @@ typedef struct {
     uint32_t saved_height;
     uint32_t wanted_width;     // ON_TRIAL: what this start asked for (compare with width)
     uint32_t wanted_height;
-    int32_t  x;                // where it is on the desktop (0, 0 with one display)
+    int32_t  x;                // where it is on the desktop
     int32_t  y;
     uint32_t reserved[5];
     char     name[32];         // the screen's name, "" = not known
     char     adapter[64];      // the graphics card
 } syscall_display_info_t;
+
+typedef struct {
+    uint32_t display;
+    int32_t  x;                // its top left corner on the desktop, from 0
+    int32_t  y;
+    uint32_t reserved;
+} syscall_display_place_t;
 
 // SYS_CLIPBOARD: the text every program copies to and pastes from. It is
 // kept in memory only, and any program can read it (as on other systems).

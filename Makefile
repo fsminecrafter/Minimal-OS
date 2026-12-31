@@ -830,7 +830,8 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 		build/tests/host/fgpu_bin_tests build/tests/host/fgpu_mip_tests build/tests/host/fgpu_ir_tests build/tests/host/fgpu_jit_tests build/tests/host/nv_hw_tests build/tests/host/nv_sass_tests \
 		build/tests/host/video_gpu_tests build/tests/host/audio_stream_tests build/tests/host/hid_mouse_tests \
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
-		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests build/tests/host/minimafs_tests
+		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests build/tests/host/minimafs_tests \
+		build/tests/host/edid_tests
 	bash tests/host/tls13_tests.sh
 	Minimal-OS-SDK/libraries/tests/build.sh
 	./build/tests/host/gfx_blit_tests
@@ -851,6 +852,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/hid_mouse_tests
 	./build/tests/host/os0_tests
 	./build/tests/host/bootcfg_tests
+	./build/tests/host/edid_tests
 	./build/tests/host/minimafs_tests
 
 build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules/Audio/audio_streams.c $(header_files)
@@ -860,6 +862,10 @@ build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules
 build/tests/host/bootcfg_tests: tests/host/bootcfg_tests.c src/impl/install/bootcfg.c src/impl/storage/fat32.c $(header_files)
 	mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+build/tests/host/edid_tests: tests/host/edid_tests.c src/modules/GPU/edid.c $(header_files)
+	mkdir -p $(dir $@)
+	$(HOSTCC) -std=gnu11 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-builtin -iquote src/intf $(filter %.c,$^) -o $@
 
 build/tests/host/minimafs_tests: tests/host/minimafs_tests.c src/impl/filesystem/minimafs.c $(header_files)
 	mkdir -p $(dir $@)

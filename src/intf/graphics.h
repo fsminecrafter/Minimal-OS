@@ -55,7 +55,18 @@ void graphics_init(void);
 // Get framebuffer dimensions
 uint32_t graphics_get_width(void);
 uint32_t graphics_get_height(void);
-bool graphics_get_display_info(gfx_display_info_t* info);
+bool graphics_get_display_info(gfx_display_info_t* info, bool desktop);
+
+// A desktop across several screens: the back buffer (what the owner of the screen draws in) holds all of it,
+// and every screen shows its part. Set by display.c; gone when the owner lets go of the screen.
+#define GRAPHICS_MAX_PLACES 8u
+#define GRAPHICS_MAX_DESKTOP 16384u
+typedef struct {
+    gpu_device_t* screen;           // stays valid while it has a place
+    int32_t x, y;                   // its top left corner on the desktop
+} graphics_place_t;
+bool graphics_set_places(const graphics_place_t* places, uint32_t count);
+bool graphics_switch_screen(const gpu_device_t* now);
 const gpu_device_t* graphics_panic_screen(void);
 bool graphics_backbuffer_blit(const gfx_surface_t* src,
                               const gfx_rect_t* src_rect,

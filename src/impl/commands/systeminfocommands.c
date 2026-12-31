@@ -419,7 +419,7 @@ void cmd_gpu(int argc, const char** argv) {
     }
 }
 
-// chgres: the resolution now and the ones there are; chgres <width> <height> or chgres auto sets one.
+// chgres: the resolution now and the ones there are; chgres <width> <height> [Hz] or chgres auto sets one.
 void cmd_cgres(int argc, const char** argv) {
     char line[96];
     syscall_display_info_t info;
@@ -428,30 +428,46 @@ void cmd_cgres(int argc, const char** argv) {
         return;
     }
     const bool automatic = argc == 2 && strcmp(argv[1], "auto") == 0;
-    if (argc != 3 && !automatic) {
-        snprintf(line, sizeof(line), "Now %ux%u. Usage: chgres <width> <height> | chgres auto\n",
+    if (argc != 3 && argc != 4 && !automatic) {
+        snprintf(line, sizeof(line), "Now %ux%u. Usage: chgres <width> <height> [Hz] | chgres auto\n",
                  (unsigned)info.width, (unsigned)info.height);
         info_text(line);
-        syscall_display_mode_t modes[24];
-        const uint32_t n = display_modes(0, modes, 24);
+        static syscall_display_mode_t modes[SYS_DISPLAY_MODES_MAX];
+        const uint32_t n = display_modes(0, modes, SYS_DISPLAY_MODES_MAX);
         for (uint32_t i = 0; i < n; i++) {
-            snprintf(line, sizeof(line), "  %u %u%s\n", (unsigned)modes[i].width, (unsigned)modes[i].height,
+            char rate[24] = "";
+            if (modes[i].refresh_mhz) snprintf(rate, sizeof(rate), " %u", (unsigned)(modes[i].refresh_mhz + 500) / 1000);
+            snprintf(line, sizeof(line), "  %u %u%s%s\n", (unsigned)modes[i].width, (unsigned)modes[i].height, rate,
                      (modes[i].flags & SYS_DISPLAY_MODE_CURRENT) ? "  (now)" : "");
             info_text(line);
         }
         return;
     }
-    uint32_t w = 0, h = 0;
+    uint32_t w = 0, h = 0, refresh = 0;
     if (!automatic) {
         for (const char* p = argv[1]; *p >= '0' && *p <= '9' && w < 10000; p++) w = w * 10 + (uint32_t)(*p - '0');
         for (const char* p = argv[2]; *p >= '0' && *p <= '9' && h < 10000; p++) h = h * 10 + (uint32_t)(*p - '0');
+        if (argc == 4) {
+            uint32_t hz = 0;
+            for (const char* p = argv[3]; *p >= '0' && *p <= '9' && hz < 1000; p++) hz = hz * 10 + (uint32_t)(*p - '0');
+            // The rate as people say it: 60 is also the screen's 59.94.
+            static syscall_display_mode_t modes[SYS_DISPLAY_MODES_MAX];
+            const uint32_t n = display_modes(0, modes, SYS_DISPLAY_MODES_MAX);
+            for (uint32_t i = 0; i < n && !refresh; i++)
+                if (modes[i].width == w && modes[i].height == h && (modes[i].refresh_mhz + 500) / 1000 == hz)
+                    refresh = modes[i].refresh_mhz;
+            if (!refresh) {
+                info_text("chgres: the display has no such refresh rate at that resolution\n");
+                return;
+            }
+        }
         if (w < 640 || h < 400 || w > 8192 || h > 8192) {
             info_text("chgres: the resolution must be between 640x400 and 8192x8192\n");
             return;
         }
     }
     const bool now = (info.flags & SYS_DISPLAY_CAN_SWITCH) != 0, save = (info.flags & SYS_DISPLAY_CAN_SAVE) != 0;
-    if (now && display_set(0, w, h, SYS_DISPLAY_SET_NOW) != SYS_SUCCESS) {
+    if (now && display_set(0, w, h, refresh, SYS_DISPLAY_SET_NOW) != SYS_SUCCESS) {
         info_text("chgres: the display does not take that resolution now\n");
         return;
     }
@@ -461,7 +477,7 @@ void cmd_cgres(int argc, const char** argv) {
         return;
     }
     // Where it only counts from the next start nobody has seen it yet: that start is a trial.
-    const bool saved = save && display_set(0, w, h, SYS_DISPLAY_SET_SAVE | (now ? 0 : SYS_DISPLAY_SET_TRIAL)) == SYS_SUCCESS;
+    const bool saved = save && display_set(0, w, h, refresh, SYS_DISPLAY_SET_SAVE | (now ? 0 : SYS_DISPLAY_SET_TRIAL)) == SYS_SUCCESS;
     if (now) graphics_terminal_clear();         // the cursor is at the top again: not over the old text
     if (now) info_text(saved ? "Resolution changed and saved.\n" : "Resolution changed until the next start.\n");
     else info_text(!saved ? "chgres: the boot partition could not be changed\n"

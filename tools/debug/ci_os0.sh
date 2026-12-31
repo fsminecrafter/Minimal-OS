@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[ci-os0] Building kernel..."
-make -C "$WORKDIR" build-x86_64
+make -C "$WORKDIR" TOOLS="${TOOLS:-0}" build-x86_64
 
 mkfifo "$TMP/ser.in" "$TMP/ser.out" "$TMP/mon.in" "$TMP/mon.out"
 rm -f "$SERIAL_OUT"

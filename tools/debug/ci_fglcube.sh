@@ -52,7 +52,7 @@ trap cleanup EXIT
 
 if [ -z "${NO_BUILD:-}" ]; then
     echo "[ci-fglcube] Building kernel..."
-    make -C "$WORKDIR" build-x86_64
+    make -C "$WORKDIR" TOOLS="${TOOLS:-0}" build-x86_64
 fi
 mkdir -p "$OUT_DIR"
 

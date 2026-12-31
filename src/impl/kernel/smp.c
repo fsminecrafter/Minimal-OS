@@ -43,14 +43,20 @@ extern struct IdtPtr idt_ptr;     // from idt.c - shared across every core
 
 /*
  * Previously always returned 0. With real APs, "which core am I" has
- * to come from actual hardware (LAPIC ID is per-core banked hardware,
- * safe to read from any core), mapped back to our logical cpu_id via
- * the table smp_start_aps() filled in. O(MAX_CPUS) per call - fine at
- * 16 cores, but would want a %gs-relative per-core variable if this
- * ever shows up hot.
+ * to come from actual hardware. Every core has its own TSS, so its task
+ * register names the core, and reading that costs nothing. Before a core
+ * has loaded it, the LAPIC ID says who it is, mapped back to our logical
+ * cpu_id via the table smp_start_aps() filled in. That is a read from a
+ * device: slow, and slower still in a virtual machine, where it took a
+ * seventh of a busy core's time.
  */
 uint32_t smp_current_cpu_id(void) {
     if (!g_bsp_lapic_ready) return SMP_MASTER_CPU_ID;
+
+    uint16_t tr;
+    asm volatile("str %0" : "=r"(tr));
+    if (tr >= GDT_TSS_SELECTOR(0) && tr < GDT_TSS_SELECTOR(MAX_CPUS))
+        return (uint32_t)(tr - GDT_TSS_SELECTOR(0)) / 16;
 
     uint32_t apic_id = lapic_get_id();
     for (uint32_t i = 0; i < g_cpu_count; i++) {

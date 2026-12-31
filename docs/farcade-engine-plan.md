@@ -44,7 +44,7 @@ Updated after OS-0 to OS-5 (see the status list under Part A). Everything in the
 - **Minimal-OS-SDK:** `main` is at 4eb00ba. The SSBO header changes are only on the branch `farcade-engine/shader-storage-buffers-584f118` (584f118), which both Minimal-OS and Farcade-Engine pin. Merge it into `main`, or SDK `main` and the kernel ABI will not match.
 - **MOSdesk:** `main` has the mosWM shared-frame compositing (untested). Minimal-OS still pins the older commit 19ee8b0.
 - **Farcade-Engine:** builds with a `Makefile` and `mk/*.mk` fragments. It has the editor, the ECS, the Lua runtime, physics, the audio mixer, `.mof` models and the FarcadeGL renderer. Its `external/fgpu` (a copy of the kernel's FGPU CPU backend) is pinned to Minimal-OS a00577e, which is behind the kernel.
-- **Toolchain (Part B):** not started. There is no mlibc, the GCC target is still the freestanding `x86_64-elf`, and `msdk` is a 5-line wrapper around `build.sh`.
+- **Toolchain (Part B):** done, 2026-12-30: GCC 15.1 for C and C++ runs on the OS, with musl 1.2.5 as the C library (chosen over mlibc: complete, small, and libstdc++ supports it without changes) and `msdk` in C. See the SDK's `toolchain/` and `docs/compiler.md`. Still open: incremental builds, `.slib` on the OS, a package for Deliver.
 
 ### Status at a glance (2026-11-17)
 | Item | State |
@@ -56,7 +56,7 @@ Updated after OS-0 to OS-5 (see the status list under Part A). Everything in the
 | OS-8 input and storage | Not started. |
 | OS-9 audio | The queue query exists; the rest not started. |
 | Dev loop | Done (H5): `make run` picks `-cpu host` with KVM or `-cpu max`; `make run-engine`. |
-| S1 to S4 (mlibc, GCC target, `msdk` in C, native toolchain) | Not started. |
+| S1 to S4 (C library, GCC target, `msdk` in C, native toolchain) | Done with musl instead of mlibc (2026-12-30), except incremental builds and `.slib` in `msdk`. |
 | S5 FarcadeGL v3 + FGSL v2 SDK | Follows OS-6/OS-7. |
 | E0 core | Mostly open (only math exists). |
 | E1 FL0 Lua player | Mostly done: feplayer, .fepak packages + VFS, feature levels from caps (2026-11-17). |
@@ -76,7 +76,7 @@ Updated after OS-0 to OS-5 (see the status list under Part A). Everything in the
  Engine runtime libfe.a: core · jobs · flecs ECS · assets/paks · gfx (feature levels)
                  · vgeo/voxel/proxy · GI · Jolt · ozz · audio mixer · Lua · RmlUi
  ─────────────────────────────────────────────────────────────────────────────
- Minimal-OS SDK: mlibc + libstdc++ · FarcadeGL v3 + FGSL v2 · msdk (native)
+ Minimal-OS SDK: musl + libstdc++ · FarcadeGL v3 + FGSL v2 · msdk (native)
  ─────────────────────────────────────────────────────────────────────────────
  Kernel: FGPU (CPU backend v2: binning + x86 JIT | NVIDIA Turing backend)
          threads/futex/TLS · mmap/NX · XSAVE/AVX · spawn/wait · shared surfaces
@@ -97,7 +97,7 @@ Dependencies are in brackets. OS and engine lanes run in parallel.
 | --- | --- | --- | --- |
 | E0 | Engine core + headless CI: allocator, jobs (single-thread fallback), SSE4.1 math, VFS/pak, profiler, reflection | none | Unit tests pass in CI; "hello pak" runs in QEMU |
 | E1 | FL0 Lua player: `gfx`, forward renderer, flecs, Lua 5.4 bindings, mixer, cooker CLI | none (scissor helps) | A Lua-scripted level runs on today's kernel |
-| E2 | **Native toolchain (critical path):** mlibc, cross GCC, Canadian cross, native `msdk` | OS-0, OS-1 | A 10-file C++ sample builds into a `.run` on the OS, each translation unit in under 3 s under KVM |
+| E2 | **Native toolchain (critical path):** C library (musl), cross GCC, Canadian cross, native `msdk` | OS-0, OS-1 | A 10-file C++ sample builds into a `.run` on the OS, each translation unit in under 3 s under KVM |
 | E3 | Editor v0 on the OS, Lua only | scissor (OS-6 subset); runs alongside E2 | A Lua game is created, imported, edited and exported entirely on the OS |
 | E4 | C++ gameplay: module loader, hot reload, standalone launch | E2, OS-1 PROT_EXEC | From a C++ edit to a reloaded game in under 5 s, with state kept |
 | E5 | CLOD + voxel far LOD + cell proxies on FL0 (algorithms built earlier in host tests) | OS-4; OS-3 for a parallel cut and cook | A 2 km view from ≥50 M source triangles at 60 fps (desktop) or 30 fps (2-core VM) |
@@ -162,10 +162,10 @@ Legend: `[x]` done, `[~]` partly done, `[ ]` open. "Needs" lists what must come 
 - [ ] **E1.10** Exit: a Lua-scripted level runs on today's kernel.
 
 #### E2 Native toolchain (critical path)
-- [ ] **E2.1** S1 mlibc port (steps S1.1 to S1.6 in Part B).
-- [ ] **E2.2** S2 GCC target `x86_64-minimalos` (S2.1 to S2.6).
+- [x] **E2.1** S1 C library: musl in place of mlibc (steps S1.1 to S1.6 in Part B).
+- [x] **E2.2** S2 GCC target `x86_64-minimalos` (S2.1 to S2.6).
 - [ ] **E2.3** S3 `msdk` in C (S3.1 to S3.6); this can run alongside E2.1 and E2.2.
-- [ ] **E2.4** S4 Canadian cross (S4.1 to S4.7). Needs E2.1 and E2.2.
+- [x] **E2.4** S4 Canadian cross (S4.1 to S4.7). Needs E2.1 and E2.2.
 - [ ] **E2.5** Exit: a 10-file C++ sample builds into a `.run` on the OS, each translation unit in under 3 s under KVM.
 
 #### E3 Editor v0 on the OS, Lua only
@@ -380,38 +380,38 @@ The OS-6 work (FGPU ABI 4: scissor, 2D mipmaps, 16 texture units) kept such work
 5. **S5 FarcadeGL v3 + FGSL v2** in the SDK, with docs (follows OS-6/OS-7).
 
 ### Steps
-**S1 mlibc port**
-- [ ] **S1.1** Build mlibc with a Minimal-OS sysdeps skeleton.
-- [ ] **S1.2** Memory, threads and time sysdeps: `tcb_set`, `futex_wait/wake`, `anon_allocate/free`, `vm_map`, `clock_get`.
-- [ ] **S1.3** File sysdeps: open/read/write/seek/close/stat, with the `/` ↔ `0:/` translation.
-- [ ] **S1.4** Process sysdeps: spawn/wait and exit.
-- [ ] **S1.5** Produce `libc.a`, `libm.a` and pthreads.
-- [ ] **S1.6** Test with a hello program and a threads program.
+**S1 C library** (done with musl 1.2.5, not mlibc: `toolchain/musl` in the SDK)
+- [x] **S1.1** Build musl with a Minimal-OS system call layer.
+- [x] **S1.2** Memory, threads and time sysdeps: `tcb_set`, `futex_wait/wake`, `anon_allocate/free`, `vm_map`, `clock_get`.
+- [x] **S1.3** File sysdeps: open/read/write/seek/close/stat, with the `/` ↔ `0:/` translation.
+- [x] **S1.4** Process sysdeps: spawn/wait and exit.
+- [x] **S1.5** Produce `libc.a`, `libm.a` and pthreads.
+- [x] **S1.6** Test with a hello program and a threads program.
 
 **S2 GCC target `x86_64-minimalos`**
-- [ ] **S2.1** `config.gcc` entry.
-- [ ] **S2.2** `gcc/config/minimalos.h`: LINK_SPEC, the `__minimalos__` define, gthr-posix through mlibc.
-- [ ] **S2.3** libgcc t-files and the binutils alias to `elf_x86_64`.
-- [ ] **S2.4** libstdc++ with `--disable-shared`.
+- [x] **S2.1** Target: `x86_64-minimalos-linux-musl`, which needs no `config.gcc` entry.
+- [x] **S2.2** LINK_SPEC (always a static PIE), the `__minimalos__` define, gthr-posix (`toolchain/gcc.py`).
+- [x] **S2.3** libgcc t-files and the binutils alias to `elf_x86_64`.
+- [x] **S2.4** libstdc++ with `--disable-shared`.
 - [ ] **S2.5** CMake toolchain file for the PC build.
-- [ ] **S2.6** Cross-build a hello C++ program with it.
+- [x] **S2.6** Cross-build a hello C++ program with it.
 
 **S3 `msdk` rewritten in C**
-- [ ] **S3.1** Same name and CLI as today's `MOSdesk/msdk` and `build.sh`.
+- [x] **S3.1** Same name and CLI as today's `MOSdesk/msdk` and `build.sh`.
 - [ ] **S3.2** Compile driver for C/C++ with `-MD` dependency files.
 - [ ] **S3.3** Incremental builds by content hash (xxh3 over the dependency list plus flags).
 - [ ] **S3.4** Outputs: MINIRUN1 `.run`, `.slib`, `.mpkg` and Deliver packages (replacing `mkrun.sh`/`runbundle.py`).
-- [ ] **S3.5** `msdk --freestanding` for old programs; hosted mode uses mlibc.
-- [ ] **S3.6** Runs on the PC and on the OS.
+- [x] **S3.5** `msdk --small` builds without a C library, as `build.sh` does; otherwise musl.
+- [x] **S3.6** Runs on the PC and on the OS.
 
 **S4 Canadian cross**
-- [ ] **S4.1** binutils hosted on Minimal-OS.
-- [ ] **S4.2** GMP, MPFR and MPC built static.
-- [ ] **S4.3** GCC with `cc1plus` using the configure flags above.
-- [ ] **S4.4** libiberty `pex` through `posix_spawn`, no `-pipe`.
-- [ ] **S4.5** libstdc++ hosted on the OS.
-- [ ] **S4.6** Package as `msdk-native`, installed to `0:/sdk/`, built in CI.
-- [ ] **S4.7** Test in a VM with 4 to 8 GiB of RAM.
+- [x] **S4.1** binutils hosted on Minimal-OS.
+- [x] **S4.2** GMP, MPFR and MPC built static.
+- [x] **S4.3** GCC with `cc1plus` using the configure flags above.
+- [x] **S4.4** libiberty `pex` through `posix_spawn`, no `-pipe`.
+- [x] **S4.5** libstdc++ hosted on the OS.
+- [x] **S4.6** On every ISO (`TOOLS=1`), installed to `0:/gcc`; the SDK to `0:/sdk` with `SDK=1`. Not built in CI yet.
+- [x] **S4.7** Test in a VM: 1 GiB of RAM is enough for the SDK's own programs and tests.
 
 **S5 FarcadeGL v3 + FGSL v2**
 - [ ] Same work as OS-6.9; follows OS-6/OS-7.
@@ -653,7 +653,7 @@ One streaming system serves all three. It reads only cooked paks (never `.mof` o
 
 **Vendored so far** (`external/VERSIONS.md`): Dear ImGui (docking), ImGuizmo, stb, cgltf, fast_obj, flecs 4.1.6, Lua 5.4.7, dr_libs and the FGPU copy. The other libraries in the table are not added yet.
 
-Every library here must build with GCC against mlibc, and the heavy ones live only inside `libfe.a`.
+Every library here must build with GCC against musl, and the heavy ones live only inside `libfe.a`.
 
 | Area | Choice | Licence |
 | --- | --- | --- |
@@ -669,7 +669,7 @@ Every library here must build with GCC against mlibc, and the heavy ones live on
 | Audio | Own SIMD mixer (buses, 3D pan/attenuation/doppler, low-pass, reverb) over `SYS_AUDIO_STREAM`; dr_wav/flac/mp3, stb_vorbis, plus Minimal-OS `.adi` | PD / MIT-0 |
 | Compression/hash | zstd, LZ4, xxHash (xxh3) | BSD |
 | Tests | doctest | MIT |
-| Runtime | mlibc; GCC 15.1/binutils 2.45 (runtime exception, so proprietary games are fine on the GCC side) | MIT / GPL+RLE |
+| Runtime | musl; GCC 15.1/binutils 2.45 (runtime exception, so proprietary games are fine on the GCC side) | MIT / GPL+RLE |
 
 ### C7. Editor (runs on Minimal-OS)
 **Started (farcade-engine `editor/`):**

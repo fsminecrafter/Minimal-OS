@@ -22,15 +22,15 @@ typedef blockdev_t minimafs_disk_device_t;
 /* ----------------------------------------------------------------
  * FOLDER_DESC SCRATCH POOL
  *
- * minimafs_folder_desc_t is ~6KB (sizeof == 6152 bytes), and nearly
+ * minimafs_folder_desc_t is ~80KB, and nearly
  * every directory/file op (mkdir, rmdir, delete, close-after-write,
  * set_metadata, write_file_segments, append_file, scan_directory...)
  * allocates one, uses it briefly, and frees it again. Doing that
  * through the general heap interleaves a constant stream of same-
- * sized 6152-byte alloc/free pairs with all of MinimaFS's other,
+ * sized alloc/free pairs with all of MinimaFS's other,
  * differently-sized traffic (4096-byte block buffers, 1KB path
  * strings, etc). That fragments the heap into holes that are
- * individually smaller than 6152 bytes, so a later folder_desc_t
+ * individually smaller than that, so a later folder_desc_t
  * request can fail with "ALLOC FAILED" even while total_free is
  * still hundreds of MB - the allocator is a first-fit walk of the
  * free list, so it needs one *contiguous* free block big enough,
@@ -56,7 +56,11 @@ static bool                   folder_desc_pool_used[FOLDER_DESC_POOL_SLOTS];
  * the installer wrote a disk). The disk I/O under them runs with interrupts off anyway (polled). */
 static inline void mfs_lock_acquire(volatile int* lock, uint64_t* saved) {
     uint64_t flags;
+#ifdef MINIMAFS_HOST_TEST               // tests/host/minimafs_tests.c: an ordinary program
+    flags = 0;
+#else
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+#endif
     while (__sync_lock_test_and_set(lock, 1)) {
         tlb_poll();                 // a TLB shootdown waits for this CPU too
         __asm__ volatile("pause" ::: "memory");
@@ -76,13 +80,19 @@ static inline void mfs_lock_release(volatile int* lock, uint64_t* saved) {
 static volatile int           folder_desc_pool_lock;
 static uint64_t folder_desc_pool_lock_irq;
 
+// The entries beyond entry_count are never looked at, so they stay as they are.
+static void folder_desc_clear(minimafs_folder_desc_t* d) {
+    d->path[0] = '\0';
+    d->block_offset = d->part_count = d->entry_count = 0;
+}
+
 static minimafs_folder_desc_t* acquire_folder_desc(void) {
     MFS_LOCK(folder_desc_pool_lock);
     for (int i = 0; i < FOLDER_DESC_POOL_SLOTS; i++) {
         if (!folder_desc_pool_used[i]) {
             folder_desc_pool_used[i] = true;
-            memset(&folder_desc_pool[i], 0, sizeof(folder_desc_pool[i]));
             MFS_UNLOCK(folder_desc_pool_lock);
+            folder_desc_clear(&folder_desc_pool[i]);
             return &folder_desc_pool[i];
         }
     }
@@ -104,49 +114,12 @@ static void release_folder_desc(minimafs_folder_desc_t* d) {
     free_mem(d);
 }
 
-#define ALLOC_FOLDER_DESC(var)                                          \
-    minimafs_folder_desc_t* var = acquire_folder_desc();                \
-    if (!(var)) {                                                       \
-        serial_write_str("MinimaFS: OOM allocating folder_desc\n");     \
-        return false;                                                   \
-    }
-
-/* Variant that returns NULL instead of false */
-#define ALLOC_FOLDER_DESC_NULL(var)                                     \
-    minimafs_folder_desc_t* var = acquire_folder_desc();                \
-    if (!(var)) {                                                       \
-        serial_write_str("MinimaFS: OOM allocating folder_desc\n");     \
-        return NULL;                                                    \
-    }
-
-/* Variant that returns 0 instead of false */
-#define ALLOC_FOLDER_DESC_ZERO(var)                                     \
-    minimafs_folder_desc_t* var = acquire_folder_desc();                \
-    if (!(var)) {                                                       \
-        serial_write_str("MinimaFS: OOM allocating folder_desc\n");     \
-        return 0;                                                       \
-    }
-
-#define FREE_FOLDER_DESC(var)  do { if (var) { release_folder_desc(var); (var) = NULL; } } while(0)
-
 /* ================================================================
  * GLOBAL STATE
  * ================================================================ */
 
 static minimafs_drive_t g_drives[MINIMAFS_MAX_DRIVES];
 static bool             g_initialized = false;
-static minimafs_folder_desc_t g_read_desc;
-static volatile int           g_read_desc_lock;
-static uint64_t g_read_desc_lock_irq;
-static minimafs_folder_desc_t g_walk_desc;
-static volatile int           g_walk_desc_lock;
-static uint64_t g_walk_desc_lock_irq;
-static minimafs_folder_desc_t g_write_desc;
-static volatile int           g_write_desc_lock;
-static uint64_t g_write_desc_lock_irq;
-static minimafs_folder_desc_t g_open_desc;
-static volatile int           g_open_desc_lock;
-static uint64_t g_open_desc_lock_irq;
 static char                   g_folder_block_buffer[MINIMAFS_BLOCK_SIZE + 1];
 static volatile int           g_folder_block_buffer_lock;
 static uint64_t g_folder_block_buffer_lock_irq;
@@ -170,7 +143,6 @@ static volatile int g_block_io_lock;
 static uint64_t g_block_io_lock_irq;
 
 #define MINIMAFS_ENABLE_SELF_TEST  1
-#define MINIMAFS_MAX_ENTRIES       4096
 #define MINIMAFS_DEBUG_IO          1
 
 /* ================================================================
@@ -208,7 +180,7 @@ static minimafs_file_handle_t* minimafs_acquire_file_handle(void) {
         }
     }
     MFS_UNLOCK(g_file_handle_pool_lock);
-    return NULL;
+    return (minimafs_file_handle_t*)alloc(sizeof(minimafs_file_handle_t));
 }
 
 static bool minimafs_is_pooled_file_handle(const minimafs_file_handle_t* handle,
@@ -246,7 +218,7 @@ static minimafs_file_metadata_t* minimafs_acquire_file_metadata(void) {
         }
     }
     MFS_UNLOCK(g_file_metadata_pool_lock);
-    return NULL;
+    return (minimafs_file_metadata_t*)alloc(sizeof(minimafs_file_metadata_t));
 }
 
 static void minimafs_release_file_metadata(minimafs_file_metadata_t* metadata) {
@@ -585,19 +557,17 @@ static char* minimafs_generate_file_header(const minimafs_file_metadata_t* metad
     return header;
 }
 
-static void minimafs_copy_segment_to_block(uint8_t* block, uint32_t block_offset,
-                                           const uint8_t* src, uint32_t src_len,
-                                           uint32_t src_start) {
-    if (!block || !src || src_len == 0) return;
-    uint32_t block_end = block_offset + MINIMAFS_BLOCK_SIZE;
-    uint32_t src_end   = src_start + src_len;
-    if (src_end <= block_offset || src_start >= block_end) return;
-    uint32_t copy_start = (src_start > block_offset) ? src_start : block_offset;
-    uint32_t copy_end   = (src_end   < block_end)    ? src_end   : block_end;
-    uint32_t copy_len   = copy_end - copy_start;
-    memcpy(block + (copy_start - block_offset),
-           src   + (copy_start - src_start),
-           copy_len);
+/* Copies what of [src_start, src_start + src_len) of the file falls into the
+ * `room` bytes of it that start at `at`. */
+static void minimafs_copy_segment(uint8_t* out, uint32_t at, uint32_t room,
+                                  const uint8_t* src, uint32_t src_len, uint32_t src_start) {
+    if (!src || src_len == 0) return;
+    uint64_t out_end = (uint64_t)at + room;
+    uint64_t src_end = (uint64_t)src_start + src_len;
+    if (src_end <= at || src_start >= out_end) return;
+    uint32_t from = (src_start > at) ? src_start : at;
+    uint32_t to   = (uint32_t)((src_end < out_end) ? src_end : out_end);
+    memcpy(out + (from - at), src + (from - src_start), to - from);
 }
 
 /* ================================================================
@@ -668,11 +638,7 @@ static bool minimafs_write_blocks(minimafs_drive_t* drive, uint32_t block_num,
         uint64_t start_sector      = (uint64_t)cur_block * sectors_per_block;
         uint32_t sector_count      = chunk * sectors_per_block;
 
-        /* Enable interrupts around the AHCI call so the PIT/scheduler
-         * can still tick while we wait for DMA completion. */
-        uint64_t flags = irq_save(__FILE__, "minimafs_write_blocks", __LINE__);
         bool ok = blockdev_write(disk, start_sector, sector_count, bounce);
-        irq_restore(flags, __FILE__, "minimafs_write_blocks", __LINE__);
 
         if (!ok) {
             serial_write_str("MinimaFS: write_blocks AHCI error at block ");
@@ -911,7 +877,6 @@ bool minimafs_write_storage_desc(minimafs_drive_t* drive) {
 
     bool ok = minimafs_write_blocks(drive, 0, 1, buffer);
     MFS_UNLOCK(g_folder_block_buffer_lock);
-    if (ok) serial_write_str("MinimaFS: storage.desc written\n");
     return ok;
 }
 
@@ -961,24 +926,29 @@ static bool minimafs_read_storage_desc(minimafs_drive_t* drive,
     return true;
 }
 
+static volatile int g_storage_desc_lock;
+static uint64_t     g_storage_desc_lock_irq;
+
 void minimafs_refresh_storage_desc(minimafs_drive_t* drive) {
     if (!drive) return;
 
+    MFS_LOCK(g_storage_desc_lock);
     minimafs_storage_desc_t* desc = &drive->storage_desc;
 
     minimafs_block_alloc_t* ba = &g_block_alloc[drive->drive_number];
+    ba_lock(ba);
     desc->free_blocks = ba->free_blocks;
     desc->used_blocks = ba->total_blocks - ba->free_blocks;
+    ba_unlock(ba);
     desc->used_size   = (uint64_t)desc->used_blocks * MINIMAFS_BLOCK_SIZE;
     desc->free_size   = desc->total_size - desc->used_size;
     minimafs_get_datetime(desc->last_mounted, sizeof(desc->last_mounted));
 
-    if (desc->magic != MINIMAFS_MAGIC || desc->total_blocks == 0) {
+    if (desc->magic != MINIMAFS_MAGIC || desc->total_blocks == 0)
         serial_write_str("ERROR: Refusing to write invalid storage.desc\n");
-        return;
-    }
-
-    minimafs_write_storage_desc(drive);
+    else
+        minimafs_write_storage_desc(drive);
+    MFS_UNLOCK(g_storage_desc_lock);
 }
 
 bool minimafs_storage_add_entry(minimafs_drive_t* drive, minimafs_dir_entry_t* entry) {
@@ -998,181 +968,340 @@ static uint32_t parse_uint32(const char* str) {
     return r;
 }
 
-static bool parse_folder_entry_line(const char* line, minimafs_dir_entry_t* entry) {
-    if (!line || !entry || strncmp(line, "ENTRY:", 6) != 0) return false;
-    const char* p     = line + 6;
-    const char* comma = strchr(p, ',');
-    if (!comma) return false;
+/*
+ * A folder on disk: one block of text, or a chain of them.
+ *
+ *   FOLDER:/dir
+ *   ENTRIES:2                                   (in this block)
+ *   PART:1                                      (from the second block on)
+ *   NEXT:57                                     (when another block follows)
+ *   ENTRY:etc,DIR,BLOCK:3,COUNT:1,HIDDEN:0
+ *   ENTRY:hello.txt,FILE,BLOCK:8,COUNT:1,HIDDEN:0
+ *   @END
+ *
+ * g_folder_lock is held for every look at a folder and for the whole of every
+ * change (read, edit, write), so two programs that create files in the same
+ * folder at the same time both get their entry. The functions here that take
+ * a block or a desc expect their caller to hold it. File contents are never
+ * read or written under it.
+ */
+static volatile int g_folder_lock;
+static uint64_t     g_folder_lock_irq;
 
-    size_t name_len = (size_t)(comma - p);
+/* The folder blocks used last. A compiler looks for every header in every
+ * include folder, and most of the answers are "not here". Only folder blocks
+ * are in it, and a block that stops being one is taken out (folder_forget). */
+#define FOLDER_CACHE_SLOTS 128
+typedef struct {
+    uint32_t block;             // 0 = empty: block 0 is never a folder
+    uint32_t used_at;
+    uint8_t  drive;
+    char     text[MINIMAFS_BLOCK_SIZE + 1];
+} folder_cache_slot_t;
+static folder_cache_slot_t g_folder_cache[FOLDER_CACHE_SLOTS];
+static uint32_t            g_folder_cache_clock;
+
+static folder_cache_slot_t* folder_cached(uint8_t drive, uint32_t block) {
+    for (uint32_t i = 0; i < FOLDER_CACHE_SLOTS; i++) {
+        folder_cache_slot_t* s = &g_folder_cache[i];
+        if (s->block == block && s->drive == drive && block) {
+            s->used_at = ++g_folder_cache_clock;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static folder_cache_slot_t* folder_cache_oldest(void) {
+    folder_cache_slot_t* oldest = &g_folder_cache[0];
+    for (uint32_t i = 0; i < FOLDER_CACHE_SLOTS; i++) {
+        folder_cache_slot_t* s = &g_folder_cache[i];
+        if (!s->block) return s;
+        if (g_folder_cache_clock - s->used_at > g_folder_cache_clock - oldest->used_at) oldest = s;
+    }
+    return oldest;
+}
+
+static void folder_forget(uint8_t drive, uint32_t block) {
+    folder_cache_slot_t* s = folder_cached(drive, block);
+    if (s) s->block = 0;
+}
+
+static void folder_forget_drive(uint8_t drive) {
+    MFS_LOCK(g_folder_lock);
+    for (uint32_t i = 0; i < FOLDER_CACHE_SLOTS; i++)
+        if (g_folder_cache[i].drive == drive) g_folder_cache[i].block = 0;
+    MFS_UNLOCK(g_folder_lock);
+}
+
+/* The text of a folder block, or NULL. Valid until the next call. */
+static const char* folder_text(minimafs_drive_t* drive, uint32_t block) {
+    if (block == 0) return NULL;
+    folder_cache_slot_t* s = folder_cached(drive->drive_number, block);
+    if (s) return s->text;
+    s = folder_cache_oldest();
+    s->block = 0;
+    if (!minimafs_read_blocks(drive, block, 1, s->text)) return NULL;
+    s->text[MINIMAFS_BLOCK_SIZE] = '\0';
+    s->drive = drive->drive_number;
+    s->block = block;
+    s->used_at = ++g_folder_cache_clock;
+    return s->text;
+}
+
+/* Writes a folder block, unless the disk already has exactly that. */
+static bool folder_store_text(minimafs_drive_t* drive, uint32_t block, const char* text) {
+    folder_cache_slot_t* s = folder_cached(drive->drive_number, block);
+    if (s && memcmp(s->text, text, MINIMAFS_BLOCK_SIZE) == 0) return true;
+    if (s) s->block = 0;
+    if (!minimafs_write_blocks(drive, block, 1, text)) return false;
+    if (!s) s = folder_cache_oldest();
+    memcpy(s->text, text, MINIMAFS_BLOCK_SIZE);
+    s->text[MINIMAFS_BLOCK_SIZE] = '\0';
+    s->drive = drive->drive_number;
+    s->block = block;
+    s->used_at = ++g_folder_cache_clock;
+    return true;
+}
+
+static const char* line_end_of(const char* line) {
+    while (*line && *line != '\n') line++;
+    return line;
+}
+
+/* "ENTRY:name,FILE,BLOCK:8,...": the end of the name, or NULL. Looked for from
+ * the right, because a name may have commas in it. */
+static const char* entry_name_end(const char* line, const char* end, bool* is_dir) {
+    for (const char* p = end; p-- > line + 6; ) {
+        if (*p != ',') continue;
+        size_t left = (size_t)(end - p);
+        if (left >= 12 && strncmp(p, ",FILE,BLOCK:", 12) == 0) { *is_dir = false; return p; }
+        if (left >= 11 && strncmp(p, ",DIR,BLOCK:", 11) == 0)  { *is_dir = true;  return p; }
+    }
+    return NULL;
+}
+
+static bool parse_folder_entry_line(const char* line, const char* end, minimafs_dir_entry_t* entry) {
+    bool is_dir;
+    const char* name_end = entry_name_end(line, end, &is_dir);
+    if (!name_end) return false;
+
+    size_t name_len = (size_t)(name_end - (line + 6));
     if (name_len >= MINIMAFS_MAX_ENTRY_NAME) name_len = MINIMAFS_MAX_ENTRY_NAME - 1;
-    memcpy(entry->name, p, name_len);
+    memcpy(entry->name, line + 6, name_len);
     entry->name[name_len] = '\0';
 
-    const char* type_start = comma + 1;
-    const char* block_tag  = strstr(type_start, ",BLOCK:");
-    if (!block_tag) return false;
-
-    size_t type_len = (size_t)(block_tag - type_start);
-    if (type_len >= 8) type_len = 7;
-    char type_buf[8];
-    memcpy(type_buf, type_start, type_len);
-    type_buf[type_len] = '\0';
-
-    entry->type         = (strcmp(type_buf, "DIR") == 0) ? MINIMAFS_TYPE_DIR : MINIMAFS_TYPE_FILE;
-    entry->block_offset = parse_uint32(block_tag + 7);
+    const char* p = name_end + (is_dir ? 11 : 12);
+    entry->type         = is_dir ? MINIMAFS_TYPE_DIR : MINIMAFS_TYPE_FILE;
+    entry->block_offset = parse_uint32(p);
     entry->block_count  = 1;
     entry->hidden       = false;
-
-    const char* count_tag  = strstr(block_tag, ",COUNT:");
-    if (count_tag) entry->block_count = parse_uint32(count_tag + 7);
-
-    const char* hidden_tag = strstr(block_tag, ",HIDDEN:");
-    if (hidden_tag) entry->hidden = parse_uint32(hidden_tag + 8) != 0;
-
+    for (; p < end; p++) {
+        if (*p != ',') continue;
+        if (strncmp(p, ",COUNT:", 7) == 0)  entry->block_count = parse_uint32(p + 7);
+        if (strncmp(p, ",HIDDEN:", 8) == 0) entry->hidden = parse_uint32(p + 8) != 0;
+    }
     return true;
 }
 
-static bool minimafs_read_folder_desc_block(minimafs_drive_t* drive, uint32_t block,
-                                            minimafs_folder_desc_t* desc) {
-    MFS_LOCK(g_folder_block_buffer_lock);
-    char* buffer = g_folder_block_buffer;
-    if (!minimafs_read_blocks(drive, block, 1, buffer)) {
-        MFS_UNLOCK(g_folder_block_buffer_lock);
-        return false;
-    }
-    buffer[MINIMAFS_BLOCK_SIZE] = '\0';
-
-    memset(desc, 0, sizeof(minimafs_folder_desc_t));
+/* Reads the folder whose first block is `block`. */
+static bool folder_read_at(minimafs_drive_t* drive, uint32_t block, minimafs_folder_desc_t* desc) {
+    folder_desc_clear(desc);
     desc->block_offset = block;
-    uint32_t parsed_count = 0;
 
-    const char* line = buffer;
-    while (*line) {
-        const char* line_end = strchr(line, '\n');
-        if (!line_end) line_end = line + strlen(line);
+    while (block) {
+        const char* text = folder_text(drive, block);
+        if (!text) return false;
+        /* A crash can leave the last NEXT pointing at a block that was never
+         * written: the folder ends there. */
+        if (desc->part_count && strncmp(text, "FOLDER:", 7) != 0) break;
+        desc->parts[desc->part_count++] = block;
+        block = 0;
 
-        if (strncmp(line, "FOLDER:", 7) == 0) {
-            size_t len = (size_t)(line_end - (line + 7));
-            if (len >= MINIMAFS_MAX_PATH) len = MINIMAFS_MAX_PATH - 1;
-            memcpy(desc->path, line + 7, len);
-            desc->path[len] = '\0';
-        } else if (strncmp(line, "ENTRY:", 6) == 0 &&
-               parsed_count < MINIMAFS_MAX_ROOT_ENTRIES) {
-            if (parse_folder_entry_line(line, &desc->entries[parsed_count]))
-                parsed_count++;
+        for (const char* line = text; *line; ) {
+            const char* end = line_end_of(line);
+            if (strncmp(line, "ENTRY:", 6) == 0) {
+                if (desc->entry_count < MINIMAFS_MAX_ROOT_ENTRIES &&
+                    parse_folder_entry_line(line, end, &desc->entries[desc->entry_count]))
+                    desc->entry_count++;
+            } else if (strncmp(line, "FOLDER:", 7) == 0 && desc->part_count == 1) {
+                size_t len = (size_t)(end - (line + 7));
+                if (len >= MINIMAFS_MAX_PATH) len = MINIMAFS_MAX_PATH - 1;
+                memcpy(desc->path, line + 7, len);
+                desc->path[len] = '\0';
+            } else if (strncmp(line, "NEXT:", 5) == 0) {
+                block = parse_uint32(line + 5);
+            }
+            line = *end ? end + 1 : end;
         }
-
-        line = (*line_end == '\n') ? line_end + 1 : line_end;
+        if (desc->part_count == MINIMAFS_FOLDER_MAX_PARTS) break;
+        for (uint32_t i = 0; block && i < desc->part_count; i++)
+            if (desc->parts[i] == block) block = 0;      /* damaged: a loop */
     }
-
-    desc->entry_count = parsed_count;
-    MFS_UNLOCK(g_folder_block_buffer_lock);
     return true;
 }
 
-/* Walk path components to find the block number for a directory.
- * Uses heap-allocated desc per level – safe for any stack size. */
-static bool minimafs_get_folder_block(minimafs_drive_t* drive, const char* path,
-                                      uint32_t* out_block) {
-    if (!drive || !path || !out_block) return false;
+/* What `path` on this drive is; "/" is a folder too. Reads no more of the
+ * folders on the way than it takes to find the names. */
+static bool folder_lookup(minimafs_drive_t* drive, const char* path, minimafs_dir_entry_t* out) {
+    memset(out, 0, sizeof(*out));
+    out->type = MINIMAFS_TYPE_DIR;
+    out->block_offset = drive->storage_desc.root_block;
+    out->block_count = 1;
 
-    if (path[0]=='\0' || (path[0]=='/'&&path[1]=='\0')) {
-        *out_block = drive->storage_desc.root_block;
-        return true;
-    }
+    for (;;) {
+        while (*path == '/') path++;
+        if (!*path) return true;
+        size_t len = 0;
+        while (path[len] && path[len] != '/') len++;
+        if (out->type != MINIMAFS_TYPE_DIR || len >= MINIMAFS_MAX_ENTRY_NAME) return false;
 
-    /* Copy path so strtok can modify it */
-    size_t plen = strlen(path);
-    char*  temp = (char*)alloc_unzeroed(plen + 1);
-    if (!temp) return false;
-    strcpy(temp, path);
-    if (temp[0] == '/') memmove(temp, temp + 1, plen);   /* strip leading / */
-
-    uint32_t current_block = drive->storage_desc.root_block;
-
-    minimafs_folder_desc_t* desc = &g_walk_desc;
-    char* token = temp;
-
-    while (token) {
-        while (*token == '/') token++;
-        if (!*token) break;
-        char* next = token;
-        while (*next && *next != '/') next++;
-        if (*next) *next++ = '\0';
-        if (!minimafs_read_folder_desc_block(drive, current_block, desc)) {
-            free_mem(temp);
-            return false;
-        }
-
+        uint32_t block = out->block_offset, parts = 0;
         bool found = false;
-        for (uint32_t i = 0; i < desc->entry_count; i++) {
-            if (desc->entries[i].type == MINIMAFS_TYPE_DIR &&
-                strcmp(desc->entries[i].name, token) == 0) {
-                current_block = desc->entries[i].block_offset;
-                found = true;
-                break;
+        while (block && !found && parts++ < MINIMAFS_FOLDER_MAX_PARTS) {
+            const char* text = folder_text(drive, block);
+            if (!text) return false;
+            if (parts > 1 && strncmp(text, "FOLDER:", 7) != 0) break;
+            block = 0;
+            for (const char* line = text; *line; ) {
+                const char* end = line_end_of(line);
+                bool is_dir;
+                if (strncmp(line, "NEXT:", 5) == 0) {
+                    block = parse_uint32(line + 5);
+                } else if ((size_t)(end - line) > 6 + len && line[6 + len] == ',' &&
+                           strncmp(line, "ENTRY:", 6) == 0 && strncmp(line + 6, path, len) == 0 &&
+                           entry_name_end(line, end, &is_dir) == line + 6 + len) {
+                    if (!parse_folder_entry_line(line, end, out)) return false;
+                    found = true;
+                    break;
+                }
+                line = *end ? end + 1 : end;
             }
         }
+        if (!found) return false;
+        path += len;
+    }
+}
 
-        if (!found) {
-            free_mem(temp);
-            return false;
-        }
-        token = next;
+static bool folder_read(minimafs_drive_t* drive, const char* path, minimafs_folder_desc_t* desc) {
+    minimafs_dir_entry_t e;
+    if (!folder_lookup(drive, path, &e) || e.type != MINIMAFS_TYPE_DIR) return false;
+    if (!folder_read_at(drive, e.block_offset, desc)) return false;
+    if (desc->path[0] == '\0') {
+        strncpy(desc->path, path, sizeof(desc->path) - 1);
+        desc->path[sizeof(desc->path) - 1] = '\0';
+    }
+    return true;
+}
+
+/* Writes the folder back. Blocks that a longer folder needs are taken here and
+ * those it no longer needs are given back. New blocks go to the disk before
+ * the block that points at them, and a removal closes up from the front: a
+ * crash in between can leave an entry twice, but never loses one. */
+static bool folder_write(minimafs_drive_t* drive, minimafs_folder_desc_t* desc) {
+    if (desc->block_offset == 0) return false;
+    if (desc->entry_count > MINIMAFS_MAX_ROOT_ENTRIES) {
+        serial_write_str("ERROR: folder.desc entry limit exceeded\n");
+        return false;
+    }
+    if (desc->part_count == 0) {
+        desc->parts[0] = desc->block_offset;
+        desc->part_count = 1;
     }
 
-    free_mem(temp);
-    *out_block = current_block;
+    /* Room for entries in a block, after its own lines. */
+    size_t room = MINIMAFS_BLOCK_SIZE - 64 - strlen(desc->path);
+    uint16_t first[MINIMAFS_FOLDER_MAX_PARTS + 1];
+    char line[MINIMAFS_MAX_ENTRY_NAME + 64];
+    uint32_t parts = 1, old_parts = desc->part_count;
+    size_t used = 0;
+    first[0] = 0;
+#define ENTRY_LINE(e) sprintf(line, "ENTRY:%s,%s,BLOCK:%u,COUNT:%u,HIDDEN:%u\n", (e)->name, \
+        (e)->type == MINIMAFS_TYPE_DIR ? "DIR" : "FILE", (e)->block_offset, (e)->block_count, (e)->hidden ? 1 : 0)
+    for (uint32_t i = 0; i < desc->entry_count; i++) {
+        size_t len = (size_t)ENTRY_LINE(&desc->entries[i]);
+        if (used + len > room) {
+            if (parts == MINIMAFS_FOLDER_MAX_PARTS) {
+                serial_write_str("ERROR: folder.desc too large\n");
+                return false;
+            }
+            first[parts++] = (uint16_t)i;
+            used = 0;
+        }
+        used += len;
+    }
+    first[parts] = (uint16_t)desc->entry_count;
+
+    for (uint32_t p = old_parts; p < parts; p++) {
+        desc->parts[p] = block_alloc(drive->drive_number);
+        if (desc->parts[p] == 0xFFFFFFFF) {
+            while (p-- > old_parts) block_free_run(drive->drive_number, desc->parts[p], 1);
+            serial_write_str("MinimaFS: No free blocks\n");
+            return false;
+        }
+    }
+
+    bool ok = true;
+    MFS_LOCK(g_folder_block_buffer_lock);
+    char* buffer = g_folder_block_buffer;
+    for (uint32_t n = 0; n < parts && ok; n++) {
+        /* The new ones, then the others from the front. */
+        uint32_t fresh = parts > old_parts ? parts - old_parts : 0;
+        uint32_t p = n < fresh ? old_parts + n : n - fresh;
+        memset(buffer, 0, MINIMAFS_BLOCK_SIZE);
+        char* ptr = buffer;
+        ptr += sprintf(ptr, "FOLDER:%s\nENTRIES:%u\n", desc->path, (uint32_t)(first[p + 1] - first[p]));
+        if (p) ptr += sprintf(ptr, "PART:%u\n", p);
+        if (p + 1 < parts) ptr += sprintf(ptr, "NEXT:%u\n", desc->parts[p + 1]);
+        for (uint32_t i = first[p]; i < first[p + 1]; i++) {
+            int len = ENTRY_LINE(&desc->entries[i]);
+            memcpy(ptr, line, (size_t)len);
+            ptr += len;
+        }
+        sprintf(ptr, "@END\n");
+        ok = folder_store_text(drive, desc->parts[p], buffer);
+    }
+#undef ENTRY_LINE
+    MFS_UNLOCK(g_folder_block_buffer_lock);
+
+    /* After a failed write the disk may still point at any of them. */
+    if (!ok) return false;
+    for (uint32_t p = parts; p < old_parts; p++) {
+        folder_forget(drive->drive_number, desc->parts[p]);
+        block_free_run(drive->drive_number, desc->parts[p], 1);
+    }
+    desc->part_count = parts;
     return true;
+}
+
+/* Takes entry `idx` out of a desc. */
+static void folder_drop(minimafs_folder_desc_t* desc, uint32_t idx) {
+    desc->entry_count--;
+    memmove(&desc->entries[idx], &desc->entries[idx + 1],
+            (desc->entry_count - idx) * sizeof(desc->entries[0]));
 }
 
 bool minimafs_read_folder_desc(minimafs_drive_t* drive, const char* path,
                                minimafs_folder_desc_t* desc) {
     if (!drive || !desc || !path) return false;
-
-    uint32_t block;
-    if (!minimafs_get_folder_block(drive, path, &block)) return false;
-    if (!minimafs_read_folder_desc_block(drive, block, desc)) return false;
-
-    if (desc->path[0] == '\0')
-        strncpy(desc->path, path, sizeof(desc->path) - 1);
-
-    return true;
+    MFS_LOCK(g_folder_lock);
+    bool ok = folder_read(drive, path, desc);
+    MFS_UNLOCK(g_folder_lock);
+    return ok;
 }
 
 bool minimafs_write_folder_desc(minimafs_drive_t* drive, minimafs_folder_desc_t* desc) {
-    if (!drive || !desc || desc->block_offset == 0) return false;
-    if (desc->entry_count > MINIMAFS_MAX_ROOT_ENTRIES) {
-        serial_write_str("ERROR: folder.desc entry limit exceeded\n");
-        return false;
-    }
+    if (!drive || !desc) return false;
+    MFS_LOCK(g_folder_lock);
+    bool ok = folder_write(drive, desc);
+    MFS_UNLOCK(g_folder_lock);
+    return ok;
+}
 
-    MFS_LOCK(g_folder_block_buffer_lock);
-    char* buffer = g_folder_block_buffer;
-    memset(buffer, 0, MINIMAFS_BLOCK_SIZE);
-    char* ptr = buffer;
-
-    ptr += sprintf(ptr, "FOLDER:%s\n",   desc->path);
-    ptr += sprintf(ptr, "ENTRIES:%u\n",  desc->entry_count);
-
-    for (uint32_t i = 0; i < desc->entry_count; i++) {
-        const minimafs_dir_entry_t* e = &desc->entries[i];
-        if ((size_t)(ptr - buffer) > MINIMAFS_BLOCK_SIZE - 128) {
-            serial_write_str("ERROR: folder.desc too large\n");
-            MFS_UNLOCK(g_folder_block_buffer_lock);
-            return false;
-        }
-        ptr += sprintf(ptr, "ENTRY:%s,%s,BLOCK:%u,COUNT:%u,HIDDEN:%u\n",
-                       e->name,
-                       e->type == MINIMAFS_TYPE_DIR ? "DIR" : "FILE",
-                       e->block_offset, e->block_count,
-                       e->hidden ? 1 : 0);
-    }
-    ptr += sprintf(ptr, "@END\n");
-
-    bool ok = minimafs_write_blocks(drive, desc->block_offset, 1, buffer);
-    MFS_UNLOCK(g_folder_block_buffer_lock);
+static bool minimafs_lookup(minimafs_drive_t* drive, const char* path, minimafs_dir_entry_t* out) {
+    MFS_LOCK(g_folder_lock);
+    bool ok = folder_lookup(drive, path, out);
+    MFS_UNLOCK(g_folder_lock);
     return ok;
 }
 
@@ -1211,17 +1340,18 @@ void minimafs_scan_directory(minimafs_drive_t* drive, uint32_t block) {
     minimafs_folder_desc_t* desc = acquire_folder_desc();
     if (!desc) return;
 
-    if (!minimafs_read_folder_desc_block(drive, block, desc)) { release_folder_desc(desc); return; }
+    MFS_LOCK(g_folder_lock);
+    bool ok = folder_read_at(drive, block, desc);
+    MFS_UNLOCK(g_folder_lock);
+    if (!ok) { release_folder_desc(desc); return; }
 
-    uint32_t count = (desc->entry_count > MINIMAFS_MAX_ENTRIES) ?
-                      MINIMAFS_MAX_ENTRIES : desc->entry_count;
+    for (uint32_t i = 1; i < desc->part_count; i++)
+        block_alloc_mark_used(drive->drive_number, desc->parts[i], 1);
 
     /* Collect subdir blocks before freeing desc (avoids recursive depth
      * being multiplied by the desc size). */
-    uint32_t subdir_blocks[MINIMAFS_MAX_ROOT_ENTRIES];
-    uint32_t subdir_count = 0;
-
-    for (uint32_t i = 0; i < count; i++) {
+    uint32_t dirs = 0;
+    for (uint32_t i = 0; i < desc->entry_count; i++) {
         minimafs_dir_entry_t* e = &desc->entries[i];
         uint32_t blocks_to_mark = e->block_count;
         if (blocks_to_mark == 0) {
@@ -1229,164 +1359,37 @@ void minimafs_scan_directory(minimafs_drive_t* drive, uint32_t block) {
                 : minimafs_calc_file_block_count(drive, e->block_offset);
         }
         block_alloc_mark_used(drive->drive_number, e->block_offset, blocks_to_mark);
-
-        if (e->type == MINIMAFS_TYPE_DIR &&
-            subdir_count < MINIMAFS_MAX_ROOT_ENTRIES) {
-            subdir_blocks[subdir_count++] = e->block_offset;
-        }
+        if (e->type == MINIMAFS_TYPE_DIR) dirs++;
     }
+
+    uint32_t* subdir_blocks = dirs ? (uint32_t*)alloc_unzeroed(dirs * sizeof(uint32_t)) : NULL;
+    if (dirs && !subdir_blocks) {
+        serial_write_str("MinimaFS: OOM scanning a folder\n");
+        dirs = 0;
+    }
+    for (uint32_t i = 0, n = 0; n < dirs; i++)
+        if (desc->entries[i].type == MINIMAFS_TYPE_DIR) subdir_blocks[n++] = desc->entries[i].block_offset;
 
     release_folder_desc(desc);   /* free before recursing */
 
-    for (uint32_t i = 0; i < subdir_count; i++)
+    for (uint32_t i = 0; i < dirs; i++)
         minimafs_scan_directory(drive, subdir_blocks[i]);
-}
-
-/* ================================================================
- * WRITE FILE TO DISK (segments version)
- * ================================================================ */
-
-static bool minimafs_write_file_to_disk_segments(minimafs_drive_t* drive,
-                                                 const char* local_path,
-                                                 minimafs_file_metadata_t* metadata,
-                                                 const void* seg1, uint32_t seg1_len,
-                                                 const void* seg2, uint32_t seg2_len) {
-    if (!drive || !metadata) return false;
-
-    uint32_t data_size      = seg1_len + seg2_len;
-    metadata->data_length   = data_size;
-    metadata->file_length   = 0;
-
-    uint32_t header_size = 0;
-    uint32_t footer_size = 5; /* "@END\n" */
-
-    /* Two passes to stabilise header size */
-    for (int i = 0; i < 2; i++) {
-        metadata->file_length = header_size + data_size + footer_size;
-        char* tmp = minimafs_generate_file_header(metadata, &header_size);
-        if (!tmp) return false;
-        free_mem(tmp);
-    }
-
-    metadata->file_length = header_size + data_size + footer_size;
-    char* header = minimafs_generate_file_header(metadata, &header_size);
-    if (!header) return false;
-
-    uint32_t total_size   = header_size + data_size + footer_size;
-    uint32_t aligned_size = ((total_size + MINIMAFS_BLOCK_SIZE - 1) / MINIMAFS_BLOCK_SIZE)
-                             * MINIMAFS_BLOCK_SIZE;
-    uint32_t block_count  = aligned_size / MINIMAFS_BLOCK_SIZE;
-
-    uint32_t start_block  = metadata->block_offset;
-    uint32_t old_count    = metadata->block_count;
-    uint32_t old_offset   = metadata->block_offset;
-
-    if (start_block != 0 && old_count >= block_count) {
-        if (old_count > block_count)
-            block_free_run(drive->drive_number, old_offset + block_count,
-                           old_count - block_count);
-    } else {
-        start_block = block_alloc_run(drive->drive_number, block_count);
-        if (start_block == 0xFFFFFFFF) { free_mem(header); return false; }
-        if (old_count > 0)
-            block_free_run(drive->drive_number, old_offset, old_count);
-        metadata->block_offset = start_block;
-    }
-
-    metadata->block_count  = block_count;
-    metadata->block_offset = start_block;
-
-    const uint8_t* data1   = (const uint8_t*)seg1;
-    const uint8_t* data2   = (const uint8_t*)seg2;
-    const uint8_t  footer[5] = {'@','E','N','D','\n'};
-
-    /* Allocate ONE chunk buffer outside the loop */
-    const uint32_t MAX_CHUNK        = 16; /* 64 KB upper bound */
-    const uint32_t buffer_blocks    = (block_count < MAX_CHUNK) ? block_count : MAX_CHUNK;
-    const uint32_t chunk_buf_bytes  = MINIMAFS_BLOCK_SIZE * buffer_blocks;
-    uint8_t* chunk_buf = (uint8_t*)alloc_unzeroed(chunk_buf_bytes);
-    bool chunk_buf_locked = false;
-    if (!chunk_buf) {
-        if (buffer_blocks != 1) {
-            block_free_run(drive->drive_number, start_block, block_count);
-            free_mem(header);
-            return false;
-        }
-        MFS_LOCK(g_folder_block_buffer_lock);
-        chunk_buf = (uint8_t*)g_folder_block_buffer;
-        chunk_buf_locked = true;
-    }
-
-    for (uint32_t i = 0; i < block_count; ) {
-        uint32_t chunk = block_count - i;
-        if (chunk > MAX_CHUNK) chunk = MAX_CHUNK;
-
-        memset(chunk_buf, 0, chunk * MINIMAFS_BLOCK_SIZE);
-
-        for (uint32_t j = 0; j < chunk; j++) {
-            uint32_t bo  = (i + j) * MINIMAFS_BLOCK_SIZE;
-            uint8_t* bp  = chunk_buf + j * MINIMAFS_BLOCK_SIZE;
-
-            minimafs_copy_segment_to_block(bp, bo, (const uint8_t*)header, header_size, 0);
-            minimafs_copy_segment_to_block(bp, bo, data1, seg1_len, header_size);
-            minimafs_copy_segment_to_block(bp, bo, data2, seg2_len, header_size + seg1_len);
-            minimafs_copy_segment_to_block(bp, bo, footer, footer_size,
-                                           header_size + data_size);
-        }
-
-        if (!minimafs_write_blocks(drive, start_block + i, chunk, chunk_buf)) {
-            serial_write_str("MinimaFS: Write failed at block ");
-            serial_write_dec(start_block + i);
-            serial_write_str("\n");
-            if (chunk_buf_locked)
-                MFS_UNLOCK(g_folder_block_buffer_lock);
-            else
-                free_mem(chunk_buf);
-            block_free_run(drive->drive_number, start_block, block_count);
-            free_mem(header);
-            return false;
-        }
-
-        i += chunk;
-
-        if ((i % 64) == 0 || i == block_count) {
-            serial_write_str("MinimaFS: ");
-            serial_write_dec((i * 100) / block_count);
-            serial_write_str("% complete\n");
-        }
-    }
-
-    if (chunk_buf_locked)
-        MFS_UNLOCK(g_folder_block_buffer_lock);
-    else
-        free_mem(chunk_buf);
-    free_mem(header);
-    minimafs_refresh_storage_desc(drive);
-    return true;
-}
-
-static bool minimafs_write_file_to_disk(minimafs_drive_t* drive, const char* local_path,
-                                        minimafs_file_metadata_t* metadata,
-                                        const void* data, uint32_t data_size) {
-    return minimafs_write_file_to_disk_segments(drive, local_path, metadata,
-                                                data, data_size, NULL, 0);
+    if (subdir_blocks) free_mem(subdir_blocks);
 }
 
 /* ================================================================
  * PATH HELPERS
  * ================================================================ */
 
+/* `parent` has room for a path, `name` for MINIMAFS_MAX_FILENAME; a longer name
+ * is cut, which leaves it longer than any that exists. */
 static void minimafs_split_local_path(const char* local_path, char* parent, char* name) {
     const char* last_slash = strrchr(local_path, '/');
-    if (last_slash) {
-        strcpy(name, last_slash + 1);
-        size_t parent_len = (size_t)(last_slash - local_path);
-        memcpy(parent, local_path, parent_len);
-        parent[parent_len] = '\0';
-    } else {
-        strcpy(name, local_path);
-        parent[0] = '\0';
-    }
+    size_t parent_len = last_slash ? (size_t)(last_slash - local_path) : 0;
+    memcpy(parent, local_path, parent_len);
+    parent[parent_len] = '\0';
+    strncpy(name, last_slash ? last_slash + 1 : local_path, MINIMAFS_MAX_FILENAME - 1);
+    name[MINIMAFS_MAX_FILENAME - 1] = '\0';
 }
 
 static bool minimafs_find_entry_in_folder(minimafs_folder_desc_t* desc,
@@ -1402,107 +1405,154 @@ static bool minimafs_find_entry_in_folder(minimafs_folder_desc_t* desc,
 }
 
 /* ================================================================
- * FILE OPERATIONS  (all folder_desc on heap)
+ * STORING A FILE
  * ================================================================ */
 
-bool minimafs_create_file(const char* path, const char* filetype,
-                          const char* fileformat) {
-    bool result = false;
+/* A name that a folder entry can hold. */
+static bool minimafs_name_ok(const char* name) {
+    size_t len = strlen(name);
+    if (len == 0 || len >= MINIMAFS_MAX_ENTRY_NAME || strchr(name, '\n')) return false;
+    return strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
 
-    /* HEAP — local_path/parent are 1KB each and metadata is ~2.5KB.
-     * Combined they overflow the 4KB kernel stack on their own, before
-     * counting the caller's or callee's frame. Must never be on-stack. */
-    size_t path_storage_size = MINIMAFS_MAX_PATH + MINIMAFS_MAX_FILENAME + MINIMAFS_MAX_PATH;
-    char* path_storage = (char*)alloc_unzeroed(path_storage_size);
-    char* local_path = path_storage;
-    char* filename = path_storage ? local_path + MINIMAFS_MAX_PATH : NULL;
-    char* parent = filename ? filename + MINIMAFS_MAX_FILENAME : NULL;
-    minimafs_file_metadata_t* metadata = minimafs_acquire_file_metadata();
-    minimafs_folder_desc_t* parent_desc = NULL;
+typedef enum {
+    STORE_NEW,          // the name must be free
+    STORE_EXISTING,     // the file must (still) be there
+    STORE_ANY
+} minimafs_store_mode_t;
 
-    uint8_t drive_num = 0;
-    minimafs_drive_t* drive = NULL;
-    uint32_t existing_index = 0;
-    bool exists = false;
-    bool parent_desc_locked = false;
+/*
+ * Writes a whole file (metadata + seg1 + seg2) and its folder entry.
+ *
+ * The new contents go to blocks of their own; only when they are on the disk
+ * does the folder entry point at them, and only then are the old blocks free.
+ * A crash or a full disk in the middle leaves the old file as it was. When
+ * there is no room for both, the old blocks are overwritten in place.
+ */
+static bool minimafs_store_file(minimafs_drive_t* drive, const char* local_path,
+                                minimafs_file_metadata_t* metadata,
+                                const void* seg1, uint32_t seg1_len,
+                                const void* seg2, uint32_t seg2_len,
+                                minimafs_store_mode_t mode) {
+    if (!drive || !metadata) return false;
 
-    if (!local_path || !filename || !parent || !metadata) {
-        serial_write_str("MinimaFS: OOM in minimafs_create_file\n");
-        goto cleanup;
-    }
-
-    if (!minimafs_parse_path(path, &drive_num, local_path)) goto cleanup;
-
-    drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) {
-        serial_write_str("MinimaFS: Drive not mounted\n");
-        goto cleanup;
-    }
+    bool result = false, own_blocks = false;
+    static const uint8_t footer[5] = {'@','E','N','D','\n'};
+    uint32_t footer_size = sizeof(footer), header_size = 0;
+    uint32_t start_block = 0, block_count = 0;
+    minimafs_dir_entry_t old = {0};
+    char* header = NULL;
+    uint8_t* chunk_buf = NULL;
+    minimafs_folder_desc_t* pd = NULL;
+    char* parent = (char*)alloc_unzeroed(2 * MINIMAFS_MAX_PATH);
+    char* filename = parent ? parent + MINIMAFS_MAX_PATH : NULL;
+    if (!parent) goto cleanup;
 
     minimafs_split_local_path(local_path, parent, filename);
+    if (!minimafs_name_ok(filename)) goto cleanup;
 
-    MFS_LOCK(g_write_desc_lock);
-    parent_desc_locked = true;
-    parent_desc = &g_write_desc;
+    if ((uint64_t)seg1_len + seg2_len > 0xFFFF0000u) goto cleanup;
+    uint32_t data_size = seg1_len + seg2_len;
+    metadata->data_length = data_size;
 
-    if (!minimafs_read_folder_desc(drive, parent, parent_desc)) {
-        serial_write_str("ERROR: Failed to read parent folder.desc\n");
+    /* The header holds the length, which counts the header: three passes
+     * until it settles. */
+    for (int i = 0; i < 3; i++) {
+        if (header) free_mem(header);
+        metadata->file_length = header_size + data_size + footer_size;
+        header = minimafs_generate_file_header(metadata, &header_size);
+        if (!header) goto cleanup;
+    }
+
+    uint32_t total_size = header_size + data_size + footer_size;
+    block_count = (uint32_t)(((uint64_t)total_size + MINIMAFS_BLOCK_SIZE - 1) / MINIMAFS_BLOCK_SIZE);
+
+    start_block = block_alloc_run(drive->drive_number, block_count);
+    if (start_block != 0xFFFFFFFF) {
+        own_blocks = true;
+    } else {
+        if (mode == STORE_NEW || !minimafs_lookup(drive, local_path, &old) ||
+            old.type == MINIMAFS_TYPE_DIR || old.block_count < block_count) {
+            serial_write_str("MinimaFS: disk full\n");
+            goto cleanup;
+        }
+        start_block = old.block_offset;
+    }
+
+    const uint32_t MAX_CHUNK = 16;      /* 64 KB */
+    uint32_t chunk_blocks = block_count < MAX_CHUNK ? block_count : MAX_CHUNK;
+    chunk_buf = (uint8_t*)alloc_unzeroed(MINIMAFS_BLOCK_SIZE * chunk_blocks);
+    if (!chunk_buf) {
+        serial_write_str("MinimaFS: OOM writing a file\n");
         goto cleanup;
     }
-
-    exists = minimafs_find_entry_in_folder(parent_desc, filename, &existing_index);
-    if (exists && parent_desc->entries[existing_index].type != MINIMAFS_TYPE_DIR) {
-        serial_write_str("ERROR: File already exists\n");
-        goto cleanup;
+    for (uint32_t i = 0; i < block_count; ) {
+        uint32_t chunk = block_count - i < chunk_blocks ? block_count - i : chunk_blocks;
+        uint32_t at = i * MINIMAFS_BLOCK_SIZE, bytes = chunk * MINIMAFS_BLOCK_SIZE;
+        if (i + chunk == block_count) memset(chunk_buf, 0, bytes);
+        minimafs_copy_segment(chunk_buf, at, bytes, (const uint8_t*)header, header_size, 0);
+        minimafs_copy_segment(chunk_buf, at, bytes, (const uint8_t*)seg1, seg1_len, header_size);
+        minimafs_copy_segment(chunk_buf, at, bytes, (const uint8_t*)seg2, seg2_len, header_size + seg1_len);
+        minimafs_copy_segment(chunk_buf, at, bytes, footer, footer_size, header_size + data_size);
+        if (!minimafs_write_blocks(drive, start_block + i, chunk, chunk_buf)) goto cleanup;
+        i += chunk;
     }
 
-    if (parent_desc->entry_count >= MINIMAFS_MAX_ROOT_ENTRIES) {
-        serial_write_str("ERROR: Parent folder full\n");
-        goto cleanup;
+    pd = acquire_folder_desc();
+    if (!pd) goto cleanup;
+
+    old.block_count = 0;
+    MFS_LOCK(g_folder_lock);
+    if (folder_read(drive, parent, pd)) {
+        uint32_t idx = 0;
+        bool exists = minimafs_find_entry_in_folder(pd, filename, &idx);
+        bool ok = exists ? mode != STORE_NEW && pd->entries[idx].type != MINIMAFS_TYPE_DIR
+                         : mode != STORE_EXISTING && pd->entry_count < MINIMAFS_MAX_ROOT_ENTRIES;
+        if (ok && exists) {
+            old = pd->entries[idx];
+        } else if (ok) {
+            idx = pd->entry_count++;
+            memset(&pd->entries[idx], 0, sizeof(pd->entries[idx]));
+            strcpy(pd->entries[idx].name, filename);
+            pd->entries[idx].type = MINIMAFS_TYPE_FILE;
+        } else if (!exists && mode != STORE_EXISTING) {
+            serial_write_str("ERROR: Parent folder full\n");
+        }
+        if (ok) {
+            pd->entries[idx].block_offset = start_block;
+            pd->entries[idx].block_count  = block_count;
+            pd->entries[idx].hidden       = metadata->hidden;
+            result = folder_write(drive, pd);
+        }
     }
+    MFS_UNLOCK(g_folder_lock);
 
-    memset(metadata, 0, sizeof(*metadata));
-    strncpy(metadata->filename,      filename,   sizeof(metadata->filename)      - 1);
-    strncpy(metadata->filetype,      filetype,   sizeof(metadata->filetype)      - 1);
-    strncpy(metadata->fileformat,    fileformat, sizeof(metadata->fileformat)    - 1);
-    strncpy(metadata->parent_folder, parent,     sizeof(metadata->parent_folder) - 1);
-    minimafs_get_datetime(metadata->created_date, sizeof(metadata->created_date));
-    minimafs_get_datetime(metadata->last_changed, sizeof(metadata->last_changed));
-
-    if (!minimafs_write_file_to_disk(drive, local_path, metadata, NULL, 0)) {
-        serial_write_str("ERROR: Failed to write file to disk\n");
-        goto cleanup;
+    if (result) {
+        metadata->block_offset = start_block;
+        metadata->block_count  = block_count;
+        if (old.block_count && old.block_offset != start_block)
+            block_free_run(drive->drive_number, old.block_offset, old.block_count);
+        else if (old.block_count > block_count)
+            block_free_run(drive->drive_number, start_block + block_count, old.block_count - block_count);
+        own_blocks = false;
+        minimafs_refresh_storage_desc(drive);
     }
-
-    {
-        minimafs_dir_entry_t* entry = &parent_desc->entries[parent_desc->entry_count];
-        strncpy(entry->name, filename, sizeof(entry->name) - 1);
-        entry->name[sizeof(entry->name) - 1] = '\0';
-        entry->type         = MINIMAFS_TYPE_FILE;
-        entry->block_offset = metadata->block_offset;
-        entry->block_count  = metadata->block_count;
-        entry->hidden       = false;
-        parent_desc->entry_count++;
-    }
-
-    if (!minimafs_write_folder_desc(drive, parent_desc)) {
-        serial_write_str("ERROR: Failed to write updated folder.desc\n");
-        goto cleanup;
-    }
-
-    serial_write_str("MinimaFS: File created: ");
-    serial_write_str(path);
-    serial_write_str("\n");
-    result = true;
 
     cleanup:
-    if (parent_desc_locked) MFS_UNLOCK(g_write_desc_lock);
-    if (metadata)    minimafs_release_file_metadata(metadata);
-    if (path_storage) free_mem(path_storage);
+    if (own_blocks) block_free_run(drive->drive_number, start_block, block_count);
+    if (pd)         release_folder_desc(pd);
+    if (chunk_buf)  free_mem(chunk_buf);
+    if (header)     free_mem(header);
+    if (parent)     free_mem(parent);
     return result;
 }
 
+/* ================================================================
+ * FILE OPERATIONS  (all folder_desc on heap)
+ * ================================================================ */
+
 #define MINIMAFS_STREAMING_THRESHOLD (16 * 1024)
+#define MINIMAFS_STREAM_BLOCKS       16      /* read at once: 64 KB */
 
 #define MINIMAFS_PATH_SCRATCH_SLOTS 8
 #define MINIMAFS_PATH_SCRATCH_SIZE (MINIMAFS_MAX_PATH + MINIMAFS_MAX_FILENAME + MINIMAFS_MAX_PATH)
@@ -1529,10 +1579,48 @@ static char* minimafs_acquire_path_scratch(void) {
 static void minimafs_release_path_scratch(char* storage) {
     for (uint32_t i = 0; i < MINIMAFS_PATH_SCRATCH_SLOTS; i++) {
         if (storage == g_path_scratch[i]) {
-            __sync_fetch_and_and(&g_path_scratch_used, ~(1u << i));
+            MFS_LOCK(g_path_scratch_lock);
+            g_path_scratch_used &= ~(1u << i);
+            MFS_UNLOCK(g_path_scratch_lock);
             return;
         }
     }
+}
+
+bool minimafs_create_file(const char* path, const char* filetype,
+                          const char* fileformat) {
+    bool result = false;
+    uint8_t drive_num = 0;
+    minimafs_drive_t* drive = NULL;
+    minimafs_dir_entry_t existing;
+
+    /* Not on the stack: the paths and the metadata are ~5KB together. */
+    char* path_storage = (char*)alloc_unzeroed(2 * MINIMAFS_MAX_PATH + MINIMAFS_MAX_FILENAME);
+    char* local_path = path_storage;
+    char* filename = path_storage ? local_path + MINIMAFS_MAX_PATH : NULL;
+    char* parent = filename ? filename + MINIMAFS_MAX_FILENAME : NULL;
+    minimafs_file_metadata_t* metadata = minimafs_acquire_file_metadata();
+    if (!path_storage || !metadata) goto cleanup;
+
+    if (!minimafs_parse_path(path, &drive_num, local_path)) goto cleanup;
+    drive = get_drive(drive_num);
+    if (!drive || !drive->mounted) goto cleanup;
+    if (minimafs_lookup(drive, local_path, &existing)) goto cleanup;
+    minimafs_split_local_path(local_path, parent, filename);
+
+    strncpy(metadata->filename,      filename,   sizeof(metadata->filename)      - 1);
+    strncpy(metadata->filetype,      filetype,   sizeof(metadata->filetype)      - 1);
+    strncpy(metadata->fileformat,    fileformat, sizeof(metadata->fileformat)    - 1);
+    strncpy(metadata->parent_folder, parent,     sizeof(metadata->parent_folder) - 1);
+    minimafs_get_datetime(metadata->created_date, sizeof(metadata->created_date));
+    minimafs_get_datetime(metadata->last_changed, sizeof(metadata->last_changed));
+
+    result = minimafs_store_file(drive, local_path, metadata, NULL, 0, NULL, 0, STORE_NEW);
+
+    cleanup:
+    if (metadata) minimafs_release_file_metadata(metadata);
+    if (path_storage) free_mem(path_storage);
+    return result;
 }
 
 minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
@@ -1545,15 +1633,12 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
     char* local_path = path_storage;
     char* filename = path_storage ? local_path + MINIMAFS_MAX_PATH : NULL;
     char* parent = filename ? filename + MINIMAFS_MAX_FILENAME : NULL;
-    minimafs_folder_desc_t* parent_desc = NULL;
-    bool parent_desc_locked = false;
     uint8_t* first_block = NULL;
     bool first_block_locked = false;
     minimafs_file_metadata_t* meta = NULL;
 
     uint8_t drive_num = 0;
     minimafs_drive_t* drive = NULL;
-    uint32_t entry_index = 0;
     minimafs_dir_entry_t entry;
     uint32_t total_size = 0;
     uint32_t data_offset = 0;
@@ -1576,36 +1661,12 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
 
     minimafs_split_local_path(local_path, parent, filename);
 
-    parent_desc = acquire_folder_desc();
-    if (!parent_desc) {
-        serial_write_str("MinimaFS: open failed allocating parent descriptor\n");
-        goto fail;
+    /* Nothing is logged for a file that isn't there: programs look for files in
+     * several places, and the serial port takes milliseconds for a line. */
+    if (!minimafs_lookup(drive, local_path, &entry)) {
+        if (read_only || !minimafs_create_file(path, "binary", "bin")) goto fail;
+        if (!minimafs_lookup(drive, local_path, &entry)) goto fail;
     }
-
-    if (!minimafs_read_folder_desc(drive, parent, parent_desc)) {
-        serial_write_str("MinimaFS: open failed reading parent folder: ");
-        serial_write_str(parent);
-        serial_write_str("\n");
-        goto fail;
-    }
-
-    if (!minimafs_find_entry_in_folder(parent_desc, filename, &entry_index)) {
-        serial_write_str("MinimaFS: open failed, entry not found: ");
-        serial_write_str(filename);
-        serial_write_str(" in ");
-        serial_write_str(parent);
-        serial_write_str("\n");
-        if (read_only) {
-            goto fail;
-        }
-        if (!minimafs_create_file(path, "binary", "bin")) goto fail;
-        if (!minimafs_read_folder_desc(drive, parent, parent_desc)) goto fail;
-        if (!minimafs_find_entry_in_folder(parent_desc, filename, &entry_index)) goto fail;
-    }
-
-    entry = parent_desc->entries[entry_index];
-    release_folder_desc(parent_desc);
-    parent_desc = NULL;
 
     if (entry.type == MINIMAFS_TYPE_DIR) {
         goto fail;
@@ -1628,7 +1689,8 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
     handle->file_block_count      = entry.block_count;
     handle->data_offset_in_blocks = 0;
     handle->stream_cache          = NULL;
-    handle->cached_block_index    = (uint32_t)-1;
+    handle->cached_block_index    = 0;
+    handle->cached_blocks         = 0;
     handle->use_streaming         = false;
 
     total_size = entry.block_count * MINIMAFS_BLOCK_SIZE;
@@ -1716,7 +1778,7 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
     if (read_only && data_length > MINIMAFS_STREAMING_THRESHOLD) {
         handle->use_streaming = true;
         handle->data          = NULL;
-        handle->stream_cache  = (uint8_t*)alloc_unzeroed(MINIMAFS_BLOCK_SIZE);
+        handle->stream_cache  = (uint8_t*)alloc_unzeroed(MINIMAFS_STREAM_BLOCKS * MINIMAFS_BLOCK_SIZE);
         if (!handle->stream_cache) {
             handle->use_streaming = false;
             goto full_load;
@@ -1739,7 +1801,7 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
         if (!raw) {
             handle->use_streaming = true;
             handle->data = NULL;
-            handle->stream_cache = (uint8_t*)alloc_unzeroed(MINIMAFS_BLOCK_SIZE);
+            handle->stream_cache = (uint8_t*)alloc_unzeroed(MINIMAFS_STREAM_BLOCKS * MINIMAFS_BLOCK_SIZE);
             if (handle->stream_cache)
                 goto done;
             handle->use_streaming = false;
@@ -1758,27 +1820,34 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
             minimafs_release_file_handle(handle); handle = NULL; goto fail;
         }
 
-        handle->data = data_length <= sizeof(handle->inline_data) ?
-                   handle->inline_data : (uint8_t*)alloc_unzeroed(data_length);
-        if (!handle->data) {
+        if (data_length <= sizeof(handle->inline_data)) {
+            handle->data = handle->inline_data;
+            handle->data_capacity = sizeof(handle->inline_data);
+            memcpy(handle->data, raw + data_offset, data_length);
             if (raw_locked)
                 MFS_UNLOCK(g_folder_block_buffer_lock);
             else
                 free_mem(raw);
-            minimafs_release_file_handle(handle);
-            handle = NULL;
-            goto fail;
-        }
-        memcpy(handle->data, raw + data_offset, data_length);
-        if (raw_locked)
+        } else if (raw_locked) {
+            handle->data = (uint8_t*)alloc_unzeroed(data_length);
+            if (handle->data) memcpy(handle->data, raw + data_offset, data_length);
             MFS_UNLOCK(g_folder_block_buffer_lock);
-        else
-            free_mem(raw);
+            if (!handle->data) {
+                minimafs_release_file_handle(handle);
+                handle = NULL;
+                goto fail;
+            }
+            handle->data_capacity = data_length;
+        } else {
+            /* Keep the buffer it was read into. */
+            memmove(raw, raw + data_offset, data_length);
+            handle->data = raw;
+            handle->data_capacity = total_size;
+        }
     }
 
     done:
     fail:
-    if (parent_desc) release_folder_desc(parent_desc);
     if (first_block) {
         if (first_block_locked)
             MFS_UNLOCK(g_folder_block_buffer_lock);
@@ -1790,50 +1859,25 @@ minimafs_file_handle_t* minimafs_open(const char* path, bool read_only) {
     return handle;
 }
 
-void minimafs_close(minimafs_file_handle_t* handle) {
-    if (!handle) return;
+bool minimafs_close(minimafs_file_handle_t* handle) {
+    if (!handle) return false;
+    bool ok = true;
 
     if (handle->modified && !handle->read_only) {
         minimafs_drive_t* drive = get_drive(handle->drive_number);
-        if (drive && drive->mounted) {
-            /* HEAP — these buffers together are ~2.3KB; keeping them on
-             * the stack while calling into the write path (which adds
-             * further stack frames) risks overflowing the 4KB kernel
-             * stack. */
-            char* local_path = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
-            uint8_t dn;
-
-            if (local_path && minimafs_parse_path(handle->path, &dn, local_path)) {
-                if (minimafs_write_file_to_disk(drive, local_path, &handle->metadata,
-                    handle->data, handle->data_size)) {
-                    char* filename = (char*)alloc_unzeroed(MINIMAFS_MAX_FILENAME);
-                char* parent   = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
-
-                if (filename && parent) {
-                    minimafs_split_local_path(local_path, parent, filename);
-
-                    minimafs_folder_desc_t* pd = acquire_folder_desc();
-                    if (pd) {
-                        if (minimafs_read_folder_desc(drive, parent, pd)) {
-                            uint32_t idx = 0;
-                            if (minimafs_find_entry_in_folder(pd, filename, &idx)) {
-                                pd->entries[idx].block_offset = handle->metadata.block_offset;
-                                pd->entries[idx].block_count  = handle->metadata.block_count;
-                                pd->entries[idx].hidden       = handle->metadata.hidden;
-                                minimafs_write_folder_desc(drive, pd);
-                            }
-                        }
-                        release_folder_desc(pd);
-                    }
-                }
-
-                if (filename) free_mem(filename);
-                if (parent)   free_mem(parent);
-                    }
-            }
-
-            if (local_path) free_mem(local_path);
+        char* local_path = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
+        uint8_t dn;
+        /* A file that was deleted or renamed meanwhile stays that way. */
+        if (!drive || !drive->mounted || !local_path ||
+            !minimafs_parse_path(handle->path, &dn, local_path) ||
+            !minimafs_store_file(drive, local_path, &handle->metadata,
+                                 handle->data, handle->data_size, NULL, 0, STORE_EXISTING)) {
+            serial_write_str("MinimaFS: not saved: ");
+            serial_write_str(handle->path);
+            serial_write_str("\n");
+            ok = false;
         }
+        if (local_path) free_mem(local_path);
     }
 
     if (handle->data && handle->data != handle->inline_data)
@@ -1842,6 +1886,7 @@ void minimafs_close(minimafs_file_handle_t* handle) {
     if (handle->stream_cache) { free_mem(handle->stream_cache); handle->stream_cache = NULL; }
     handle->open = false;
     minimafs_release_file_handle(handle);
+    return ok;
 }
 
 uint32_t minimafs_read(minimafs_file_handle_t* handle, void* buffer, uint32_t size) {
@@ -1867,21 +1912,31 @@ uint32_t minimafs_read(minimafs_file_handle_t* handle, void* buffer, uint32_t si
 
             if (block_index >= handle->file_block_count) break;
 
-            if (block_index != handle->cached_block_index) {
-                if (!minimafs_read_blocks(drive,
-                        handle->file_block_offset + block_index, 1,
-                        handle->stream_cache)) break;
+            uint32_t cached_end = handle->cached_block_index + handle->cached_blocks;
+            if (block_index < handle->cached_block_index || block_index >= cached_end) {
+                /* As much as this call needs; ahead of it too when the file is
+                 * being read from front to back. */
+                uint32_t want = (offset_in_blk + remaining + MINIMAFS_BLOCK_SIZE - 1) / MINIMAFS_BLOCK_SIZE;
+                if (want > MINIMAFS_STREAM_BLOCKS || block_index == cached_end) want = MINIMAFS_STREAM_BLOCKS;
+                if (want > handle->file_block_count - block_index)
+                    want = handle->file_block_count - block_index;
+                handle->cached_blocks = 0;
+                if (!minimafs_read_blocks(drive, handle->file_block_offset + block_index, want,
+                                          handle->stream_cache)) break;
                 handle->cached_block_index = block_index;
+                handle->cached_blocks      = want;
+                cached_end = block_index + want;
             }
 
-            uint32_t avail_blk = MINIMAFS_BLOCK_SIZE - offset_in_blk;
+            uint32_t avail_blk = (cached_end - block_index) * MINIMAFS_BLOCK_SIZE - offset_in_blk;
             uint32_t left      = handle->data_size - handle->position;
             uint32_t copy      = avail_blk;
             if (copy > remaining) copy = remaining;
             if (copy > left)      copy = left;
 
             memcpy((uint8_t*)buffer + bytes_read_total,
-                   handle->stream_cache + offset_in_blk, copy);
+                   handle->stream_cache +
+                   (block_index - handle->cached_block_index) * MINIMAFS_BLOCK_SIZE + offset_in_blk, copy);
 
             bytes_read_total  += copy;
             handle->position  += copy;
@@ -1895,6 +1950,51 @@ uint32_t minimafs_read(minimafs_file_handle_t* handle, void* buffer, uint32_t si
     memcpy(buffer, handle->data + handle->position, to_read);
     handle->position += to_read;
     return to_read;
+}
+
+/* Room for `needed` bytes. Grows by half as much again, so that writing a
+ * file in small pieces does not copy it for every piece. */
+static bool minimafs_reserve(minimafs_file_handle_t* handle, uint32_t needed) {
+    if (!handle->data) {
+        handle->data = handle->inline_data;
+        handle->data_capacity = sizeof(handle->inline_data);
+    }
+    if (needed <= handle->data_capacity) return true;
+
+    uint64_t room = (uint64_t)handle->data_capacity + handle->data_capacity / 2;
+    if (room < 4096) room = 4096;
+    if (room < needed) room = needed;
+    if (room > 0xFFFF0000u) room = 0xFFFF0000u;
+    uint8_t* bigger = (uint8_t*)alloc_unzeroed(room);
+    if (!bigger && room > needed) {
+        room = needed;
+        bigger = (uint8_t*)alloc_unzeroed(room);
+    }
+    if (!bigger) {
+        serial_write_str("MinimaFS: write data allocation failed\n");
+        return false;
+    }
+    memcpy(bigger, handle->data, handle->data_size);
+    if (handle->data != handle->inline_data) free_mem(handle->data);
+    handle->data = bigger;
+    handle->data_capacity = (uint32_t)room;
+    return true;
+}
+
+bool minimafs_truncate(minimafs_file_handle_t* handle, uint32_t size) {
+    if (!handle || !handle->open || handle->read_only || handle->use_streaming) return false;
+    if (size > 0xFFFF0000u) return false;
+    if (size == handle->data_size) return true;
+    if (size > handle->data_size) {
+        if (!minimafs_reserve(handle, size)) return false;
+        memset(handle->data + handle->data_size, 0, size - handle->data_size);
+    }
+    handle->data_size = size;
+    if (handle->position > size) handle->position = size;
+    handle->modified = true;
+    handle->metadata.data_length = size;
+    minimafs_get_datetime(handle->metadata.last_changed, sizeof(handle->metadata.last_changed));
+    return true;
 }
 
 uint32_t minimafs_write(minimafs_file_handle_t* handle, const void* buffer, uint32_t size) {
@@ -1918,23 +2018,10 @@ uint32_t minimafs_write(minimafs_file_handle_t* handle, const void* buffer, uint
         return 0;
     }
 
+    if (size > 0xFFFF0000u - handle->position) return 0;
     uint32_t needed = handle->position + size;
     if (needed > handle->data_size) {
-        uint8_t* new_data;
-        if (needed <= sizeof(handle->inline_data)) {
-            new_data = handle->inline_data;
-        } else {
-            new_data = (uint8_t*)alloc_unzeroed(needed);
-            if (!new_data) {
-                serial_write_str("MinimaFS: write data allocation failed\n");
-                return 0;
-            }
-        }
-        if (handle->data) {
-            memcpy(new_data, handle->data, handle->data_size);
-            if (handle->data != handle->inline_data) free_mem(handle->data);
-        }
-        handle->data      = new_data;
+        if (!minimafs_reserve(handle, needed)) return 0;
         handle->data_size = needed;
     }
 
@@ -1953,40 +2040,48 @@ bool minimafs_seek(minimafs_file_handle_t* handle, uint32_t offset) {
     return true;
 }
 
-bool minimafs_delete_file(const char* path) {
+/* The drive and the two halves of a path, for the calls that change a folder;
+ * NULL when there is no such drive or the path is the root. `room` holds two
+ * paths (the parent, then the name). */
+static minimafs_drive_t* minimafs_split_path(const char* path, char* local_path, char* room) {
     uint8_t drive_num;
-    char local_path[MINIMAFS_MAX_PATH];
-    if (!minimafs_parse_path(path, &drive_num, local_path)) return false;
-
+    if (!minimafs_parse_path(path, &drive_num, local_path)) return NULL;
     minimafs_drive_t* drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) return false;
+    if (!drive || !drive->mounted) return NULL;
+    size_t len = strlen(local_path);
+    while (len && local_path[len - 1] == '/') local_path[--len] = '\0';
+    if (!len) return NULL;
+    minimafs_split_local_path(local_path, room, room + MINIMAFS_MAX_PATH);
+    return drive;
+}
 
-    char filename[MINIMAFS_MAX_FILENAME];
-    char parent[MINIMAFS_MAX_PATH];
-    minimafs_split_local_path(local_path, parent, filename);
-
-    /* HEAP – was on stack (crash!) */
+bool minimafs_delete_file(const char* path) {
+    bool ok = false;
+    minimafs_dir_entry_t entry = {0};
+    char* storage = (char*)alloc_unzeroed(3 * MINIMAFS_MAX_PATH);
     minimafs_folder_desc_t* pd = acquire_folder_desc();
-    if (!pd) return false;
+    char* parent = storage ? storage + MINIMAFS_MAX_PATH : NULL;
+    minimafs_drive_t* drive = storage && pd ? minimafs_split_path(path, storage, parent) : NULL;
 
-    if (!minimafs_read_folder_desc(drive, parent, pd)) { release_folder_desc(pd); return false; }
+    if (drive) {
+        uint32_t idx = 0;
+        MFS_LOCK(g_folder_lock);
+        if (folder_read(drive, parent, pd) &&
+            minimafs_find_entry_in_folder(pd, parent + MINIMAFS_MAX_PATH, &idx) &&
+            pd->entries[idx].type != MINIMAFS_TYPE_DIR) {
+            entry = pd->entries[idx];
+            folder_drop(pd, idx);
+            ok = folder_write(drive, pd);
+        }
+        MFS_UNLOCK(g_folder_lock);
+        if (ok) {
+            block_free_run(drive->drive_number, entry.block_offset, entry.block_count);
+            minimafs_refresh_storage_desc(drive);
+        }
+    }
 
-    uint32_t idx = 0;
-    if (!minimafs_find_entry_in_folder(pd, filename, &idx)) { release_folder_desc(pd); return false; }
-    if (pd->entries[idx].type == MINIMAFS_TYPE_DIR)          { release_folder_desc(pd); return false; }
-
-    minimafs_dir_entry_t entry = pd->entries[idx];
-    if (entry.block_count > 0)
-        block_free_run(drive_num, entry.block_offset, entry.block_count);
-
-    /* Shift remaining entries */
-    for (uint32_t i = idx; i + 1 < pd->entry_count; i++)
-        pd->entries[i] = pd->entries[i + 1];
-    pd->entry_count--;
-
-    minimafs_refresh_storage_desc(drive);
-    bool ok = minimafs_write_folder_desc(drive, pd);
-    release_folder_desc(pd);
+    if (pd) release_folder_desc(pd);
+    if (storage) free_mem(storage);
     return ok;
 }
 
@@ -1995,133 +2090,91 @@ bool minimafs_delete_file(const char* path) {
  * ================================================================ */
 
 bool minimafs_mkdir(const char* path) {
-    uint8_t drive_num;
-    char local_path[MINIMAFS_MAX_PATH];
-    if (!minimafs_parse_path(path, &drive_num, local_path)) return false;
+    bool ok = false;
+    uint32_t block = 0xFFFFFFFF;
+    char* storage = (char*)alloc_unzeroed(3 * MINIMAFS_MAX_PATH);
+    minimafs_folder_desc_t* pd = acquire_folder_desc();
+    char* parent = storage ? storage + MINIMAFS_MAX_PATH : NULL;
+    char* name = storage ? parent + MINIMAFS_MAX_PATH : NULL;
+    minimafs_drive_t* drive = NULL;
+    minimafs_dir_entry_t e;
+    if (!storage || !pd) goto cleanup;
 
-    minimafs_drive_t* drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) return false;
-
-    if (local_path[0]=='\0' || (local_path[0]=='/'&&local_path[1]=='\0')) return true;
-
-    char parent[MINIMAFS_MAX_PATH];
-    char dirname[MINIMAFS_MAX_FILENAME];
-    const char* last_slash = strrchr(local_path, '/');
-    if (last_slash) {
-        size_t plen = (size_t)(last_slash - local_path);
-        memcpy(parent, local_path, plen);
-        parent[plen] = '\0';
-        strcpy(dirname, last_slash + 1);
-    } else {
-        parent[0] = '\0';
-        strcpy(dirname, local_path);
-    }
-    if (dirname[0] == '\0') return false;
-
-    /* HEAP – was on stack (crash!) */
-    minimafs_folder_desc_t* parent_desc = acquire_folder_desc();
-    if (!parent_desc) return false;
-
-    if (!minimafs_read_folder_desc(drive, parent, parent_desc)) {
-        release_folder_desc(parent_desc); return false;
+    drive = minimafs_split_path(path, storage, parent);
+    if (!drive) {
+        /* The root of a drive is there already. */
+        ok = minimafs_is_dir(path);
+        goto cleanup;
     }
 
-    for (uint32_t i = 0; i < parent_desc->entry_count; i++) {
-        if (strcmp(parent_desc->entries[i].name, dirname) == 0) {
-            bool already_directory =
-                parent_desc->entries[i].type == MINIMAFS_TYPE_DIR;
-            release_folder_desc(parent_desc);
-            return already_directory;
+    MFS_LOCK(g_folder_lock);
+    if (folder_lookup(drive, storage, &e)) {
+        ok = e.type == MINIMAFS_TYPE_DIR;
+    } else if (minimafs_name_ok(name) && folder_lookup(drive, parent, &e) &&
+               e.type == MINIMAFS_TYPE_DIR) {
+        block = block_alloc(drive->drive_number);
+        if (block == 0xFFFFFFFF) {
+            serial_write_str("MinimaFS: No free blocks\n");
+        } else {
+            /* The empty folder first, then the entry that leads to it. */
+            folder_desc_clear(pd);
+            strcpy(pd->path, storage);
+            pd->block_offset = block;
+            if (folder_write(drive, pd) && folder_read(drive, parent, pd) &&
+                pd->entry_count < MINIMAFS_MAX_ROOT_ENTRIES) {
+                minimafs_dir_entry_t* n = &pd->entries[pd->entry_count++];
+                memset(n, 0, sizeof(*n));
+                strcpy(n->name, name);
+                n->type         = MINIMAFS_TYPE_DIR;
+                n->block_offset = block;
+                n->block_count  = 1;
+                ok = folder_write(drive, pd);
+            }
+            if (!ok) {
+                folder_forget(drive->drive_number, block);
+                block_free_run(drive->drive_number, block, 1);
+            }
         }
     }
+    MFS_UNLOCK(g_folder_lock);
+    if (ok && block != 0xFFFFFFFF) minimafs_refresh_storage_desc(drive);
 
-    uint32_t dir_block = block_alloc(drive_num);
-    if (dir_block == 0xFFFFFFFF) {
-        serial_write_str("MinimaFS: No free blocks\n");
-        release_folder_desc(parent_desc); return false;
-    }
-
-    if (parent_desc->entry_count >= MINIMAFS_MAX_ROOT_ENTRIES) {
-        block_free_run(drive_num, dir_block, 1);
-        release_folder_desc(parent_desc); return false;
-    }
-
-    minimafs_dir_entry_t* e = &parent_desc->entries[parent_desc->entry_count++];
-    strcpy(e->name, dirname);
-    e->type         = MINIMAFS_TYPE_DIR;
-    e->block_offset = dir_block;
-    e->block_count  = 1;
-    e->hidden       = false;
-
-    if (!minimafs_write_folder_desc(drive, parent_desc)) {
-        block_free_run(drive_num, dir_block, 1);
-        release_folder_desc(parent_desc); return false;
-    }
-    release_folder_desc(parent_desc);
-
-    /* Write empty folder.desc for the new directory */
-    minimafs_folder_desc_t* new_desc = acquire_folder_desc();
-    if (!new_desc) return false;
-    memset(new_desc, 0, sizeof(*new_desc));
-    strcpy(new_desc->path, local_path);
-    new_desc->block_offset = dir_block;
-    new_desc->entry_count  = 0;
-
-    bool ok = minimafs_write_folder_desc(drive, new_desc);
-    release_folder_desc(new_desc);
-    if (!ok) { block_free_run(drive_num, dir_block, 1); return false; }
-
-    minimafs_refresh_storage_desc(drive);
-    return true;
+    cleanup:
+    if (pd) release_folder_desc(pd);
+    if (storage) free_mem(storage);
+    return ok;
 }
 
 bool minimafs_rmdir(const char* path) {
-    uint8_t drive_num;
-    char local_path[MINIMAFS_MAX_PATH];
-    if (!minimafs_parse_path(path, &drive_num, local_path)) return false;
-
-    minimafs_drive_t* drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) return false;
-    if (local_path[0]=='\0' || (local_path[0]=='/'&&local_path[1]=='\0')) return false;
-
-    /* HEAP – was on stack (crash!) */
-    minimafs_folder_desc_t* target = acquire_folder_desc();
-    if (!target) return false;
-
-    if (!minimafs_read_folder_desc(drive, local_path, target) ||
-        target->entry_count > 0) {
-        release_folder_desc(target); return false;
-    }
-    release_folder_desc(target);
-
-    char dirname[MINIMAFS_MAX_FILENAME];
-    char parent[MINIMAFS_MAX_PATH];
-    minimafs_split_local_path(local_path, parent, dirname);
-
-    /* HEAP – was on stack (crash!) */
+    bool ok = false;
+    char* storage = (char*)alloc_unzeroed(3 * MINIMAFS_MAX_PATH);
     minimafs_folder_desc_t* pd = acquire_folder_desc();
-    if (!pd) return false;
+    char* parent = storage ? storage + MINIMAFS_MAX_PATH : NULL;
+    minimafs_drive_t* drive = storage && pd ? minimafs_split_path(path, storage, parent) : NULL;
 
-    if (!minimafs_read_folder_desc(drive, parent, pd)) { release_folder_desc(pd); return false; }
-
-    uint32_t idx = 0;
-    if (!minimafs_find_entry_in_folder(pd, dirname, &idx) ||
-        pd->entries[idx].type != MINIMAFS_TYPE_DIR) {
-        release_folder_desc(pd); return false;
+    if (drive) {
+        uint32_t idx = 0, block;
+        MFS_LOCK(g_folder_lock);
+        /* An empty folder is one block: folder_write gave the others back. */
+        if (folder_read(drive, storage, pd) && pd->entry_count == 0 && pd->part_count <= 1 &&
+            folder_read(drive, parent, pd) &&
+            minimafs_find_entry_in_folder(pd, parent + MINIMAFS_MAX_PATH, &idx) &&
+            pd->entries[idx].type == MINIMAFS_TYPE_DIR) {
+            block = pd->entries[idx].block_offset;
+            folder_drop(pd, idx);
+            ok = folder_write(drive, pd);
+            if (ok) {
+                folder_forget(drive->drive_number, block);
+                block_free_run(drive->drive_number, block, 1);
+            }
+        }
+        MFS_UNLOCK(g_folder_lock);
+        if (ok) minimafs_refresh_storage_desc(drive);
     }
 
-    uint32_t to_free = pd->entries[idx].block_offset;
-    for (uint32_t i = idx; i + 1 < pd->entry_count; i++)
-        pd->entries[i] = pd->entries[i + 1];
-    pd->entry_count--;
-
-    bool ok = minimafs_write_folder_desc(drive, pd);
-    release_folder_desc(pd);
-    if (!ok) return false;
-
-    if (to_free) block_free_run(drive_num, to_free, 1);
-    minimafs_refresh_storage_desc(drive);
-    return true;
+    if (pd) release_folder_desc(pd);
+    if (storage) free_mem(storage);
+    return ok;
 }
 
 /* ================================================================
@@ -2168,19 +2221,14 @@ bool minimafs_stat(const char* path, minimafs_stat_t* out) {
 
     bool result = false;
 
-    /* HEAP - path buffers are 1KB each. */
-    char* storage = (char*)alloc_unzeroed(3 * MINIMAFS_MAX_PATH);
+    char* storage = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH + 1);
     char* local_path = storage;
-    char* parent = storage ? storage + MINIMAFS_MAX_PATH : NULL;
-    char* name = storage ? storage + 2 * MINIMAFS_MAX_PATH : NULL;
-    minimafs_folder_desc_t* pd = NULL;
     uint8_t* first = NULL;
     bool first_locked = false;
     minimafs_file_metadata_t* meta = NULL;
 
     uint8_t drive_num = 0;
     minimafs_drive_t* drive = NULL;
-    uint32_t idx = 0;
     minimafs_dir_entry_t entry;
     bool header_ok = false;
     uint32_t data_offset = 0;
@@ -2202,16 +2250,7 @@ bool minimafs_stat(const char* path, minimafs_stat_t* out) {
         goto cleanup;
     }
 
-    minimafs_split_local_path(local_path, parent, name);
-    if (name[0] == '\0' || strlen(name) >= MINIMAFS_MAX_ENTRY_NAME) goto cleanup;
-
-    pd = acquire_folder_desc();
-    if (!pd) goto cleanup;
-    if (!minimafs_read_folder_desc(drive, parent, pd)) goto cleanup;
-    if (!minimafs_find_entry_in_folder(pd, name, &idx)) goto cleanup;
-    entry = pd->entries[idx];
-    release_folder_desc(pd);
-    pd = NULL;
+    if (!minimafs_lookup(drive, local_path, &entry)) goto cleanup;
 
     out->hidden = entry.hidden;
 
@@ -2290,7 +2329,6 @@ bool minimafs_stat(const char* path, minimafs_stat_t* out) {
         else
             free_mem(first);
     }
-    if (pd)      release_folder_desc(pd);
     if (meta)    minimafs_release_file_metadata(meta);
     if (storage) free_mem(storage);
     if (!result) memset(out, 0, sizeof(*out));
@@ -2344,6 +2382,7 @@ bool minimafs_rename(const char* from, const char* to) {
     bool src_is_dir = false;
     bool has_dst = false;
     bool same_parent = false;
+    bool locked = false;
     size_t from_len = 0, name_len = 0;
 
     if (!storage) {
@@ -2369,7 +2408,7 @@ bool minimafs_rename(const char* from, const char* to) {
     /* New name must be storable in a folder.desc entry line */
     name_len = strlen(to_name);
     if (name_len == 0 || name_len >= MINIMAFS_MAX_ENTRY_NAME ||
-        strchr(to_name, ',') || strchr(to_name, '\n'))
+        strchr(to_name, '\n'))
         goto cleanup;
     /* "." and ".." are path components, never names (callers that did not
      * normalize the path first would otherwise store them as entries). */
@@ -2381,7 +2420,9 @@ bool minimafs_rename(const char* from, const char* to) {
     /* HEAP - descs must never live on the stack */
     sd = acquire_folder_desc();
     if (!sd) goto cleanup;
-    if (!minimafs_read_folder_desc(drive, from_parent, sd)) goto cleanup;
+    MFS_LOCK(g_folder_lock);
+    locked = true;
+    if (!folder_read(drive, from_parent, sd)) goto cleanup;
     if (!minimafs_find_entry_in_folder(sd, from_name, &src_idx)) goto cleanup;
     src = sd->entries[src_idx];
     src_is_dir = (src.type == MINIMAFS_TYPE_DIR);
@@ -2393,7 +2434,7 @@ bool minimafs_rename(const char* from, const char* to) {
         if (!dd) goto cleanup;
         /* Fails if the destination parent does not exist or is not a
          * directory (folder walks only follow DIR entries). */
-        if (!minimafs_read_folder_desc(drive, to_parent, dd)) goto cleanup;
+        if (!folder_read(drive, to_parent, dd)) goto cleanup;
     }
 
     has_dst = minimafs_find_entry_in_folder(dd, to_name, &dst_idx);
@@ -2410,13 +2451,11 @@ bool minimafs_rename(const char* from, const char* to) {
     if (same_parent) {
         if (has_dst) {
             /* Drop the replaced entry; its blocks are freed after the write */
-            for (uint32_t i = dst_idx; i + 1 < sd->entry_count; i++)
-                sd->entries[i] = sd->entries[i + 1];
-            sd->entry_count--;
+            folder_drop(sd, dst_idx);
             if (dst_idx < src_idx) src_idx--;
         }
         memcpy(sd->entries[src_idx].name, to_name, name_len + 1);
-        if (!minimafs_write_folder_desc(drive, sd)) goto cleanup;
+        if (!folder_write(drive, sd)) goto cleanup;
     } else {
         minimafs_dir_entry_t moved = src;
         memcpy(moved.name, to_name, name_len + 1);
@@ -2433,18 +2472,16 @@ bool minimafs_rename(const char* from, const char* to) {
 
         /* 1. add to the new parent. If this fails (including "folder.desc
          *    too large") nothing was removed anywhere. */
-        if (!minimafs_write_folder_desc(drive, dd)) goto cleanup;
+        if (!folder_write(drive, dd)) goto cleanup;
 
         /* 2. remove from the old parent */
-        for (uint32_t i = src_idx; i + 1 < sd->entry_count; i++)
-            sd->entries[i] = sd->entries[i + 1];
-        sd->entry_count--;
+        folder_drop(sd, src_idx);
 
-        if (!minimafs_write_folder_desc(drive, sd)) {
+        if (!folder_write(drive, sd)) {
             /* Undo step 1 so the entry is not left in both parents */
             if (has_dst) dd->entries[dst_idx] = old_dst;
             else         dd->entry_count--;
-            if (!minimafs_write_folder_desc(drive, dd))
+            if (!folder_write(drive, dd))
                 serial_write_str("MinimaFS: WARNING rename rollback failed, entry present in both folders\n");
             goto cleanup;
         }
@@ -2458,18 +2495,21 @@ bool minimafs_rename(const char* from, const char* to) {
      * cosmetic - see comment above). */
     if (src_is_dir) {
         td = acquire_folder_desc();
-        if (td && minimafs_read_folder_desc(drive, to_local, td)) {
+        if (td && folder_read(drive, to_local, td)) {
             strncpy(td->path, to_local, sizeof(td->path) - 1);
             td->path[sizeof(td->path) - 1] = '\0';
-            if (!minimafs_write_folder_desc(drive, td))
+            if (!folder_write(drive, td))
                 serial_write_str("MinimaFS: rename: could not update directory path\n");
         }
     }
 
+    MFS_UNLOCK(g_folder_lock);
+    locked = false;
     minimafs_refresh_storage_desc(drive);
     result = true;
 
     cleanup:
+    if (locked) MFS_UNLOCK(g_folder_lock);
     if (td) release_folder_desc(td);
     if (dd && dd != sd) release_folder_desc(dd);
     if (sd) release_folder_desc(sd);
@@ -2477,87 +2517,46 @@ bool minimafs_rename(const char* from, const char* to) {
     return result;
 }
 
+/* The drive of `path`, mounted, and the rest of the path. */
+static minimafs_drive_t* minimafs_open_path(const char* path, char* local_path) {
+    uint8_t drive_num;
+    if (!minimafs_parse_path(path, &drive_num, local_path)) return NULL;
+    minimafs_drive_t* drive = get_drive(drive_num);
+    return drive && drive->mounted ? drive : NULL;
+}
+
 uint32_t minimafs_list_dir(const char* path, minimafs_dir_entry_t* entries,
                            uint32_t max_entries) {
-    uint8_t drive_num;
     char local_path[MINIMAFS_MAX_PATH];
-    if (!minimafs_parse_path(path, &drive_num, local_path)) return 0;
+    minimafs_drive_t* drive = minimafs_open_path(path, local_path);
+    if (!drive) return 0;
 
-    minimafs_drive_t* drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) return 0;
-
-    /* Reuse the protected descriptor; this path is called frequently and
-     * must not depend on a contiguous 6KB heap block. */
-    MFS_LOCK(g_read_desc_lock);
-    minimafs_folder_desc_t* desc = &g_read_desc;
-
-    if (!minimafs_read_folder_desc(drive, local_path, desc)) {
-        MFS_UNLOCK(g_read_desc_lock);
-        return 0;
-    }
+    minimafs_folder_desc_t* desc = acquire_folder_desc();
+    if (!desc) return 0;
 
     uint32_t count = 0;
-    for (uint32_t i = 0; i < desc->entry_count && count < max_entries; i++) {
-        if (!desc->entries[i].hidden)
-            entries[count++] = desc->entries[i];
+    if (minimafs_read_folder_desc(drive, local_path, desc)) {
+        for (uint32_t i = 0; i < desc->entry_count && count < max_entries; i++) {
+            if (!desc->entries[i].hidden)
+                entries[count++] = desc->entries[i];
+        }
     }
-
-    MFS_UNLOCK(g_read_desc_lock);
+    release_folder_desc(desc);
     return count;
 }
 
 bool minimafs_exists(const char* path) {
-    uint8_t drive_num;
     char local_path[MINIMAFS_MAX_PATH];
-    if (!minimafs_parse_path(path, &drive_num, local_path)) return false;
-
-    minimafs_drive_t* drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) return false;
-
-    char filename[MINIMAFS_MAX_FILENAME];
-    char parent[MINIMAFS_MAX_PATH];
-    minimafs_split_local_path(local_path, parent, filename);
-    if (filename[0] == '\0') return true;
-
-    MFS_LOCK(g_read_desc_lock);
-    minimafs_folder_desc_t* pd = &g_read_desc;
-
-    if (!minimafs_read_folder_desc(drive, parent, pd)) {
-        MFS_UNLOCK(g_read_desc_lock);
-        return false;
-    }
-    bool found = minimafs_find_entry_in_folder(pd, filename, NULL);
-    MFS_UNLOCK(g_read_desc_lock);
-    return found;
+    minimafs_dir_entry_t entry;
+    minimafs_drive_t* drive = minimafs_open_path(path, local_path);
+    return drive && minimafs_lookup(drive, local_path, &entry);
 }
 
 bool minimafs_is_dir(const char* path) {
-    uint8_t drive_num;
     char local_path[MINIMAFS_MAX_PATH];
-    if (!minimafs_parse_path(path, &drive_num, local_path)) return false;
-
-    minimafs_drive_t* drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) return false;
-
-    if (local_path[0]=='\0' || (local_path[0]=='/'&&local_path[1]=='\0')) return true;
-
-    char filename[MINIMAFS_MAX_FILENAME];
-    char parent[MINIMAFS_MAX_PATH];
-    minimafs_split_local_path(local_path, parent, filename);
-
-    MFS_LOCK(g_read_desc_lock);
-    minimafs_folder_desc_t* pd = &g_read_desc;
-
-    if (!minimafs_read_folder_desc(drive, parent, pd)) {
-        MFS_UNLOCK(g_read_desc_lock);
-        return false;
-    }
-
-    uint32_t idx = 0;
-    bool found = minimafs_find_entry_in_folder(pd, filename, &idx);
-    bool is_dir = found && (pd->entries[idx].type == MINIMAFS_TYPE_DIR);
-    MFS_UNLOCK(g_read_desc_lock);
-    return is_dir;
+    minimafs_dir_entry_t entry;
+    minimafs_drive_t* drive = minimafs_open_path(path, local_path);
+    return drive && minimafs_lookup(drive, local_path, &entry) && entry.type == MINIMAFS_TYPE_DIR;
 }
 
 /* ================================================================
@@ -2642,6 +2641,7 @@ int minimafs_mount(void* device_handle, uint8_t drive_number) {
     if (drive->drive_name[0] == '\0')
         sprintf(drive->drive_name, "%u", drive_number);
 
+    folder_forget_drive(drive_number);
     block_alloc_init(drive_number, drive->storage_desc.total_blocks);
     block_alloc_mark_used(drive_number, 0, 1);
     block_alloc_mark_used(drive_number, drive->storage_desc.root_block, 1);
@@ -2697,6 +2697,7 @@ bool minimafs_format(void* device_handle, uint64_t size,
         return false;
     }
 
+    folder_forget_drive(drive_number);
     block_alloc_init(drive_number, total_blocks);
 
     minimafs_drive_t* drive = get_drive(drive_number);
@@ -2813,31 +2814,8 @@ bool minimafs_set_metadata(const char* path, const minimafs_file_metadata_t* met
         if (drive && drive->mounted) {
             uint8_t dn;
             if (minimafs_parse_path(h->path, &dn, local_path)) {
-                ok = minimafs_write_file_to_disk(drive, local_path, updated,
-                                                 h->data, h->data_size);
-                if (ok) {
-                    char* filename = (char*)alloc_unzeroed(MINIMAFS_MAX_FILENAME);
-                    char* parent   = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
-
-                    if (filename && parent) {
-                        minimafs_split_local_path(local_path, parent, filename);
-
-                        minimafs_folder_desc_t* pd = acquire_folder_desc();
-                        if (pd) {
-                            if (minimafs_read_folder_desc(drive, parent, pd)) {
-                                uint32_t idx = 0;
-                                if (minimafs_find_entry_in_folder(pd, filename, &idx)) {
-                                    pd->entries[idx].hidden = updated->hidden;
-                                    minimafs_write_folder_desc(drive, pd);
-                                }
-                            }
-                            release_folder_desc(pd);
-                        }
-                    }
-
-                    if (filename) free_mem(filename);
-                    if (parent)   free_mem(parent);
-                }
+                ok = minimafs_store_file(drive, local_path, updated,
+                                         h->data, h->data_size, NULL, 0, STORE_EXISTING);
             }
         }
     }
@@ -2874,12 +2852,9 @@ bool minimafs_write_file_segments(const char* path,
     char* filename = path_storage ? local_path + MINIMAFS_MAX_PATH : NULL;
     char* parent = filename ? filename + MINIMAFS_MAX_FILENAME : NULL;
     minimafs_file_metadata_t* metadata = minimafs_acquire_file_metadata();
-    minimafs_folder_desc_t* pd = NULL;
 
     uint8_t drive_num = 0;
     minimafs_drive_t* drive = NULL;
-    uint32_t idx = 0;
-    bool exists = false;
 
     if (!local_path || !filename || !parent || !metadata) {
         serial_write_str("MinimaFS: OOM in write_file_segments\n");
@@ -2893,14 +2868,6 @@ bool minimafs_write_file_segments(const char* path,
 
     minimafs_split_local_path(local_path, parent, filename);
 
-    pd = acquire_folder_desc();
-    if (!pd) goto cleanup;
-
-    if (!minimafs_read_folder_desc(drive, parent, pd)) goto cleanup;
-
-    exists = minimafs_find_entry_in_folder(pd, filename, &idx);
-    if (exists && pd->entries[idx].type == MINIMAFS_TYPE_DIR) goto cleanup;
-
     memset(metadata, 0, sizeof(*metadata));
     strncpy(metadata->filename,      filename, sizeof(metadata->filename)      - 1);
     strncpy(metadata->filetype,      filetype ? filetype : "binary",
@@ -2911,37 +2878,18 @@ bool minimafs_write_file_segments(const char* path,
     minimafs_get_datetime(metadata->created_date, sizeof(metadata->created_date));
     minimafs_get_datetime(metadata->last_changed, sizeof(metadata->last_changed));
 
-    if (exists) {
-        metadata->block_offset = pd->entries[idx].block_offset;
-        metadata->block_count  = pd->entries[idx].block_count;
-        metadata->hidden       = pd->entries[idx].hidden;
+    {
+        minimafs_dir_entry_t existing;
+        if (minimafs_lookup(drive, local_path, &existing)) metadata->hidden = existing.hidden;
     }
+    result = minimafs_store_file(drive, local_path, metadata,
+                                 seg1, seg1_len, seg2, seg2_len, STORE_ANY);
 
-    if (!minimafs_write_file_to_disk_segments(drive, local_path, metadata,
-        seg1, seg1_len, seg2, seg2_len)) {
-        goto cleanup;
-        }
-
-        if (!exists) {
-            if (pd->entry_count >= MINIMAFS_MAX_ROOT_ENTRIES) goto cleanup;
-            idx = pd->entry_count++;
-            memset(&pd->entries[idx], 0, sizeof(minimafs_dir_entry_t));
-            strncpy(pd->entries[idx].name, filename,
-                    sizeof(pd->entries[idx].name) - 1);
-            pd->entries[idx].type = MINIMAFS_TYPE_FILE;
-        }
-        pd->entries[idx].block_offset = metadata->block_offset;
-        pd->entries[idx].block_count  = metadata->block_count;
-        pd->entries[idx].hidden       = metadata->hidden;
-
-        result = minimafs_write_folder_desc(drive, pd);
-
-        cleanup:
-        if (pd)         release_folder_desc(pd);
-        if (metadata)   minimafs_release_file_metadata(metadata);
-        if (path_storage) minimafs_release_path_scratch(path_storage);
-        return result;
-                                  }
+    cleanup:
+    if (metadata)     minimafs_release_file_metadata(metadata);
+    if (path_storage) minimafs_release_path_scratch(path_storage);
+    return result;
+}
 
 /* ================================================================
  * UTILITY
@@ -3074,254 +3022,14 @@ done:
 }
 
 /* ================================================================
- * APPEND FILE  (streaming, heap-safe)
+ * APPEND FILE
  * ================================================================ */
 
-/* Minimal streaming reader for old file data during append */
-typedef struct {
-    minimafs_drive_t* drive;
-    uint32_t file_block;
-    uint32_t file_offset;
-    uint32_t data_len;
-    uint32_t data_pos;
-    uint32_t cached_block;
-    uint8_t* block_buf;
-} minimafs_old_data_reader_t;
-
-static bool odr_init(minimafs_old_data_reader_t* r, minimafs_drive_t* drive,
-                     uint32_t file_block, uint32_t file_offset, uint32_t data_len) {
-    if (!r || !drive) return false;
-    r->drive        = drive;
-    r->file_block   = file_block;
-    r->file_offset  = file_offset;
-    r->data_len     = data_len;
-    r->data_pos     = 0;
-    r->cached_block = 0xFFFFFFFF;
-    r->block_buf    = (uint8_t*)alloc_unzeroed(MINIMAFS_BLOCK_SIZE);
-    return (r->block_buf != NULL);
-}
-
-static void odr_free(minimafs_old_data_reader_t* r) {
-    if (r && r->block_buf) { free_mem(r->block_buf); r->block_buf = NULL; }
-}
-
-static uint32_t odr_read(minimafs_old_data_reader_t* r, uint8_t* dst, uint32_t len) {
-    if (!r || !dst || len == 0 || r->data_pos >= r->data_len) return 0;
-    uint32_t copied = 0;
-    while (len > 0 && r->data_pos < r->data_len) {
-        uint32_t fp      = r->file_offset + r->data_pos;
-        uint32_t bi      = fp / MINIMAFS_BLOCK_SIZE;
-        uint32_t off_blk = fp % MINIMAFS_BLOCK_SIZE;
-
-        if (bi != r->cached_block) {
-            if (!minimafs_read_blocks(r->drive, r->file_block + bi, 1, r->block_buf))
-                return copied;
-            r->cached_block = bi;
-        }
-
-        uint32_t avail = MINIMAFS_BLOCK_SIZE - off_blk;
-        uint32_t left  = r->data_len - r->data_pos;
-        uint32_t cp    = avail < len ? avail : len;
-        if (cp > left) cp = left;
-
-        memcpy(dst, r->block_buf + off_blk, cp);
-        dst          += cp;
-        copied       += cp;
-        len          -= cp;
-        r->data_pos  += cp;
-    }
-    return copied;
-}
-
 bool minimafs_append_file(const char* path, const void* data, uint32_t data_len) {
-    if (!path || !data || data_len == 0) return false;
-
-    bool result = false;
-
-    /* HEAP — local_path/parent (1KB each) plus the metadata struct
-     * (~2.5KB) used to all live on the stack simultaneously here,
-     * well over the 4KB kernel stack before any nested calls. */
-    char* local_path = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
-    char* filename    = (char*)alloc_unzeroed(MINIMAFS_MAX_FILENAME);
-    char* parent      = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
-    minimafs_folder_desc_t* pd = NULL;
-    uint8_t* first = NULL;
-    minimafs_file_metadata_t* meta = NULL;
-    char* header = NULL;
-    uint8_t* block_buf = NULL;
-    bool reader_inited = false;
-    minimafs_old_data_reader_t reader;
-
-    uint8_t drive_num = 0;
-    minimafs_drive_t* drive = NULL;
-    uint32_t idx = 0;
-    minimafs_dir_entry_t entry;
-    uint32_t old_header_size = 0;
-    uint32_t footer_size = 5;
-    uint32_t old_file_len = 0;
-    uint32_t old_data_len = 0;
-    uint32_t new_data_len = 0;
-    uint32_t header_size = 0;
-    uint32_t total_size = 0;
-    uint32_t block_count = 0;
-    uint32_t new_start = 0xFFFFFFFF;
-    const uint8_t footer[5] = {'@','E','N','D','\n'};
-
-    if (!local_path || !filename || !parent) {
-        serial_write_str("MinimaFS: OOM in minimafs_append_file (paths)\n");
-        goto cleanup;
-    }
-
-    if (!minimafs_parse_path(path, &drive_num, local_path)) goto cleanup;
-
-    drive = get_drive(drive_num);
-    if (!drive || !drive->mounted) goto cleanup;
-
-    minimafs_split_local_path(local_path, parent, filename);
-
-    pd = (minimafs_folder_desc_t*)alloc(sizeof(minimafs_folder_desc_t));
-    if (!pd) goto cleanup;
-
-    if (!minimafs_read_folder_desc(drive, parent, pd)) goto cleanup;
-
-    if (!minimafs_find_entry_in_folder(pd, filename, &idx) ||
-        pd->entries[idx].type == MINIMAFS_TYPE_DIR) {
-        goto cleanup;
-        }
-
-        entry = pd->entries[idx];
-
-    first = (uint8_t*)alloc_unzeroed(MINIMAFS_BLOCK_SIZE + 1);
-    if (!first) goto cleanup;
-
-    if (!minimafs_read_blocks(drive, entry.block_offset, 1, first)) goto cleanup;
-    first[MINIMAFS_BLOCK_SIZE] = '\0';
-
-    meta = minimafs_acquire_file_metadata();
-    if (!meta) goto cleanup;
-
-    if (!minimafs_parse_file_header((char*)first, meta)) goto cleanup;
-
-    {
-        const char* marker = strstr((char*)first, "@DATA@\n");
-        if (!marker) goto cleanup;
-        old_header_size = (uint32_t)(marker - (char*)first) + 7;
-    }
-    free_mem(first);
-    first = NULL;
-
-    old_file_len = meta->file_length;
-    if (old_file_len == 0) old_file_len = entry.block_count * MINIMAFS_BLOCK_SIZE;
-    old_data_len = (old_file_len > old_header_size + footer_size) ?
-    old_file_len - old_header_size - footer_size : 0;
-    new_data_len = old_data_len + data_len;
-
-    minimafs_get_datetime(meta->last_changed, sizeof(meta->last_changed));
-    meta->data_length = new_data_len;
-    meta->file_length  = 0;
-
-    for (int i = 0; i < 2; i++) {
-        meta->file_length = header_size + new_data_len + footer_size;
-        char* tmp = minimafs_generate_file_header(meta, &header_size);
-        if (!tmp) goto cleanup;
-        free_mem(tmp);
-    }
-    meta->file_length = header_size + new_data_len + footer_size;
-
-    header = minimafs_generate_file_header(meta, &header_size);
-    if (!header) goto cleanup;
-
-    total_size  = header_size + new_data_len + footer_size;
-    block_count = ((total_size + MINIMAFS_BLOCK_SIZE - 1) / MINIMAFS_BLOCK_SIZE);
-
-    new_start = block_alloc_run(drive->drive_number, block_count);
-    if (new_start == 0xFFFFFFFF) goto cleanup;
-
-    if (!odr_init(&reader, drive, entry.block_offset, old_header_size, old_data_len)) {
-        block_free_run(drive->drive_number, new_start, block_count);
-        new_start = 0xFFFFFFFF;
-        goto cleanup;
-    }
-    reader_inited = true;
-
-    block_buf = (uint8_t*)alloc_unzeroed(MINIMAFS_BLOCK_SIZE);
-    if (!block_buf) {
-        block_free_run(drive->drive_number, new_start, block_count);
-        new_start = 0xFFFFFFFF;
-        goto cleanup;
-    }
-
-    {
-        uint32_t seg = 0, seg_pos = 0, data_pos2 = 0;
-
-        for (uint32_t i = 0; i < block_count; i++) {
-            memset(block_buf, 0, MINIMAFS_BLOCK_SIZE);
-            uint32_t out_pos = 0;
-
-            while (out_pos < MINIMAFS_BLOCK_SIZE && seg < 4) {
-                uint32_t rem = MINIMAFS_BLOCK_SIZE - out_pos;
-
-                if (seg == 0) {
-                    uint32_t avail = header_size - seg_pos;
-                    uint32_t cp = rem < avail ? rem : avail;
-                    memcpy(block_buf + out_pos, header + seg_pos, cp);
-                    seg_pos += cp; out_pos += cp;
-                    if (seg_pos >= header_size) { seg = 1; seg_pos = 0; }
-
-                } else if (seg == 1) {
-                    if (reader.data_pos >= old_data_len) { seg = 2; seg_pos = 0; continue; }
-                    uint32_t avail = old_data_len - reader.data_pos;
-                    uint32_t cp = rem < avail ? rem : avail;
-                    uint32_t got = odr_read(&reader, block_buf + out_pos, cp);
-                    out_pos += got;
-                    if (reader.data_pos >= old_data_len) { seg = 2; seg_pos = 0; }
-
-                } else if (seg == 2) {
-                    if (data_pos2 >= data_len) { seg = 3; seg_pos = 0; continue; }
-                    uint32_t avail = data_len - data_pos2;
-                    uint32_t cp = rem < avail ? rem : avail;
-                    memcpy(block_buf + out_pos, (const uint8_t*)data + data_pos2, cp);
-                    data_pos2 += cp; out_pos += cp;
-                    if (data_pos2 >= data_len) { seg = 3; seg_pos = 0; }
-
-                } else {
-                    uint32_t avail = 5 - seg_pos;
-                    uint32_t cp = rem < avail ? rem : avail;
-                    memcpy(block_buf + out_pos, footer + seg_pos, cp);
-                    seg_pos += cp; out_pos += cp;
-                    if (seg_pos >= 5) seg = 4;
-                }
-            }
-
-            if (!minimafs_write_blocks(drive, new_start + i, 1, block_buf)) {
-                block_free_run(drive->drive_number, new_start, block_count);
-                new_start = 0xFFFFFFFF;
-                goto cleanup;
-            }
-        }
-    }
-
-    if (entry.block_count > 0)
-        block_free_run(drive->drive_number, entry.block_offset, entry.block_count);
-
-    pd->entries[idx].block_offset = new_start;
-    pd->entries[idx].block_count  = block_count;
-
-    if (!minimafs_write_folder_desc(drive, pd)) goto cleanup;
-
-    minimafs_refresh_storage_desc(drive);
-    serial_write_str("MinimaFS: append complete\n");
-    result = true;
-
-    cleanup:
-    if (block_buf)      free_mem(block_buf);
-    if (reader_inited)  odr_free(&reader);
-    if (header)         free_mem(header);
-    if (meta)           minimafs_release_file_metadata(meta);
-    if (first)          free_mem(first);
-    if (pd)             free_mem(pd);
-    if (parent)         free_mem(parent);
-    if (filename)       free_mem(filename);
-    if (local_path)     free_mem(local_path);
-    return result;
+    if (!path || !data || data_len == 0 || !minimafs_exists(path)) return false;
+    minimafs_file_handle_t* h = minimafs_open(path, false);
+    if (!h) return false;
+    minimafs_seek(h, minimafs_size(h));
+    bool written = minimafs_write(h, data, data_len) == data_len;
+    return minimafs_close(h) && written;
 }

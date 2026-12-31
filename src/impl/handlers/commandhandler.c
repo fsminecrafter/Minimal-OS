@@ -215,14 +215,28 @@ static bool command_build_association_line(const char* assoc_cmd, const char* or
     return needed > 0 && (size_t)needed < out_size;
 }
 
-static bool command_resolve_program(const char* name, char* path, size_t path_size) {
-    if (!name || !*name || strchr(name, '/') || strchr(name, ':') || strchr(name, '.')) {
-        return false;
-    }
+// A program without ".run": what a compiler here makes ("gcc -o hello ...").
+static bool command_is_elf(const char* path) {
+    if (!minimafs_exists(path) || minimafs_is_dir(path)) return false;
+    minimafs_file_handle_t* file = minimafs_open(path, true);
+    if (!file) return false;
+    char magic[4];
+    bool elf = minimafs_read(file, magic, 4) == 4 && memcmp(magic, "\x7F" "ELF", 4) == 0;
+    minimafs_close(file);
+    return elf;
+}
 
-    if (snprintf(path, path_size, "0:/programs/%s.run", name) >= (int)path_size) {
-        return false;
-    }
+// The program a typed word stands for: one in 0:/programs (without ".run"),
+// one in 0:/gcc/bin (gcc, g++, ld, ...), or a path to a compiled program
+// ("./hello", "0:/work/a.out").
+static bool command_resolve_program(const char* name, char* path, size_t path_size) {
+    if (!name || !*name) return false;
+    if (strchr(name, '/') || strchr(name, ':'))
+        return path_size >= MINIMAFS_MAX_PATH && fs_resolve_path(name, path) && command_is_elf(path);
+    if (snprintf(path, path_size, "0:/gcc/bin/%s", name) < (int)path_size && command_is_elf(path))
+        return true;
+    if (strchr(name, '.')) return false;
+    if (snprintf(path, path_size, "0:/programs/%s.run", name) >= (int)path_size) return false;
     return minimafs_exists(path) && !minimafs_is_dir(path);
 }
 

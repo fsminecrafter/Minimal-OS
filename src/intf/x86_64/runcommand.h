@@ -52,6 +52,7 @@ typedef struct {
     const char* cwd;              // working directory (copied); NULL = terminal's
     stdio_sink_t* out_sink;       // output sinks; the references move to the
     stdio_sink_t* err_sink;       // program, and are dropped if launching fails
+    stdio_sink_t* in_sink;        // the same for its standard input
     uint64_t parent_pid;          // 0 = the calling process
     bool wait_record;             // its parent may SYS_WAIT for it
     bool terminal_foreground;     // the terminal treats it as the program it runs

@@ -26,7 +26,9 @@
 #define MINIMAFS_MAX_ENTRY_NAME     64          // Max name in dir entry (keep struct small)
 #define MINIMAFS_MAX_PATH           1024        // Max path length
 #define MINIMAFS_MAX_DRIVES         99          // 0: through 99:
-#define MINIMAFS_MAX_ROOT_ENTRIES   64          // Max entries per folder
+#define MINIMAFS_MAX_ROOT_ENTRIES   1024        // Max entries per folder
+#define MINIMAFS_FOLDER_MAX_PARTS   48          // Blocks a full folder's description can need
+#define MINIMAFS_STORAGE_ENTRIES    64          // Entry slots in the storage descriptor
 #define MINIMAFS_MAGIC              0x4D494E46  // "MINF"
 // Block numbers are 32-bit and 0xFFFFFFFF means "no block", so a volume
 // holds at most 0xFFFFFFFE blocks of 4 KiB: just under 16 TiB.
@@ -89,9 +91,13 @@ typedef struct {
 // DIRECTORY DESCRIPTOR
 // ===========================================
 
+// About 80 KiB: never on a stack. On disk a folder is one block of text, or a
+// chain of them ("NEXT:<block>") when its entries need more room.
 typedef struct {
     char path[MINIMAFS_MAX_PATH];
-    uint32_t block_offset;
+    uint32_t block_offset;                      // The first block; stays the same for good
+    uint32_t part_count;                        // Blocks in `parts` (0 counts as 1)
+    uint32_t parts[MINIMAFS_FOLDER_MAX_PARTS];  // parts[0] == block_offset
     uint32_t entry_count;
     minimafs_dir_entry_t entries[MINIMAFS_MAX_ROOT_ENTRIES]; // inline array
 } minimafs_folder_desc_t;
@@ -119,7 +125,7 @@ typedef struct {
     uint32_t root_block;                        // Root folder.desc block
     
     uint32_t root_entries;                      // Number of root entries
-    minimafs_dir_entry_t entries[MINIMAFS_MAX_ROOT_ENTRIES];
+    minimafs_dir_entry_t entries[MINIMAFS_STORAGE_ENTRIES];
     char filesystem_label[64];                  // Volume label
     
     char created_date[32];                      // Creation date
@@ -139,9 +145,6 @@ typedef struct {
     
     void* device_handle;                        // Device driver handle
     uint64_t device_offset;                     // Offset on physical device
-    
-    // Cached data
-    minimafs_folder_desc_t root_folder;         // Root directory cache
 } minimafs_drive_t;
 
 // ===========================================
@@ -158,6 +161,7 @@ typedef struct {
     uint8_t* data;                              // File data (in memory)
     uint8_t inline_data[512];                   // Small-file storage without heap fragmentation
     uint32_t data_size;                         // Size of data
+    uint32_t data_capacity;                     // Room in `data`
     uint32_t position;                          // Current read/write position
     
     bool modified;                              // Has file been modified?
@@ -168,8 +172,9 @@ typedef struct {
     uint32_t file_block_offset;                 // Where the file's blocks start on disk
     uint32_t file_block_count;                  // Number of blocks for this file
     uint32_t data_offset_in_blocks;             // Byte offset of data section from block start
-    uint8_t* stream_cache;                      // Cached block buffer (1 block = 4KB)
-    uint32_t cached_block_index;                // Which block is in stream_cache (-1 = invalid)
+    uint8_t* stream_cache;                      // MINIMAFS_STREAM_BLOCKS blocks of the file
+    uint32_t cached_block_index;                // The first block in stream_cache
+    uint32_t cached_blocks;                     // How many are in it
 } minimafs_file_handle_t;
 
 // ===========================================
@@ -220,10 +225,11 @@ bool minimafs_unmount(uint8_t drive_number);
 minimafs_file_handle_t* minimafs_open(const char* path, bool read_only);
 
 /**
- * Close a file
+ * Close a file, and store what was written to it
  * @param handle File handle
+ * @return false when it could not be stored
  */
-void minimafs_close(minimafs_file_handle_t* handle);
+bool minimafs_close(minimafs_file_handle_t* handle);
 
 /**
  * Read from file
@@ -242,6 +248,12 @@ uint32_t minimafs_read(minimafs_file_handle_t* handle, void* buffer, uint32_t si
  * @return Number of bytes written
  */
 uint32_t minimafs_write(minimafs_file_handle_t* handle, const void* buffer, uint32_t size);
+
+/**
+ * Set the length of a file opened for writing: shorter drops the end, longer
+ * adds zeros. On disk once the file is closed, like everything written.
+ */
+bool minimafs_truncate(minimafs_file_handle_t* handle, uint32_t size);
 
 /**
  * Seek to position in file

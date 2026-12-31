@@ -311,6 +311,11 @@ make run-mosdesk-fe TESTMAP=lite
 
 `./build.sh` is a menu for all of these choices.
 
+Every ISO brings `gcc` and `g++`, which run on Minimal-OS itself. The first build
+makes them from source, once: 15 to 40 minutes. `TOOLS=0` leaves them out, and
+`SDK=1` adds the SDK with `msdk`, which makes windowed apps. See
+[The compiler on the ISO](docs/build-targets.md#the-compiler-on-the-iso).
+
 This uses the same cross-compiler and `sata256.img` prerequisites above. The
 desktop files and mosWM startup service are installed when `format` is run in
 Minimal-OS; formatting erases the selected disk, so back up an existing disk

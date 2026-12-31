@@ -59,6 +59,23 @@ second: twelve open and unused apps took about 90 % of a processor core in QEMU
 before, and take under 3 % now. Settings > Display has a drop-down list of
 resolutions.
 
+## Done: a compiler on Minimal-OS
+
+`gcc` and `g++` 15.1 run on the OS with the whole C and C++ standard library
+([build-targets.md](build-targets.md#the-compiler-on-the-iso)). They are on every
+ISO, and the SDK is an option in `build.sh`. `msdk new myapp` and `msdk --run myapp`
+make and start a windowed app without a PC. Programs can read what you type in
+Terminal, and Ctrl+C also ends the helpers a program started. Folders hold up to
+1024 entries instead of 64, and a busy program on the first processor core no
+longer loses up to a third of its time to the idle loop. What is still open:
+
+| Item | Why | Size | Done when |
+| --- | --- | --- | --- |
+| Code as a real editor | Errors, colours and "Build and run" belong in one window | L | A program is written, built and corrected without Terminal |
+| `make`, or incremental builds in `msdk` | Each build compiles every file | M | Changing one of ten files compiles one |
+| `.slib` libraries on the OS | They can only be built on a PC | M | `msdk --slib` works on the OS |
+| A ready-made compiler to download | The first build of an ISO takes 15 to 40 minutes longer | S | `build.sh` downloads it and checks it |
+
 ## 1. Minimal-OS core
 
 | When | Item | Why | Where | Size | Done when |
@@ -72,7 +89,6 @@ resolutions.
 | Next | FAT32 through normal file calls (OS-8) | The driver exists, programs can't use it | `src/impl/filesystem` | M | Files opens a FAT32 partition |
 | Next | Owners and permissions for files | Any program may read or change any user's files | filesystem, `mos_open`, login | L | One user can't open another's home |
 | Next | More network cards: Intel e1000, virtio-net | Only RTL8139 and RTL8168 work | `src/modules/Network` | M each | DHCP and `wget` work on each in QEMU |
-| Later | mlibc and a native compiler (S1 to S4) | Porting software, and building Minimal-OS programs on Minimal-OS | SDK | L | `hello.c` compiles and runs on the OS |
 | Later | Address space randomisation | Makes attacks on programs and the kernel harder | loader, linker script | M | Two runs of a program have different addresses |
 | Later | IPv6, Wi-Fi, suspend | Expected of a daily system; each is a project of its own | - | L each | - |
 

@@ -136,12 +136,27 @@ def lzss_compress(data: bytes) -> bytes:
     return bytes(out)
 
 
-def collect_entries(source: Path):
+def collect_entries(source: Path, added=()):
+    """What is below `source`, and each of the `added` (name, path) pairs: a
+    file or a whole folder that goes into the package under that name."""
     entries = []
     for path in sorted(source.rglob("*")):
         rel = path.relative_to(source).as_posix()
         entries.append((rel, path.is_dir(), path))
+    for name, path in added:
+        if not path.exists():
+            raise ValueError(f"not found: {path}")
+        entries.append((name, path.is_dir(), path))
+        for inner in sorted(path.rglob("*")) if path.is_dir() else ():
+            entries.append((f"{name}/{inner.relative_to(path).as_posix()}", inner.is_dir(), inner))
     return entries
+
+
+def parse_added(text: str):
+    name, separator, path = text.partition("=")
+    if not separator or not name or not path:
+        raise argparse.ArgumentTypeError("use NAME=PATH")
+    return name, Path(path)
 
 
 def _write_progress(current: int, total: int, name: str, interactive: bool):
@@ -219,11 +234,11 @@ def _output_identity(output: Path):
 
 
 def build(source: Path, output: Path, store: bool, verbose: bool = False,
-          jobs: int = 1, cache_dir=None, force: bool = False):
+          jobs: int = 1, cache_dir=None, force: bool = False, added=()):
     if not source.is_dir():
         raise ValueError(f"source is not a directory: {source}")
 
-    entries = collect_entries(source)
+    entries = collect_entries(source, added)
     raws = {}
     digests = {}
     manifest = hashlib.sha256()
@@ -346,6 +361,9 @@ def main():
     parser = argparse.ArgumentParser(description="Build a MinimalOS .mpkg package")
     parser.add_argument("source", type=Path, help="directory to package")
     parser.add_argument("output", type=Path, help="output .mpkg file")
+    parser.add_argument("--add", type=parse_added, action="append", default=[],
+                        metavar="NAME=PATH",
+                        help="also package this file or folder, under this name")
     parser.add_argument("--store", action="store_true",
                         help="store files as-is instead of LZSS-compressing them")
     parser.add_argument("--verbose", action="store_true",
@@ -363,7 +381,7 @@ def main():
         build(args.source, args.output, args.store, args.verbose,
               jobs=max(1, args.jobs),
               cache_dir=None if args.no_cache else default_cache_dir(),
-              force=args.force)
+              force=args.force, added=args.add)
     except (OSError, ValueError) as error:
         print(f"mkpkg: {error}", file=sys.stderr)
         return 1

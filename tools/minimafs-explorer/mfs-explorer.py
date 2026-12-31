@@ -172,9 +172,12 @@ def parse_folder_entry_line(line):
     if not body:
         return None
 
-    name_part, _, rest = body.partition(",")
-    name = name_part.strip()
-    if not name:
+    # A name may have commas in it: the last ",DIR," or ",FILE," ends it.
+    cut = max(body.rfind(",DIR,BLOCK:"), body.rfind(",FILE,BLOCK:"))
+    if cut < 0:
+        cut = body.find(",")
+    name, rest = (body[:cut], body[cut + 1:]) if cut >= 0 else (body, "")
+    if not name.strip():
         return None
 
     entry = {
@@ -211,8 +214,11 @@ def parse_folder_desc(block_text):
     ENTRY:etc,DIR,BLOCK:3,COUNT:1,HIDDEN:0
     ENTRY:hello.txt,FILE,BLOCK:8,COUNT:1,HIDDEN:0
     @END
+
+    A large folder is a chain of such blocks: "NEXT:<block>" names the next
+    one, and "PART:<n>" numbers them from the second on.
     """
-    result = {"path": "", "entries": []}
+    result = {"path": "", "entries": [], "part": 0, "next": 0}
     for raw in block_text.splitlines():
         line = raw.strip()
         if not line:
@@ -221,6 +227,10 @@ def parse_folder_desc(block_text):
             result["path"] = line[len("FOLDER:"):].strip()
         elif line.startswith("ENTRIES:"):
             result["entry_count"] = safe_int(line[len("ENTRIES:"):], 0)
+        elif line.startswith("PART:"):
+            result["part"] = safe_int(line[len("PART:"):], 0)
+        elif line.startswith("NEXT:"):
+            result["next"] = safe_int(line[len("NEXT:"):], 0)
         elif line.startswith("ENTRY:"):
             parsed = parse_folder_entry_line(line)
             if parsed:
@@ -591,7 +601,8 @@ class App:
                     display_name = folder_path.strip("/") or "Root"
                     folder_nodes[folder_path] = self.tree.insert(parent_node, "end", text=display_name)
 
-                self.folder_blocks[folder_path] = i
+                if not folder["part"]:
+                    self.folder_blocks[folder_path] = i
 
                 folder_node = folder_nodes[folder_path]
 
@@ -742,6 +753,9 @@ class App:
         if block is None:
             return None, None
         descriptor = parse_folder_desc(read_block(self.file, block).decode(errors="ignore"))
+        if descriptor["next"]:
+            raise ValueError(f"{path} is a large folder (several blocks). "
+                             "This tool can show it but not change it; use Minimal-OS for that.")
         descriptor["path"] = path
         descriptor["block"] = block
         return descriptor, block
@@ -893,8 +907,15 @@ class App:
         source_path = self.normalize_path(source_entry.get("PATH", name))
         if source_parent == target_path or target_path == source_path or target_path.startswith(source_path + "/"):
             return
-        source_desc, _ = self.folder_descriptor(source_parent)
-        target_desc, _ = self.folder_descriptor(target_path)
+        try:
+            source_desc, _ = self.folder_descriptor(source_parent)
+            target_desc, _ = self.folder_descriptor(target_path)
+            for path in list(self.folder_blocks):     # a moved folder's own folders are rewritten too
+                if path == source_path or path.startswith(source_path + "/"):
+                    self.folder_descriptor(path)
+        except ValueError as exc:
+            messagebox.showerror("Move", str(exc))
+            return
         if not source_desc or not target_desc:
             messagebox.showerror("Move", "Could not read the source or destination directory")
             return
@@ -1230,7 +1251,11 @@ class App:
                 block = self.current_block
 
                 parent_path = self.normalize_path(entry.get("PARENTFOLDER", "/"))
-                descriptor, _ = self.folder_descriptor(parent_path)
+                try:
+                    descriptor, _ = self.folder_descriptor(parent_path)
+                except ValueError as exc:
+                    messagebox.showerror("Delete", str(exc))
+                    return
                 if descriptor is not None:
                     removed = next(
                         (child for child in descriptor["entries"]
@@ -1241,9 +1266,13 @@ class App:
                         messagebox.showerror("Delete", f"'{name}' was not found in {parent_path}")
                         return
                     if removed.get("type", "FILE").upper() == "DIR":
-                        child_descriptor, _ = self.folder_descriptor(
-                            self.normalize_path(parent_path + "/" + name)
-                        )
+                        try:
+                            child_descriptor, _ = self.folder_descriptor(
+                                self.normalize_path(parent_path + "/" + name)
+                            )
+                        except ValueError as exc:
+                            messagebox.showerror("Delete", str(exc))
+                            return
                         if child_descriptor and child_descriptor.get("entries"):
                             messagebox.showwarning("Delete", "The directory is not empty")
                             return

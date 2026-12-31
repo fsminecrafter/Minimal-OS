@@ -21,6 +21,7 @@ NASM, Python 3, GRUB utilities, and xorriso.
 | `make mosdesk-fe` | Build the MOSdesk ISO with the Farcade editor and the game player |
 | `make mosdesk-fe TESTMAP=lite` | The same with a test map: the engine's example world (Are Valley, 4 x 4 km, about 65 MB) in `0:/projects`. `TESTMAP=full` is the 8 x 8 km one (about 460 MB). See [Test map](#test-map) |
 | `make all` | Build the MOSdesk ISO with everything: Doom and the Farcade editor (`make mosdesk-fe DOOM=1`) |
+| `make toolchain` | Build the C and C++ compiler that goes on the ISO, or find it in the cache. See [The compiler on the ISO](#the-compiler-on-the-iso) |
 | `make packages` | Build Deliver install packages in `build/dlrpackages`: `MOSdesk.mpkg`, `Doom.mpkg`, `Farcade.mpkg`, each with its folder and `.pkg` manifest. Copy them into `0:/var/dlrd/packages` and `dlr serve` offers them (`dlr install Doom`). `DLR_PACKAGES_DIR=` puts them elsewhere |
 | `make netboot` | Serve the built ISO for PXE boot on the LAN; requires elevated network setup |
 | `make run-installed` | Boot `INSTALL_DISK` as a BIOS-installed system |
@@ -38,6 +39,29 @@ is detailed in [Testing](testing.md).
 apps, the test map (MOSdesk > Test map: none, lite or full) and the kernel
 modules. It shows the `make` command it will run; `./build.sh --dry-run` only
 prints it.
+
+## The compiler on the ISO
+
+Every ISO has `gcc` and `g++` for Minimal-OS on it, which setup puts in `0:/gcc`.
+[Compiling on Minimal-OS](https://github.com/fsminecrafter/Minimal-OS-SDK/blob/main/docs/compiler.md)
+says how to use them.
+
+| Setting | What it does |
+| --- | --- |
+| `TOOLS=1` | The default: the compiler is on the ISO |
+| `TOOLS=0` | Leaves it out: a smaller ISO, and nothing to build first |
+| `SDK=1` | Adds the SDK in `0:/sdk` (headers, guides, examples) and `msdk` |
+| `TOOLS_ADD="work/a.c=/path/a.c"` | Puts files or folders of your own on the drive |
+| `TOOLCHAIN_CACHE=` | Where the finished compiler is kept: `~/.cache/minimal-os/toolchain` |
+
+The first build makes the compiler from source with the SDK's
+`toolchain/build.sh`. It downloads about 130 MB and takes 15 to 40 minutes. Later
+builds take it from the cache. It is only built again when the files in that
+folder change.
+
+On the ISO it is one compressed file that GRUB loads into memory, like the kernel.
+It adds 57 MB to the ISO and 157 MB to the drive, and while the ISO starts it needs
+about that much memory: give a virtual machine 1 GB or more. `TOOLS=0` needs neither.
 
 ## Test map
 

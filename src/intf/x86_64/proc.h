@@ -166,6 +166,7 @@ typedef struct process {
     // Owner only: where stdout and stderr go (spawn.c); NULL = terminal.
     struct stdio_sink* out_sink;
     struct stdio_sink* err_sink;
+    struct stdio_sink* in_sink;     // what stdin reads from; NULL = nothing
     // envp for the entry point (RDX), next to user_argc/user_argv.
     char** user_envp;
     // Started by a program through SYS_SPAWN/SYS_EXEC: its parent may

@@ -1033,7 +1033,7 @@ static uint64_t sys_task_end(uint64_t pid) {
     serial_write_str("[TASK] ending ");
     serial_write_str(proc->name);
     serial_write_str("\n");
-    kill(proc);
+    proc_end_family(proc);
     return SYS_SUCCESS;
 }
 
@@ -1712,6 +1712,10 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
             regs->rax = proc_spawn_read(regs->rdi, (void*)regs->rsi, regs->rdx);
             break;
 
+        case SYS_STDIN:
+            regs->rax = proc_stdin(regs->rdi, regs->rsi, regs->rdx, regs->r10);
+            break;
+
         case SYS_WAIT:
             regs->rax = proc_wait_child(regs->rdi, regs->rsi, (syscall_wait_t*)regs->rdx);
             return;
@@ -1834,8 +1838,7 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
                 regs->rax = SYS_ERR_INVAL;
                 break;
             }
-            minimafs_close(handle);
-            regs->rax = SYS_SUCCESS;
+            regs->rax = minimafs_close(handle) ? SYS_SUCCESS : SYS_ERR_GENERIC;
             break;
         }
 
@@ -1903,6 +1906,15 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
                 serial_write_dec((uint32_t)regs->rax);
                 serial_write_str("\n");
             }
+            break;
+        }
+
+        case SYS_FTRUNCATE: {
+            minimafs_file_handle_t* handle =
+                (minimafs_file_handle_t*)regs->rdi;
+            regs->rax = (handle && regs->rsi <= UINT32_MAX &&
+                         minimafs_truncate(handle, (uint32_t)regs->rsi))
+                ? SYS_SUCCESS : SYS_ERR_INVAL;
             break;
         }
 

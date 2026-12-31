@@ -426,6 +426,23 @@ static void storage_install_games(uint8_t drive_number, storage_progress_fn prog
     }
 }
 
+// The compiler and what else the ISO brings for developers: the "mostools"
+// boot module, unpacked at the root of the drive (N:/gcc, N:/sdk). Optional,
+// like the games.
+static void storage_install_tools(uint8_t drive_number, storage_progress_fn progress) {
+    memlayout_module_t m;
+    if (!kernel_multiboot_info ||
+        !memlayout_find_module(kernel_multiboot_info, "mostools", &m)) return;
+    if (m.end <= m.start || m.end - m.start > 0xFFFFFFFFull) return;
+    char dir[16];
+    snprintf(dir, sizeof(dir), "%u:/", (unsigned)drive_number);
+    setup_say(progress, 94, "Installing the compiler");
+    if (!format_install_package((const uint8_t*)(uintptr_t)m.start,
+                                (uint32_t)(m.end - m.start), dir)) {
+        serial_write_str("setup: the compiler could not be installed\n");
+    }
+}
+
 bool storage_populate_system(uint8_t drive_number, storage_progress_fn progress) {
     minimafs_drive_t* drive = get_drive(drive_number);
     if (!drive || !drive->mounted) return false;
@@ -477,6 +494,7 @@ bool storage_populate_system(uint8_t drive_number, storage_progress_fn progress)
     }
     storage_install_firmware(drive_number, progress);
     storage_install_games(drive_number, progress);
+    storage_install_tools(drive_number, progress);
     storage_write_repos(drive_number);
     storage_setup_choose(NULL, NULL);       // the next format gets the defaults
     minimafs_refresh_storage_desc(drive);

@@ -67,11 +67,14 @@ ISO, and the SDK is an option in `build.sh`. `msdk new myapp` and `msdk --run my
 make and start a windowed app without a PC. Programs can read what you type in
 Terminal, and Ctrl+C also ends the helpers a program started. Folders hold up to
 1024 entries instead of 64, and a busy program on the first processor core no
-longer loses up to a third of its time to the idle loop. What is still open:
+longer loses up to a third of its time to the idle loop.
+
+Code is the editor for it: F5 builds and runs, errors are shown in the text and as
+a list, and it has New project, search in all files and go to definition. A program
+is written, built and corrected without Terminal. What is still open:
 
 | Item | Why | Size | Done when |
 | --- | --- | --- | --- |
-| Code as a real editor | Errors, colours and "Build and run" belong in one window | L | A program is written, built and corrected without Terminal |
 | `make`, or incremental builds in `msdk` | Each build compiles every file | M | Changing one of ten files compiles one |
 | `.slib` libraries on the OS | They can only be built on a PC | M | `msdk --slib` works on the OS |
 | A ready-made compiler to download | The first build of an ISO takes 15 to 40 minutes longer | S | `build.sh` downloads it and checks it |
@@ -131,7 +134,7 @@ export work. The gaps, checked against the engine's source:
 | --- | --- | --- | --- |
 | **Photos** | PNG and JPEG (Mxplorer already decodes them: share `image_decode.c`) | Slideshow, full screen | Crop, rotate, save |
 | **Video** | Full screen, volume | Speed, resume where you stopped | Subtitles |
-| **Code** | Search in all files, UTF-8 (drawn as `?` today), build output in a panel | Split view, go to definition | Debugger |
+| **Code** | UTF-8 (drawn as `?` today) | Split view, rename in all files | Debugger |
 | **Tasks** | Details for one process: its threads, start time, path | History graphs per process | Limits per process |
 | **Edit** | UTF-8 (drawn as `?` today) | Files over 256 KB | Recover unsaved text after a crash |
 | **Paint** | Shapes, text, any colour | Select and move, picture size | Layers |

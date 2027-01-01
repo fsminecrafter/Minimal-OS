@@ -47,7 +47,8 @@ Two libraries of ours stand in for Linux's:
 
 `JAVA=1` puts both on the drive. Nothing has to be set up: a program that is linked with
 GLFW and OpenGL gets them, and so does a game that brings its own GLFW, because the system
-gives the loader ours instead. Without mosWM, a program draws on the whole screen.
+gives the loader ours instead. Windows need the desktop: without mosWM a program runs, but
+nothing of it is on the screen.
 
 A Java program with [LWJGL 3](https://www.lwjgl.org) runs as it is:
 

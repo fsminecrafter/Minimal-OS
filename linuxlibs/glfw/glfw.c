@@ -271,7 +271,11 @@ static void set_size(GLFWwindow* w, int width, int height) {
 
 static void set_bounds(GLFWwindow* w, int x, int y, int width, int height) {
     syscall_window_request_t r = { .x = (uint32_t)(x < 0 ? 0 : x), .y = (uint32_t)(y < 0 ? 0 : y), .width = (uint32_t)width, .height = (uint32_t)height };
-    if (window_call(&r, SYS_WINDOW_SET_BOUNDS, w->id) != SYS_SUCCESS) { fail(GLFW_PLATFORM_ERROR, "The window cannot be %d x %d", width, height); return; }
+    // GLFW_RESIZABLE is about the user; the system applies its flag to the program too.
+    if (!w->resizable) window_flags(w, 0, SYSCALL_WINDOW_RESIZABLE);
+    bool ok = window_call(&r, SYS_WINDOW_SET_BOUNDS, w->id) == SYS_SUCCESS;
+    if (!w->resizable) window_flags(w, SYSCALL_WINDOW_RESIZABLE, 0);
+    if (!ok) { fail(GLFW_PLATFORM_ERROR, "The window cannot be %d x %d", width, height); return; }
     w->x = (int)r.x;
     w->y = (int)r.y;
     set_size(w, width, height);

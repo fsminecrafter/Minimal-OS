@@ -66,6 +66,14 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    // The user cannot change this one's size; the program can.
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    GLFWwindow* fixed = glfwCreateWindow(320, 240, "fixed", NULL, NULL);
+    int fixed_w = 0, fixed_h = 0;
+    if (fixed) { glfwSetWindowSize(fixed, 400, 300); glfwGetWindowSize(fixed, &fixed_w, &fixed_h); }
+    if (fixed_w != 400 || fixed_h != 300 || glfwGetWindowAttrib(fixed, GLFW_RESIZABLE)) { printf("GLCUBE FAIL: the window of a fixed size is %d x %d\n", fixed_w, fixed_h); return 1; }
+    glfwDestroyWindow(fixed);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
     window = glfwCreateWindow(640, 480, "glcube", NULL, NULL);
     if (!window) return 1;
     glfwSetKeyCallback(window, on_key); glfwSetCharCallback(window, on_char); glfwSetMouseButtonCallback(window, on_button); glfwSetCursorPosCallback(window, on_cursor);

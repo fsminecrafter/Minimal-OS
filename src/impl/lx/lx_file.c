@@ -323,7 +323,7 @@ void lx_path_to_linux(const char* kpath, char* out) {
     int d = drive_prefix(kpath, &rest);
     if (d < 0) snprintf(out, LX_PATH, "%s", kpath);
     else if (d == 0) snprintf(out, LX_PATH, "%s", *rest ? rest : "/");
-    else snprintf(out, LX_PATH, "/mnt/%d%s", d, rest);
+    else snprintf(out, LX_PATH, "/mnt/%d%s", d, strcmp(rest, "/") == 0 ? "" : rest);
 }
 
 // The working directory as the program knows it: what is under 0:/linux is at

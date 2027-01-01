@@ -376,8 +376,8 @@ void command_list(void) {
 // PROCESS-BASED COMMAND EXECUTION
 // ===========================================
 
-#define COMMAND_PROC_INPUT_BUF 256
-#define COMMAND_PROC_MAX_ARGS  32
+#define COMMAND_PROC_INPUT_BUF 1024
+#define COMMAND_PROC_MAX_ARGS  128
 
 typedef struct {
     char input_copy[COMMAND_PROC_INPUT_BUF];
@@ -411,6 +411,8 @@ static void command_proc_entry(void) {
 }
 
 uint64_t command_execute_async(const char* input) {
+    // One per level, and not on the stack: only one command is started at a time.
+    static char lines[COMMAND_ASSOC_MAX_DEPTH][COMMAND_PROC_INPUT_BUF];
     if (!input) return 0;
 
     if (g_command_proc_pid != 0) {
@@ -438,9 +440,9 @@ uint64_t command_execute_async(const char* input) {
         if (command_resolve_program(g_launch_ctx.argv[0], program_path,
                                      sizeof(program_path)) &&
             g_assoc_depth < COMMAND_ASSOC_MAX_DEPTH) {
-            char rewritten[COMMAND_ASSOC_REWRITE_BUF];
+            char* rewritten = lines[g_assoc_depth];
             if (command_build_program_line(program_path, input, rewritten,
-                                           sizeof(rewritten))) {
+                                           COMMAND_PROC_INPUT_BUF)) {
                 g_assoc_depth++;
                 uint64_t pid = command_execute_async(rewritten);
                 g_assoc_depth--;
@@ -456,8 +458,8 @@ uint64_t command_execute_async(const char* input) {
         // itself is untouched.
         const char* assoc_cmd = command_resolve_file_association(g_launch_ctx.argv[0]);
         if (assoc_cmd && g_assoc_depth < COMMAND_ASSOC_MAX_DEPTH) {
-            char rewritten[COMMAND_ASSOC_REWRITE_BUF];
-            if (command_build_association_line(assoc_cmd, input, rewritten, sizeof(rewritten))) {
+            char* rewritten = lines[g_assoc_depth];
+            if (command_build_association_line(assoc_cmd, input, rewritten, COMMAND_PROC_INPUT_BUF)) {
                 g_assoc_depth++;
                 uint64_t pid = command_execute_async(rewritten);
                 g_assoc_depth--;

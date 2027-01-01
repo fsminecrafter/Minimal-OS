@@ -142,6 +142,8 @@ Without KVM, QEMU sometimes breaks Java: Java replaces instructions while other 
 run them, which is fine on a real processor, but QEMU reads an instruction byte by byte and can
 get half of each. `ci-linux` then runs the Java test again and says so. The sign of it in
 Java's report is that the address of the fault fits such a mix of the bytes at `pc`.
+Real Linux crashes as often there: starting Java with a 69 MB program archive failed in 2 of 19 runs
+on Ubuntu's kernel 6.8 and in 2 of 8 on Minimal-OS (QEMU 8.2.2, 4 processors).
 
 ```bash
 bash tests/host/gl/run.sh

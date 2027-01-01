@@ -20,6 +20,8 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const int files = argc > 1 ? atoi(argv[1]) : 12000, mb = argc > 2 ? atoi(argv[2]) : 64;
+    char at_top[64] = "";
+    CHECK(chdir("/mnt/1") == 0 && getcwd(at_top, sizeof(at_top)) && !strcmp(at_top, "/mnt/1"));     // no "/" at the end
     CHECK(chdir("/mnt/1/media/maps/Some Town, KY") == 0);
 
     double t = now();

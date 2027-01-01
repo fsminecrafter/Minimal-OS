@@ -454,6 +454,22 @@ static void system_info(void) {
 
 static void* ends_it(void* a) { (void)a; nap(20); printf("LXTEST PASS\n"); fflush(stdout); exit(7); }
 
+/* ============================================================== direction */
+
+// A program may run with the direction flag set (a copy that goes backwards).
+// Interrupts arrive meanwhile; the kernel must not copy backwards because of
+// it, and the flag must still be set afterwards.
+static void direction(void) {
+    int lost = 0;
+    for (uint64_t end = now_ms() + 300; now_ms() < end;) {
+        uint64_t flags;
+        __asm__ volatile("std; mov $2000000, %%ecx; 1: dec %%ecx; jnz 1b; lea -128(%%rsp), %%rsp;"
+                         "pushfq; pop %0; lea 128(%%rsp), %%rsp; cld" : "=r"(flags) :: "rcx", "cc", "memory");
+        if (!(flags & 0x400)) lost++;
+    }
+    CHECK(lost == 0);
+}
+
 int main(int argc, char** argv) {
     snprintf(g_dir, sizeof(g_dir), "%s", argc > 1 ? argv[1] : "/tmp");
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -462,6 +478,7 @@ int main(int argc, char** argv) {
     threads();
     signals();
     waiting();
+    direction();
     system_info();
     printf("lxtest: %d checks, %d failed\n", checks, failures);
     if (failures) { printf("LXTEST FAIL\n"); return 1; }

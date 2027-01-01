@@ -128,6 +128,7 @@ mosgl_context_t* mosgl_create(uint32_t window, int w, int h, mosgl_context_t* sh
     for (int i = 0; i < UNITS; i++) c->tex[i] = &c->tex0;
     gl_texture_defaults(&c->back, 0, GL_TEXTURE_2D);
     gl_texture_defaults(&c->back_depth, 0, GL_TEXTURE_2D);
+    gl_texture_defaults(&c->front, 0, GL_TEXTURE_2D);
     c->draw_fb = c->read_fb = &c->fb0;
     c->fb0.draw[0] = c->fb0.read = GL_BACK;
     c->on.dither = c->on.multisample = true;
@@ -191,6 +192,7 @@ void mosgl_destroy(mosgl_context_t* c) {
     drop_shared(c);
     gl_surface_drop(c, &c->back);
     gl_surface_drop(c, &c->back_depth);
+    gl_surface_drop(c, &c->front);
     if (c->blit) gl_program_free(c, c->blit);
     gl_fixed_free(c);
     gl_trash(c, c->stream.gpu);
@@ -213,13 +215,24 @@ void mosgl_make_current(mosgl_context_t* c) {
 }
 mosgl_context_t* mosgl_current(void) { return gl_current; }
 void mosgl_resize(mosgl_context_t* c, int w, int h) { if (c) back_buffer(c, w, h); }
+void mosgl_show_size(mosgl_context_t* c, int w, int h) {
+    if (!c || (w == c->show_w && h == c->show_h)) return;
+    c->show_w = w;
+    c->show_h = h;
+    if (!w) gl_surface_drop(c, &c->front);
+}
 void mosgl_swap_interval(mosgl_context_t* c, int n) { if (c) c->swap_interval = n; }
 
 void mosgl_swap(mosgl_context_t* c) {
     if (!c) return;
+    texture_t* image = &c->back;
+    if (c->window && c->show_w > 0 && c->show_h > 0 && (c->show_w != c->back.w || c->show_h != c->back.h)) {
+        image = gl_enlarged_back(c, c->show_w, c->show_h);
+        if (!image) image = &c->back;
+    }
     gl_submit(c);
     if (!c->window) return;
-    syscall_gpu_request_t r = { .op = SYS_GPU_PRESENT, .handle = c->back.surface, .window_id = c->window, .flags = c->swap_interval ? FGPU_PRESENT_PACED : 0 };
+    syscall_gpu_request_t r = { .op = SYS_GPU_PRESENT, .handle = image->surface, .window_id = c->window, .flags = c->swap_interval ? FGPU_PRESENT_PACED : 0 };
     uint64_t e = gl_gpu(&r);
     if (e) gl_note("showing the image failed: %lld", (long long)e);
 }

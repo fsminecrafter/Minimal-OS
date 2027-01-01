@@ -63,7 +63,7 @@ java -cp "/game/*" Main
 | 2D textures, mipmaps, drawing into textures, depth textures | Cube, 3D and array textures; drawing into several textures at once |
 | Blending, depth, stencil and alpha tests, scissor | Multisampling (asking for it is allowed, edges stay as they are) |
 | Instancing, points, lines | Line and polygon stipple |
-| Several windows, full screen in the desktop's size, mouse lock | Game controllers, cursor pictures, window icons, Vulkan |
+| Several windows, full screen (a smaller size than the desktop's is enlarged to fit), mouse lock | Game controllers, cursor pictures, window icons, Vulkan |
 
 The processor draws everything for now, also on a PC with an NVIDIA card. It uses all its
 cores, and with AVX2 eight pixels at a time, so 2D games and simple 3D are fine and large

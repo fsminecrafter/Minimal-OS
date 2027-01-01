@@ -1,5 +1,5 @@
 // A Linux program with a window: GLFW and OpenGL, as games use them.
-//   glcube              a turning cube. Arrows turn it, F is full screen, M takes the mouse, Esc ends
+//   glcube              a turning cube. Arrows turn it, F is full screen, G the same with 640 x 480 enlarged, M takes the mouse, Esc ends
 //   glcube -n FRAMES    that many frames as fast as it can, then checks the picture and ends
 //   glcube -e           prints every event
 // gcc -O2 glcube.c -o glcube -I linuxlibs/glfw -I linuxlibs/gl libglfw.so.3 libGL.so.1 -lm
@@ -25,7 +25,12 @@ static void on_key(GLFWwindow* w, int key, int code, int action, int mods) {
     if (key == GLFW_KEY_UP) turn_x -= 0.1f;
     if (key == GLFW_KEY_DOWN) turn_x += 0.1f;
     if (key == GLFW_KEY_M && action == GLFW_PRESS) glfwSetInputMode(w, GLFW_CURSOR, glfwGetInputMode(w, GLFW_CURSOR) == GLFW_CURSOR_DISABLED ? GLFW_CURSOR_NORMAL : GLFW_CURSOR_DISABLED);
-    if (key == GLFW_KEY_F && action == GLFW_PRESS) glfwSetWindowMonitor(w, glfwGetWindowMonitor(w) ? NULL : glfwGetPrimaryMonitor(), 100, 100, 640, 480, GLFW_DONT_CARE);
+    if (key == GLFW_KEY_G && action == GLFW_PRESS) glfwSetWindowMonitor(w, glfwGetWindowMonitor(w) ? NULL : glfwGetPrimaryMonitor(), 100, 100, 640, 480, GLFW_DONT_CARE);
+    if (key == GLFW_KEY_F && action == GLFW_PRESS) {
+        const GLFWvidmode* d = glfwGetVideoMode(glfwGetPrimaryMonitor());
+        int full = glfwGetWindowMonitor(w) != NULL;
+        glfwSetWindowMonitor(w, full ? NULL : glfwGetPrimaryMonitor(), 100, 100, full ? 640 : d->width, full ? 480 : d->height, GLFW_DONT_CARE);
+    }
 }
 static void on_char(GLFWwindow* w, unsigned c) { (void)w; if (events) printf("char %u\n", c); }
 static void on_button(GLFWwindow* w, int b, int action, int mods) { double x, y; glfwGetCursorPos(w, &x, &y); if (events) printf("button %d action %d mods %d at %.0f %.0f\n", b, action, mods, x, y); }
@@ -72,6 +77,18 @@ int main(int argc, char** argv) {
     int fixed_w = 0, fixed_h = 0;
     if (fixed) { glfwSetWindowSize(fixed, 400, 300); glfwGetWindowSize(fixed, &fixed_w, &fixed_h); }
     if (fixed_w != 400 || fixed_h != 300 || glfwGetWindowAttrib(fixed, GLFW_RESIZABLE)) { printf("GLCUBE FAIL: the window of a fixed size is %d x %d\n", fixed_w, fixed_h); return 1; }
+    // Full screen in a size of its own: the program draws that size, the window shows it enlarged.
+    fixed_w = fixed_h = 0;
+    glfwSetWindowMonitor(fixed, glfwGetPrimaryMonitor(), 0, 0, 320, 200, GLFW_DONT_CARE);
+    glfwGetFramebufferSize(fixed, &fixed_w, &fixed_h);
+    glfwMakeContextCurrent(fixed);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 10, 10);
+    for (int i = 0; i < 3; i++) { glClearColor(1, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); glfwSwapBuffers(fixed); glfwPollEvents(); }
+    unsigned char red[4] = { 0 }, none[4] = { 9 };
+    glReadPixels(9, 9, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, none);
+    if (fixed_w != 320 || fixed_h != 200 || red[0] != 255 || none[0] || glGetError() || glfwGetError(NULL)) { printf("GLCUBE FAIL: full screen draws %d x %d, %d %d\n", fixed_w, fixed_h, red[0], none[0]); return 1; }
     glfwDestroyWindow(fixed);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
     window = glfwCreateWindow(640, 480, "glcube", NULL, NULL);

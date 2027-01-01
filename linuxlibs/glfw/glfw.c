@@ -36,14 +36,16 @@ struct GLFWwindow {
     bool used;
     uint32_t id;
     char title[256];
-    int width, height, x, y;
+    int width, height, x, y;                // the size the program draws
+    int real_w, real_h;                     // the window's; another one only in full screen with a size of its own (own_size)
+    bool own_size;
     int min_w, min_h, max_w, max_h;
     int before[4];                          // size and place before full screen
     bool should_close, focused, iconified, maximized, visible, resizable, decorated, floating, focus_on_show, auto_iconify, hovered, pass_through;
     GLFWmonitor* monitor;
     void* user;
     mosgl_context_t* gl;
-    int gl_width, gl_height;                // the back buffer's size (the context's thread)
+    int gl_width, gl_height, gl_real_w, gl_real_h;                // the back buffer's size (the context's thread)
     int major, minor, profile, forward, debug, api, robustness;
     int cursor_mode, sticky_keys, sticky_buttons, lock_mods, raw;
     double mouse_x, mouse_y;
@@ -253,6 +255,8 @@ static void send_title(GLFWwindow* w) {
 static void fit_back_buffer(GLFWwindow* w) {
     if (!w->gl || current != w) return;
     int width = __atomic_load_n(&w->width, __ATOMIC_ACQUIRE), height = __atomic_load_n(&w->height, __ATOMIC_ACQUIRE);
+    int real_w = w->own_size ? w->real_w : 0, real_h = w->own_size ? w->real_h : 0;
+    if (real_w != w->gl_real_w || real_h != w->gl_real_h) mosgl_show_size(w->gl, w->gl_real_w = real_w, w->gl_real_h = real_h);
     if (width == w->gl_width && height == w->gl_height) return;
     w->gl_width = width;
     w->gl_height = height;
@@ -267,6 +271,26 @@ static void set_size(GLFWwindow* w, int width, int height) {
     if (w->on_fb_size) w->on_fb_size(w, width, height);
     if (w->on_size) w->on_size(w, width, height);
     if (w->on_refresh) w->on_refresh(w);
+}
+
+// Full screen in a smaller size than the desktop's: the display keeps its mode, the picture is enlarged.
+static void full_screen_size(GLFWwindow* w, int width, int height) {
+    const GLFWvidmode* d = &w->monitor->mode;
+    w->real_w = d->width;
+    w->real_h = d->height;
+    w->own_size = width > 0 && height > 0 && width <= d->width && height <= d->height && (width < d->width || height < d->height);
+    if (w->own_size) set_size(w, width, height); else set_size(w, d->width, d->height);
+    fit_back_buffer(w);
+}
+// From a place in the window to the same place in the picture.
+static void to_picture(const GLFWwindow* w, double* x, double* y) {
+    if (!w->own_size) return;
+    double sx = (double)w->real_w / w->width, sy = (double)w->real_h / w->height, s = sx < sy ? sx : sy;
+    *x = (int)((*x - (w->real_w - w->width * s) / 2) / s);
+    *y = (int)((*y - (w->real_h - w->height * s) / 2) / s);
+    // On the black bars: the nearest edge.
+    *x = *x < 0 ? 0 : *x > w->width - 1 ? w->width - 1 : *x;
+    *y = *y < 0 ? 0 : *y > w->height - 1 ? w->height - 1 : *y;
 }
 
 static void set_bounds(GLFWwindow* w, int x, int y, int width, int height) {
@@ -306,6 +330,7 @@ GLFWwindow* glfwCreateWindow(int width, int height, const char* title, GLFWmonit
     if (w->y < 0) w->y = 0;
     w->before[2] = w->x;
     w->before[3] = w->y;
+    int own_w = width, own_h = height;
     if (monitor) { w->x = m->x; w->y = m->y; width = m->mode.width; height = m->mode.height; w->monitor = monitor; }
     syscall_window_request_t r = { .x = (uint32_t)w->x, .y = (uint32_t)w->y, .width = (uint32_t)width, .height = (uint32_t)height,
         .flags = (w->visible ? SYSCALL_WINDOW_VISIBLE : 0) | (w->resizable ? SYSCALL_WINDOW_RESIZABLE : 0) | (monitor ? SYSCALL_WINDOW_FULLSCREEN : hint.maximized ? SYSCALL_WINDOW_MAXIMIZED : 0) };
@@ -321,6 +346,7 @@ GLFWwindow* glfwCreateWindow(int width, int height, const char* title, GLFWmonit
         if (!w->gl) { syscall_window_request_t c = { 0 }; window_call(&c, SYS_WINDOW_CLOSE, w->id); fail(GLFW_VERSION_UNAVAILABLE, "OpenGL could not be started"); return NULL; }
     }
     w->used = true;
+    if (monitor) full_screen_size(w, own_w, own_h);
     return w;
 }
 void glfwDestroyWindow(GLFWwindow* w) {
@@ -366,7 +392,7 @@ void glfwSetWindowSize(GLFWwindow* w, int width, int height) {
     if (width <= 0 || height <= 0) return;
     w->before[0] = width;
     w->before[1] = height;
-    if (w->monitor) return;                 // full screen is the desktop's size
+    if (w->monitor) { full_screen_size(w, width, height); return; }
     if (w->maximized) glfwRestoreWindow(w);
     int x, y;
     glfwGetWindowPos(w, &x, &y);
@@ -392,10 +418,12 @@ void glfwSetWindowMonitor(GLFWwindow* w, GLFWmonitor* m, int x, int y, int width
         if (!w->monitor) { w->before[0] = w->width; w->before[1] = w->height; glfwGetWindowPos(w, &w->before[2], &w->before[3]); }
         w->monitor = m;
         window_flags(w, STATES, SYSCALL_WINDOW_FULLSCREEN);
-        return;                             // its size comes as an event
+        full_screen_size(w, width, height);
+        return;
     }
     bool was = w->monitor != NULL;
     w->monitor = NULL;
+    w->own_size = false;
     if (was) window_flags(w, STATES, 0);
     if (width > 0 && height > 0) set_bounds(w, x, y, width, height);
 }
@@ -545,7 +573,10 @@ static void release_all(GLFWwindow* w) {
 static void handle(GLFWwindow* w, const syscall_window_event_t* e) {
     int mods = glfw_mods(e->mods);
     switch (e->type) {
-        case SYSCALL_WINDOW_EVENT_RESIZED: set_size(w, e->width, e->height); break;
+        case SYSCALL_WINDOW_EVENT_RESIZED:
+            if (w->own_size) { w->real_w = e->width; w->real_h = e->height; fit_back_buffer(w); }
+            else set_size(w, e->width, e->height);
+            break;
         case SYSCALL_WINDOW_EVENT_CLOSE_REQUEST: w->should_close = true; if (w->on_close) w->on_close(w); break;
         case SYSCALL_WINDOW_EVENT_MINIMIZED: if (!w->iconified) { w->iconified = true; if (w->on_iconify) w->on_iconify(w, 1); } break;
         case SYSCALL_WINDOW_EVENT_MAXIMIZED:
@@ -560,7 +591,11 @@ static void handle(GLFWwindow* w, const syscall_window_event_t* e) {
         case SYSCALL_WINDOW_EVENT_FOCUS_LOST: if (w->focused) { w->focused = false; release_all(w); if (w->on_focus) w->on_focus(w, 0); } break;
         case SYSCALL_WINDOW_EVENT_KEY: key_event(w, e->key, e->buttons != 0, SYSCALL_WINDOW_KEY_IS_REPEAT(e), e->mods); break;
         case SYSCALL_WINDOW_EVENT_MOUSE:
-            if (w->cursor_mode != GLFW_CURSOR_DISABLED) cursor_event(w, e->x, e->y);
+            if (w->cursor_mode != GLFW_CURSOR_DISABLED) {
+                double x = e->x, y = e->y;
+                to_picture(w, &x, &y);
+                cursor_event(w, x, y);
+            }
             if (w->used) button_events(w, e->buttons, mods);
             break;
         case SYSCALL_WINDOW_EVENT_MOUSE_RELATIVE:

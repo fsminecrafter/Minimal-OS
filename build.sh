@@ -32,6 +32,8 @@
 #   Compiler    gcc and g++ that run on Minimal-OS, in 0:/gcc (make TOOLS=1, the
 #               default). Built from source once, then kept in ~/.cache.
 #   SDK         the Minimal-OS-SDK in 0:/sdk, with msdk to build .run apps (SDK=1).
+#   Java        OpenJDK 25 in 0:/java, and what Linux programs need, in 0:/linux
+#               (make JAVA=1). Downloaded once, then kept in ~/.cache.
 #   CPU, Audio, ...
 #               source files under src/modules/<Name>/, written to config.mk
 #               (the same file config.sh edits; dependencies come from config.sh).
@@ -220,7 +222,7 @@ config_text() {
 }
 
 # ---------------------------------------------------------------- menu state
-declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 [tools]=1 [sdk]=0 )
+declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 [tools]=1 [sdk]=0 [java]=0 )
 TEST_MAP=none               # none, lite or full: the Farcade example world on the ISO
 GPU_IDX=-1                  # chosen row of GPU_DB, -1 = none
 SCREEN=main
@@ -269,6 +271,8 @@ build_items() {
             "Compile programs on Minimal-OS itself. The first build makes it from source: 15 to 40 minutes." "${SEL[tools]}"
         add_item check sdk "Minimal-OS-SDK" "(headers, guides, msdk)" \
             "For apps with windows, written on Minimal-OS: 0:/sdk, and msdk, which builds .run apps." "${SEL[sdk]}"
+        add_item check java "Java 25" "(java, javac)" \
+            "Run and compile Java on Minimal-OS. Adds about 200 MB; the first build downloads 146 MB." "${SEL[java]}"
         for cat in "${categories[@]}"; do
             read -r on total <<< "$(count_enabled "$cat")"
             if (( total == 0 )); then note="(no modules yet)"; else note="($on/$total on)"; fi
@@ -393,6 +397,7 @@ compute_plan() {
     fi
     MAKE_ARGS+=("TOOLS=${SEL[tools]}")
     (( SEL[sdk] )) && MAKE_ARGS+=("SDK=1")
+    (( SEL[java] )) && MAKE_ARGS+=("JAVA=1")
     return 0
 }
 
@@ -667,6 +672,7 @@ activate() {   # activate <key: SPACE|ENTER>
                 sdk)
                     SEL[sdk]=$(( ! SEL[sdk] ))
                     if (( SEL[sdk] && ! SEL[tools] )); then SEL[tools]=1; MSG="The compiler turned on too: the SDK needs it."; fi ;;
+                java) SEL[java]=$(( ! SEL[java] )) ;;
                 file:*) toggle_module "${id#file:}" ;;
             esac ;;
     esac
@@ -746,6 +752,7 @@ check_tools() {
     fi
     local need=(make nasm python3 xorriso grub-mkrescue git)
     (( SEL[tools] )) && need+=(gcc g++ m4 curl xz)      # to build the compiler that goes on the ISO
+    (( SEL[java] )) && need+=(curl xz ar)               # to download and unpack Java
     for tool in "${need[@]}"; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
@@ -799,6 +806,7 @@ do_build() {
     local onoff=(no yes)
     say "  C and C++ compiler   ${onoff[SEL[tools]]}"
     say "  Minimal-OS-SDK       ${onoff[SEL[sdk]]}"
+    say "  Java 25              ${onoff[SEL[java]]}"
     local cat on total
     for cat in "${categories[@]}"; do
         read -r on total <<< "$(count_enabled "$cat")"

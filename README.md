@@ -232,6 +232,7 @@ Last synced 2026 - 11-05, 09:00
 
 ##### V 0.4.54
 
+- [X] Java, and command line programs made for Linux
 - [ ] Farcade Engine
 - [ ] Better Video and image viewer
 - [ ] Better Code, Taskmanager UI
@@ -318,6 +319,8 @@ Every ISO brings `gcc` and `g++`, which run on Minimal-OS itself. The first buil
 makes them from source, once: 15 to 40 minutes. `TOOLS=0` leaves them out, and
 `SDK=1` adds the SDK with `msdk`, which makes windowed apps. See
 [The compiler on the ISO](docs/build-targets.md#the-compiler-on-the-iso).
+`JAVA=1` adds Java 25 (`java`, `javac`). It is the official Java for Linux, which runs
+unchanged: see [Linux programs and Java](docs/linux-programs.md).
 
 This uses the same cross-compiler and `sata256.img` prerequisites above. The
 desktop files and mosWM startup service are installed when `format` is run in

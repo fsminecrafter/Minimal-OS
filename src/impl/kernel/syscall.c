@@ -154,6 +154,10 @@ static uint64_t sys_write_impl(int fd, const char* buf, uint64_t len) {
     return len;
 }
 
+uint64_t syscall_write_stdio(int fd, const char* buf, uint64_t len) {
+    return sys_write_impl(fd, buf, len);
+}
+
 static uint64_t sys_graphics_impl(const syscall_graphics_request_t* user_request) {
     // One kernel copy: the nested pointers below are checked and used from
     // it, not re-read from the program's memory.
@@ -1687,7 +1691,8 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
                 case SYS_VM_MAP: {
                     syscall_vm_map_t req;
                     if (!syscall_user_copy_in(&req, (const void*)regs->rsi, sizeof(req)) ||
-                        req.size < sizeof(req)) {
+                        req.size < sizeof(req) ||
+                        (req.flags & UVM_MAP_REPLACE)) {        // for Linux programs (lx_mem.c)
                         regs->rax = SYS_ERR_INVAL;
                         return;
                     }

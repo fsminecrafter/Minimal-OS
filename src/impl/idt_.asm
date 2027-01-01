@@ -2,6 +2,7 @@ BITS 64
 
 %include "simd_save.inc"
 
+extern lx_irq_return
 extern idt_handler_keyboard
 extern idt_handler_pit
 extern idt_handler_doublefault
@@ -26,43 +27,53 @@ idt_load:
 global %1_wrapped
 
 %1_wrapped:
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rbp
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
+    ; In the order of syscall_regs_t (syscall.h).
     push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
 
     ; Save the interrupted code's x87/SSE/AVX state (C code here may use
     ; SSE); the area is 64-byte aligned, so the ABI's 16 holds too.
     SIMD_SAVE
     call %1
+    ; Back to a program: a Linux one may have a signal waiting, or may have
+    ; to end (src/impl/lx).
+    test byte [rbp + 15*8 + 8], 3
+    jz %%kernel
+    mov rdi, rbp                ; syscall_regs_t*
+    lea rsi, [rbp + 15*8]       ; RIP, CS, RFLAGS, RSP, SS
+    mov rdx, rsp                ; the saved SIMD state
+    call lx_irq_return
+%%kernel:
     SIMD_RESTORE
 
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rbp
-    pop rdx
-    pop rcx
-    pop rbx
     pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
 
     iretq
 %endmacro

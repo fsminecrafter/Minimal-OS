@@ -336,12 +336,18 @@ gpu-remove:
 #             toolchain/build.sh makes it from source, once: 15 to 40 minutes.
 #             After that it comes from TOOLCHAIN_CACHE. TOOLS=0 leaves it out.
 #   SDK=1     the SDK as well, 0:/sdk, with msdk, which builds .run apps.
+#   JAVA=1    Java 25 (java, javac, jar), 0:/java, and what Linux programs
+#             need, 0:/linux. tools/java/build.sh downloads it once, 146 MB.
 # TOOLS_ADD puts more on the drive: TOOLS_ADD="work/a.c=path/to/a.c".
 TOOLS ?= 1
 SDK ?= 0
+JAVA ?= 0
 TOOLS_ADD ?=
+JAVA_CACHE ?= $(HOME)/.cache/minimal-os/java
 TOOLCHAIN_CACHE ?= $(HOME)/.cache/minimal-os/toolchain
-tools_on = $(filter 1,$(TOOLS) $(SDK))
+gcc_on = $(filter 1,$(TOOLS) $(SDK))
+tools_on = $(filter 1,$(TOOLS) $(SDK) $(JAVA))
+tools_names = $(if $(gcc_on),compiler) $(if $(filter 1,$(SDK)),SDK) $(if $(filter 1,$(JAVA)),Java)
 tools_mpkg := build/tools/mostools.mpkg
 msdk_program := build/tools/msdk
 sdk_parts := include docs examples crt0.c slibcrt.c link.ld slib.ld README.md LICENSE
@@ -355,16 +361,22 @@ toolchain:
 
 tools-payload:
 	@if [ -z "$(tools_on)" ]; then exit 0; fi; set -e; \
-	root=$$(Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"); \
+	root=; java=; \
+	if [ -n "$(gcc_on)" ]; then root=$$(Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"); fi; \
+	if [ "$(JAVA)" = 1 ]; then \
+		java=$$(tools/java/build.sh "$(JAVA_CACHE)"); \
+		if [ -z "$$root" ]; then root=$$java; java=; fi; \
+	fi; \
 	mkdir -p $(dir $(tools_mpkg)); \
 	if [ "$(SDK)" = 1 ]; then \
 		"$$root/../cross/bin/x86_64-minimalos-linux-musl-gcc" --sysroot="$$root/../sysroot" -O2 -s -Wall -o $(msdk_program) Minimal-OS-SDK/programs/msdk/msdk.c; \
 	fi; \
-	$(MKPKG) "$$root" $(tools_mpkg) --store $(addprefix --add ,$(if $(filter 1,$(SDK)),$(sdk_add)) $(TOOLS_ADD)); \
+	$(MKPKG) "$$root" $(tools_mpkg) --store $(addprefix --add ,$(if $(filter 1,$(SDK)),$(sdk_add)) $(TOOLS_ADD)) \
+		$${java:+--add java=$$java/java --add linux=$$java/linux}; \
 	if ! [ $(tools_mpkg).gz -nt $(tools_mpkg) ]; then \
 		gzip -9 -n -c $(tools_mpkg) > $(tools_mpkg).part; mv $(tools_mpkg).part $(tools_mpkg).gz; \
 	fi; \
-	echo "tools: the compiler$(if $(filter 1,$(SDK)), and the SDK) on the ISO as boot/mostools.mpkg.gz"
+	echo "tools: $(strip $(tools_names)) on the ISO as boot/mostools.mpkg.gz"
 
 .PHONY: build-x86_64
 build-x86_64: minimaSSL-slib $(source_object_files) $(audio_object_files)
@@ -824,6 +836,11 @@ ci-test:
 .PHONY: ci-os0
 ci-os0:
 	bash tools/debug/ci_os0.sh
+
+# Linux programs (docs/linux-programs.md); CI_LINUX=--java tests Java too.
+.PHONY: ci-linux
+ci-linux:
+	python3 tools/debug/ci_linux.py $(CI_LINUX)
 
 .PHONY: test-host
 test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests build/tests/host/fgsl_tests \

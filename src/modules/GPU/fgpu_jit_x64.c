@@ -57,9 +57,14 @@ static uint8_t* mem_alloc_exec(uint32_t bytes, uint32_t* mapped) {
     // The kernel heap is inside the low identity map, which is writable
     // and executable today. TODO(W^X): allocate whole pages from the page
     // pool, map them RW, copy, then remap RX once the VMM can do that.
-    uint8_t* m = (uint8_t*)kmalloc_aligned(bytes, 64);
-    *mapped = bytes;
-    return m;
+    //
+    // Pages of its own: proc_map_user_heap_range() makes the pages around
+    // memory that a program allocates (64 bytes more on both sides)
+    // non-executable. So: a page in front, and 64 bytes behind the last one.
+    uint32_t size = (bytes + 4095u) & ~4095u;
+    uint8_t* m = (uint8_t*)kmalloc_aligned(4096u + size + 64u, 4096);
+    *mapped = size;
+    return m ? m + 4096 : NULL;
 #endif
 }
 
@@ -77,7 +82,7 @@ static void mem_free_exec(uint8_t* m, uint32_t mapped) {
     munmap(m, mapped);
 #else
     (void)mapped;
-    kfree_aligned(m);
+    if (m) kfree_aligned(m - 4096);
 #endif
 }
 

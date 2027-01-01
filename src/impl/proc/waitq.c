@@ -78,7 +78,7 @@ waitq_result_t waitq_wait(const void* space, uint64_t key,
 
     waitq_result_t result;
     for (;;) {
-        if (w.woken) { result = WAITQ_WOKEN; break; }
+        if (w.woken) { result = w.woken == 2 ? WAITQ_POKED : WAITQ_WOKEN; break; }
         if (deadline_ms && time_get_uptime_ms() >= deadline_ms) {
             waitq_unlink_locked(b, &w);
             result = WAITQ_TIMEOUT;
@@ -138,6 +138,24 @@ uint32_t waitq_wake(const void* space, uint64_t key, uint32_t max) {
     }
     spinlock_release(&b->lock, flags);
     return woken;
+}
+
+bool waitq_poke(process_t* proc, const void* space, uint64_t key) {
+    waitq_bucket_t* b = waitq_bucket(space, key);
+    bool found = false;
+    uint64_t flags = spinlock_acquire(&b->lock);
+    for (waitq_waiter_t** link = &b->head; *link; link = &(*link)->next) {
+        waitq_waiter_t* w = *link;
+        if (w->proc != proc || w->space != space || w->key != key) continue;
+        *link = w->next;
+        w->next = NULL;
+        __atomic_store_n(&w->woken, 2u, __ATOMIC_SEQ_CST);
+        scheduler_wake(proc);
+        found = true;
+        break;
+    }
+    spinlock_release(&b->lock, flags);
+    return found;
 }
 
 void waitq_forget(process_t* proc) {

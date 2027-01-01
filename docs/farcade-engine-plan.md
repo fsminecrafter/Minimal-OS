@@ -120,11 +120,7 @@ Dependencies are in brackets. OS and engine lanes run in parallel.
 These are small and unblock other work. Each is one task.
 - [ ] **H1** Merge the SDK branch `farcade-engine/shader-storage-buffers-584f118` into Minimal-OS-SDK `main`, then re-pin Minimal-OS and Farcade-Engine to the merged commit.
 - [ ] **H2** Refresh `external/fgpu` in Farcade-Engine from the current kernel (after H1) and rerun the host and QEMU golden checks.
-- [ ] **H3** Find the OS-3 crash:
-  - (a) repeat os0test's `smp_priority` join check in a loop at `-smp 1` and `-smp 2` until it reproduces;
-  - (b) capture the state at the jump to address 3 (empty kernel stack);
-  - (c) fix it;
-  - (d) rerun the loop many times with no crash.
+- [x] **H3** Find the OS-3 crash. Done 2027-01-01. A new thread starts with `popfq; jmp [regs[7]]` in `context_switch.asm`. A timer interrupt between the two that switched away saved a new `regs[7]` over the start address, and the thread later went on at address 0. The address is now put on the stack first. It took about 100 thread starts to hit on 1 CPU; 20,000 pass now.
 - [ ] **H4** Run mosWM compositing from shared frames on a desktop in QEMU, then move the MOSdesk pin in Minimal-OS from 19ee8b0 to a tested commit.
 - [x] **H5** Dev loop: add `-cpu max` (TCG) or `-cpu host` (KVM) and a `run-engine` target (`-smp 8 -m 8G`) to the Makefile. Done 2026-11-17: `make run` uses `-accel kvm -cpu host` when `/dev/kvm` is usable, else `-cpu max`; `QEMU_CPU=`, `QEMU_ACCEL=`, `QEMU_SMP=` and `QEMU_MEM=` override; `make run-engine` is `QEMU_SMP=8 QEMU_MEM=8G run`.
 - [ ] **H6** Decide the licence for the runtime files (`farcadegl.h`, `fglsl.h`, `crt0.c`): MIT, or GPL plus a linking exception. Needed before release.
@@ -259,7 +255,7 @@ Needs OS-8 and OS-9.
   - an audit of the shared state (`docs/boot-and-kernel.md`, Processes And Threads).
 
   Thread entry points outside the image were already allowed in OS-1. Tested at `-smp 1/2/4/8` in TCG only; real SMP hardware (including TSC and APIC timing) has not been tried.
-  - **Known bug (open, not diagnosed):** an intermittent kernel crash (a jump to address 3 with an empty kernel stack, then the CPU idles) right after os0test's `smp_priority` checks, around joining a low-priority thread. Seen twice in about ten runs (once on 1 CPU, once on 2, the second before the OS-4/OS-5 changes); reruns of the same build pass.
+  - **Known bug (fixed, see H3):** an intermittent kernel crash (a jump to address 3 with an empty kernel stack, then the CPU idles) right after os0test's `smp_priority` checks, around joining a low-priority thread. Seen twice in about ten runs (once on 1 CPU, once on 2, the second before the OS-4/OS-5 changes); reruns of the same build pass.
 - **OS-4 done, QEMU only.**
   - Rasterizer: tile binning, hierarchical Z and a small-triangle path (default; `fgpuold` selects the previous one).
   - Shader JIT (`fgpu_jit_x64.c`): SSE4.1 and AVX2 code, checked against the interpreter by a fuzzer (`nojit` turns it off).

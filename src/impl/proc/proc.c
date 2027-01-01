@@ -12,6 +12,7 @@
 #include "x86_64/allocator.h"
 #include "x86_64/pmm.h"
 #include "x86_64/uvm.h"
+#include "x86_64/lx.h"
 #include "x86_64/spinlock.h"
 #include "x86_64/boot_options.h"
 #include "x86_64/tlb.h"
@@ -535,6 +536,7 @@ static void proc_enter_ring3(process_t* self,
 static void proc_trampoline(void) {
 	process_t* self = current_process;
 
+	if (self && self->lxt) lx_enter(self);      /* its registers say where it starts */
 	if (self && self->entry_point) {
 		if (self->privilege == PROC_PRIVILEGE_USER) {
 			serial_write_str("PROC: entering user process\n");
@@ -649,12 +651,8 @@ process_t* proc_create_ex(const char* file_name, void (*entry_point)(),
 	}
 	proc->kernel_stack = (uint64_t*)((uint8_t*)stack + KERNEL_STACK_SIZE);
 
-	void* user_stack = alloc(STACK_SIZE);
-	if (!user_stack) {
-		user_stack = alloc_pages_zeroed((STACK_SIZE + 0xFFFu) / 0x1000u);
-		if (!user_stack) PANIC("Failed to allocate user stack");
-	}
-	proc->user_stack = (uint64_t*)((uint8_t*)user_stack + STACK_SIZE);
+	// user_stack stays NULL: whoever starts a user process or thread sets it to
+	// memory of the program. A kernel process runs on its kernel stack.
 
 	// Zero all registers first
 	for (int i = 0; i < 9; i++) {
@@ -741,6 +739,9 @@ void kill(process_t* proc) {
 
 /* ------------------------------------------------------- user threads */
 
+static uint64_t create_thread(process_t* owner, uint64_t entry, uint64_t stack_top, uint64_t arg,
+			      uint64_t fs_base, uint64_t exit_futex, void* lxt);
+
 uint64_t proc_create_thread(process_t* owner, uint64_t entry,
 			    uint64_t stack_top, uint64_t arg) {
 	return proc_create_thread_ex(owner, entry, stack_top, arg, 0, 0);
@@ -769,6 +770,16 @@ uint64_t proc_create_thread_ex(process_t* owner, uint64_t entry,
 	    !proc_user_range_contains(owner, (const void*)(uintptr_t)(stack_top - 256), 256))
 		return 0;
 
+	return create_thread(owner, entry, stack_top, arg, fs_base, exit_futex, NULL);
+}
+
+uint64_t proc_create_lx_thread(process_t* owner, uint64_t fs_base,
+			       uint64_t exit_futex, void* lxt) {
+	return create_thread(owner, 0, 0, 0, fs_base, exit_futex, lxt);
+}
+
+static uint64_t create_thread(process_t* owner, uint64_t entry, uint64_t stack_top, uint64_t arg,
+			      uint64_t fs_base, uint64_t exit_futex, void* lxt) {
 	char name[MAX_PROCESS_NAME_LEN];
 	size_t n = 0;
 	for (const char* s = owner->name; *s && *s != '@' && n < sizeof(name) - 8; s++) name[n++] = *s;
@@ -779,6 +790,7 @@ uint64_t proc_create_thread_ex(process_t* owner, uint64_t entry,
 	process_t* t = proc_create_ex(name, (void (*)())(uintptr_t)entry, PROC_PRIVILEGE_USER);
 	if (!t) return 0;
 	uint64_t tid = t->pid;
+	if (lxt) lx_thread_born(owner, t, lxt);
 	// proc_create_ex() gave it page tables of its own; it uses the owner's.
 	proc_destroy_address_space(t);          /* mem_owner not set yet: frees them */
 	// Joins the group, unless the program is already ending (its exit has

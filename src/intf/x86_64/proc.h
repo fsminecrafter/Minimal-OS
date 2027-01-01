@@ -193,6 +193,8 @@ typedef struct process {
     // Owner only: guards user_heap_allocations and the SYS_HEAP page-table
     // entries (proc.c); a spinlock_t.
     volatile uint32_t heap_lock;
+    // A Linux program's thread (lx.h); NULL for every other process.
+    void* lxt;
 } process_t;
 
 // The process whose address space `p` runs in: its owner for a thread.
@@ -265,6 +267,10 @@ uint64_t proc_create_thread(process_t* owner, uint64_t entry,
 uint64_t proc_create_thread_ex(process_t* owner, uint64_t entry,
                                uint64_t stack_top, uint64_t arg,
                                uint64_t fs_base, uint64_t exit_futex);
+// A thread of a Linux program; its registers are in `lxt` (lx.h), which
+// belongs to the thread from here on, also when this returns 0.
+uint64_t proc_create_lx_thread(process_t* owner, uint64_t fs_base,
+                               uint64_t exit_futex, void* lxt);
 // Ends every thread of `owner` (not owner itself, not the caller).
 void proc_kill_threads(process_t* owner);
 // Waits until none of owner's threads is on a CPU (call after

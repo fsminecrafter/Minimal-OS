@@ -426,8 +426,8 @@ static void storage_install_games(uint8_t drive_number, storage_progress_fn prog
     }
 }
 
-// The compiler and what else the ISO brings for developers: the "mostools"
-// boot module, unpacked at the root of the drive (N:/gcc, N:/sdk). Optional,
+// The compiler, the SDK and Java: the "mostools" boot module, unpacked at the
+// root of the drive (N:/gcc, N:/sdk, N:/java and N:/linux). Optional,
 // like the games.
 static void storage_install_tools(uint8_t drive_number, storage_progress_fn progress) {
     memlayout_module_t m;
@@ -436,10 +436,10 @@ static void storage_install_tools(uint8_t drive_number, storage_progress_fn prog
     if (m.end <= m.start || m.end - m.start > 0xFFFFFFFFull) return;
     char dir[16];
     snprintf(dir, sizeof(dir), "%u:/", (unsigned)drive_number);
-    setup_say(progress, 94, "Installing the compiler");
+    setup_say(progress, 94, "Installing the developer tools");
     if (!format_install_package((const uint8_t*)(uintptr_t)m.start,
                                 (uint32_t)(m.end - m.start), dir)) {
-        serial_write_str("setup: the compiler could not be installed\n");
+        serial_write_str("setup: the developer tools could not be installed\n");
     }
 }
 

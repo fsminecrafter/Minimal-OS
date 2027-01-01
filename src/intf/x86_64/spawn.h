@@ -41,6 +41,13 @@ int proc_stdio_write(process_t* proc, int fd, const char* buf, uint64_t len);
 // for it. `path` is already normalized. Returns the pid or an error.
 uint64_t proc_exec_inherit(const char* path, int extra_argc, const char** extra_argv);
 
+// For Linux programs (lx.h): sets the working directory (a clean path that
+// exists); whether reading standard input would not wait; whether an output
+// goes anywhere but to the terminal.
+bool proc_set_cwd(process_t* proc, const char* path);
+bool proc_stdin_ready(process_t* proc);
+bool proc_stdio_redirected(process_t* proc, int fd);
+
 // Ends a program together with the helpers it started (see spawn.c).
 void proc_end_family(process_t* proc);
 

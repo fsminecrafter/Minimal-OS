@@ -39,8 +39,11 @@
 // SYS_GPU_WAIT). Version 4 adds scissor (FGPU_OP_SCISSOR), mipmapped
 // textures with trilinear filtering (FGPU_SURFACE_MIPMAPS, FGPU_OP_GENERATE_MIPMAPS,
 // FGPU_TEXTURE_MIP_*), 16 texture units and a limits block in
-// syscall_gpu_info_t. The kernel still accepts version-1, -2 and -3 requests.
-#define SYS_GPU_ABI_VERSION 4u
+// syscall_gpu_info_t. Version 5 adds what an OpenGL implementation needs (see
+// "OpenGL state"): blend functions, stencil, depth functions, surfaces with
+// alpha, vertex streams, points and lines, and version-2 shader programs with
+// larger limits. The kernel still accepts requests of versions 1 to 4.
+#define SYS_GPU_ABI_VERSION 5u
 #define SYS_GPU_ABI_VERSION_MIN 1u
 
 enum {
@@ -66,6 +69,11 @@ enum {
                                 // when one of them was rejected since the last WAIT
     // 15 is reserved
     SYS_GPU_SET_PACE = 16,      // bytes = frame interval in ns (0 = 60 Hz)
+    // ABI version 5: a rectangle of a surface (x, y, width, height; offset = mip level; pitch =
+    // bytes per row). format 0: its pixels (colors or depths, 4 bytes each); FGPU_FORMAT_STENCIL8:
+    // the stencil bits of a depth surface, 1 byte each.
+    SYS_GPU_WRITE_RECT = 17,    // handle, data
+    SYS_GPU_READ_RECT = 18,     // handle -> out
 };
 
 // SUBMIT flags (ABI version 3)
@@ -79,11 +87,17 @@ enum {
 // Surface formats
 #define FGPU_FORMAT_XRGB8888  1u
 #define FGPU_FORMAT_DEPTH32F  2u
+#define FGPU_FORMAT_STENCIL8  3u     // SYS_GPU_WRITE_RECT / READ_RECT only
 
 // Surface flags
 #define FGPU_SURFACE_SYSTEM_MEMORY (1u << 0)   // never place in VRAM
 #define FGPU_SURFACE_SCANOUT       (1u << 1)   // screen-sized, can be flipped to
 #define FGPU_SURFACE_MIPMAPS       (1u << 2)   // color only (ABI 4): allocate a full mip chain
+#define FGPU_SURFACE_ALPHA         (1u << 3)   // color only (ABI 5): drawing keeps alpha (ARGB8888)
+#define FGPU_SURFACE_STENCIL       (1u << 4)   // depth only (ABI 5): with 8 stencil bits per pixel
+
+// CREATE_BUFFER flags (ABI 5)
+#define FGPU_BUFFER_SYSTEM_MEMORY  (1u << 0)   // never place in VRAM
                                                // (see "Mipmaps"); lives in system memory
 
 // Present flags
@@ -133,6 +147,7 @@ typedef struct {
 #define FGPU_CAP_PACED_PRESENT  (1u << 9)   // PRESENT_PACED, SYS_GPU_SET_PACE
 #define FGPU_CAP_SCISSOR        (1u << 10)  // FGPU_OP_SCISSOR (ABI 4)
 #define FGPU_CAP_MIPMAPS        (1u << 11)  // FGPU_SURFACE_MIPMAPS, FGPU_TEXTURE_MIP_*, FGPU_OP_GENERATE_MIPMAPS
+#define FGPU_CAP_GL_STATE       (1u << 13)  // everything of ABI 5 ("OpenGL state")
 #define FGPU_CAP_TEXTURE_UNITS16 (1u << 12) // FGPU_TEXTURE_UNITS (16) texture units usable
 
 typedef struct {
@@ -186,6 +201,12 @@ enum {
     // ABI version 4
     FGPU_OP_SCISSOR,            // enable (0/1), x, y, width, height (int32): see "Scissor"
     FGPU_OP_GENERATE_MIPMAPS,   // color surface made with FGPU_SURFACE_MIPMAPS
+    // ABI version 5: see "OpenGL state"
+    FGPU_OP_SET_RASTER_STATE,   // fgpu_raster_state_t, as words
+    FGPU_OP_SET_STREAMS,        // count, then count fgpu_stream_t
+    FGPU_OP_DRAW_PRIMITIVES,    // fgpu_primitives_t, as words
+    FGPU_OP_CLEAR_MASKED,       // fgpu_clear_t, as words
+    FGPU_OP_COPY_RECT,          // fgpu_copy_t, as words: between surfaces of the same format
 };
 
 /*
@@ -234,6 +255,7 @@ enum {
 
 #define FGPU_CLEAR_COLOR (1u << 0)
 #define FGPU_CLEAR_DEPTH (1u << 1)
+#define FGPU_CLEAR_STENCIL (1u << 2)        // FGPU_OP_CLEAR_MASKED only
 
 #define FGPU_STATE_DEPTH_TEST  (1u << 0)
 #define FGPU_STATE_DEPTH_WRITE (1u << 1)
@@ -261,7 +283,13 @@ enum {
 #define FGPU_TEXTURE_CLAMP  (1u << 1)       // clamp to the edge (else repeat)
 #define FGPU_TEXTURE_MIP_NEAREST (1u << 2)  // ABI 4: pick the nearest mip level
 #define FGPU_TEXTURE_MIP_LINEAR  (1u << 3)  // ABI 4: blend the two nearest mip levels
-#define FGPU_TEXTURE_FLAGS_KNOWN 0x0Fu
+#define FGPU_TEXTURE_CLAMP_U     (1u << 4)  // ABI 5: clamp one direction only
+#define FGPU_TEXTURE_CLAMP_V     (1u << 5)
+#define FGPU_TEXTURE_MIRROR_U    (1u << 6)  // ABI 5: every other repeat is mirrored
+#define FGPU_TEXTURE_MIRROR_V    (1u << 7)
+#define FGPU_TEXTURE_MAG_NEAREST (1u << 8)  // ABI 5: with LINEAR: nearest when magnified
+#define FGPU_TEXTURE_MAG_LINEAR  (1u << 9)  // ABI 5: without LINEAR: bilinear when magnified
+#define FGPU_TEXTURE_FLAGS_KNOWN 0x3FFu
 #define FGPU_MAX_MIP_LEVELS 13u             // 4096 x 4096 down to 1 x 1
 // Texture units programs may bind (ABI 4). Older programs and the hardware
 // backends only know FGPU_MAX_TEXTURE_UNITS.
@@ -295,6 +323,146 @@ typedef struct {
     uint32_t index_count;
 } fgpu_draw_t;
 
+/*
+ * OpenGL state (ABI 5)
+ *
+ * FGPU_OP_DRAW_PRIMITIVES draws with a version-2 shader program, vertices
+ * from FGPU_OP_SET_STREAMS and the state of FGPU_OP_SET_RASTER_STATE. The
+ * bits of FGPU_OP_SET_STATE still switch depth test, depth write, culling
+ * and blending; the raster state says how they work. These draws run on
+ * the CPU backend. Unlike FGPU_OP_DRAW they follow OpenGL's conventions:
+ *   - FGPU_RASTER_ROW0_BOTTOM: y = -1 is row 0 of the target (a texture
+ *     drawn into). Without it y = +1 is row 0 (an image for the screen).
+ *     Front faces are the same either way, and the fragment coordinate
+ *     counts from the bottom of the image. Viewport and scissor are in
+ *     rows of the target.
+ *   - Geometry is clipped at the far plane too.
+ * A color target made with FGPU_SURFACE_ALPHA keeps alpha; others read
+ * as alpha 1. Depth surfaces can be bound as textures: red, green and blue
+ * are the depth.
+ */
+enum {
+    FGPU_COMPARE_NEVER = 0, FGPU_COMPARE_LESS, FGPU_COMPARE_EQUAL, FGPU_COMPARE_LEQUAL,
+    FGPU_COMPARE_GREATER, FGPU_COMPARE_NOTEQUAL, FGPU_COMPARE_GEQUAL, FGPU_COMPARE_ALWAYS
+};
+enum {
+    FGPU_BLEND_ZERO = 0, FGPU_BLEND_ONE,
+    FGPU_BLEND_SRC_COLOR, FGPU_BLEND_ONE_MINUS_SRC_COLOR,
+    FGPU_BLEND_DST_COLOR, FGPU_BLEND_ONE_MINUS_DST_COLOR,
+    FGPU_BLEND_SRC_ALPHA, FGPU_BLEND_ONE_MINUS_SRC_ALPHA,
+    FGPU_BLEND_DST_ALPHA, FGPU_BLEND_ONE_MINUS_DST_ALPHA,
+    FGPU_BLEND_CONST_COLOR, FGPU_BLEND_ONE_MINUS_CONST_COLOR,
+    FGPU_BLEND_CONST_ALPHA, FGPU_BLEND_ONE_MINUS_CONST_ALPHA,
+    FGPU_BLEND_SRC_ALPHA_SATURATE, FGPU_BLEND_FACTORS
+};
+enum {
+    FGPU_BLEND_ADD = 0, FGPU_BLEND_SUBTRACT, FGPU_BLEND_REVERSE_SUBTRACT,
+    FGPU_BLEND_MIN, FGPU_BLEND_MAX, FGPU_BLEND_EQUATIONS
+};
+enum {
+    FGPU_STENCIL_KEEP = 0, FGPU_STENCIL_ZERO, FGPU_STENCIL_REPLACE, FGPU_STENCIL_INCR,
+    FGPU_STENCIL_DECR, FGPU_STENCIL_INVERT, FGPU_STENCIL_INCR_WRAP, FGPU_STENCIL_DECR_WRAP,
+    FGPU_STENCIL_OPS
+};
+
+#define FGPU_RASTER_ROW0_BOTTOM (1u << 0)
+#define FGPU_RASTER_FRONT_CW    (1u << 1)   // clockwise triangles are front faces
+#define FGPU_RASTER_STENCIL     (1u << 2)   // stencil test on
+#define FGPU_RASTER_ALPHA_TEST  (1u << 3)   // drop fragments that fail alpha_func
+#define FGPU_RASTER_LINES       (1u << 4)   // draw the edges of triangles
+#define FGPU_RASTER_OFFSET      (1u << 5)   // add offset_factor / offset_units to depth
+
+// Factors and equations packed: source | destination << 8 | equation << 16.
+#define FGPU_BLEND_FUNC(src, dst, eq) ((uint32_t)(src) | ((uint32_t)(dst) << 8) | ((uint32_t)(eq) << 16))
+
+typedef struct {
+    uint32_t func, ref, read_mask, write_mask;
+    uint32_t sfail, zfail, zpass;       // FGPU_STENCIL_*
+} fgpu_stencil_t;
+
+typedef struct {
+    uint32_t flags;                     // FGPU_RASTER_*
+    uint32_t blend_rgb, blend_alpha;    // FGPU_BLEND_FUNC()
+    float blend_color[4];               // rgba
+    uint32_t color_mask;                // bit 0 red, 1 green, 2 blue, 3 alpha
+    uint32_t depth_func;                // FGPU_COMPARE_*
+    float depth_near, depth_far;        // depth of z = -1 and z = +1 (0 and 1)
+    float offset_factor, offset_units;
+    uint32_t alpha_func;
+    float alpha_ref;
+    float line_width, point_size;
+    fgpu_stencil_t stencil[2];          // front, back faces
+} fgpu_raster_state_t;
+
+// Vertex data types
+enum {
+    FGPU_TYPE_CONSTANT = 0,     // no buffer: every vertex gets `value`
+    FGPU_TYPE_FLOAT, FGPU_TYPE_U8, FGPU_TYPE_I8, FGPU_TYPE_U16, FGPU_TYPE_I16,
+    FGPU_TYPE_U32, FGPU_TYPE_I32, FGPU_TYPE_HALF, FGPU_TYPE_DOUBLE,
+    FGPU_TYPE_I2_10_10_10, FGPU_TYPE_U2_10_10_10, FGPU_TYPE_COUNT
+};
+#define FGPU_STREAM_NORMALIZED (1u << 16)   // integers become 0..1 / -1..1
+#define FGPU_STREAM_BGRA       (1u << 17)   // four components stored blue first
+#define FGPU_STREAM_FORMAT(type, components) ((uint32_t)(type) | ((uint32_t)(components) << 8))
+
+typedef struct {
+    uint32_t location;          // attribute < FGPU_GL_MAX_ATTRIBS
+    uint32_t format;            // FGPU_STREAM_FORMAT() and flags
+    uint32_t buffer;            // all offsets in bytes
+    uint32_t offset;
+    uint32_t stride;
+    uint32_t divisor;           // 0: per vertex; n: next element every n instances
+    float value[4];             // FGPU_TYPE_CONSTANT
+} fgpu_stream_t;
+
+enum {
+    FGPU_PRIM_POINTS = 0, FGPU_PRIM_LINES, FGPU_PRIM_LINE_LOOP, FGPU_PRIM_LINE_STRIP,
+    FGPU_PRIM_TRIANGLES, FGPU_PRIM_TRIANGLE_STRIP, FGPU_PRIM_TRIANGLE_FAN,
+    FGPU_PRIM_QUADS, FGPU_PRIM_QUAD_STRIP, FGPU_PRIM_COUNT
+};
+
+typedef struct {
+    uint32_t primitive;         // FGPU_PRIM_*
+    uint32_t first;             // first vertex (without indices)
+    uint32_t count;             // vertices or indices
+    uint32_t index_buffer;      // 0 = none
+    uint32_t index_offset;      // bytes, a multiple of index_bytes
+    uint32_t index_bytes;       // 1, 2 or 4
+    int32_t base_vertex;        // added to every index
+    uint32_t instances;         // >= 1
+    uint32_t base_instance;
+} fgpu_primitives_t;
+
+typedef struct {
+    uint32_t flags;             // FGPU_CLEAR_*
+    uint32_t color;             // 0xAARRGGBB
+    float depth;
+    uint32_t stencil;
+    uint32_t color_mask;        // as in fgpu_raster_state_t
+    uint32_t stencil_mask;
+} fgpu_clear_t;
+
+typedef struct {
+    uint32_t src, src_level;
+    int32_t sx, sy;
+    uint32_t width, height;     // both rectangles must be inside their surface
+    uint32_t dst, dst_level;
+    int32_t dx, dy;
+    uint32_t flags;             // FGPU_COPY_FLIP: the rows in reverse order
+} fgpu_copy_t;
+#define FGPU_COPY_FLIP (1u << 0)
+
+// Limits of version-2 programs and of FGPU_OP_DRAW_PRIMITIVES.
+#define FGPU_GL_MAX_INSTRUCTIONS 8192u
+#define FGPU_GL_MAX_TEMPS     96u
+#define FGPU_GL_MAX_VARYINGS  16u
+#define FGPU_GL_MAX_UNIFORMS  1024u         // vec4 registers
+#define FGPU_GL_MAX_CONSTANTS 1024u
+#define FGPU_GL_MAX_ATTRIBS   16u
+#define FGPU_GL_MAX_PROGRAM_BYTES (512u * 1024u)
+#define FGPU_GL_MAX_BUFFER_BYTES  (256u * 1024u * 1024u)
+#define FGPU_GL_MAX_LOOPS     65536u        // jumps back in one run of a stage
+
 /* ------------------------------------------------------ shader programs */
 
 /*
@@ -324,6 +492,12 @@ typedef struct {
 
 #define FGPU_SHADER_MAGIC   0x4C534746u     // "FGSL"
 #define FGPU_SHADER_VERSION 1u
+// Version 2 (ABI 5): the FGPU_GL_MAX_* limits, the instructions after
+// BUFFER_LOAD, register numbers above 255 (FGPU_SRC_EX), a third SPECIAL register
+// (fragment stage: 2 = point coordinate; vertex stage: 0 = vertex number and
+// instance number), fragment output 1 = depth (FGPU_SHADER_FLAG_DEPTH) and the
+// vertex output after the last varying = point size (FGPU_SHADER_FLAG_POINT_SIZE).
+#define FGPU_SHADER_VERSION_GL 2u
 
 #define FGPU_SHADER_MAX_INSTRUCTIONS 2048u  // per stage
 #define FGPU_SHADER_MAX_TEMPS     32u
@@ -351,6 +525,11 @@ enum {
 // Destination operand: file | index | write mask (bit 0 = x ... bit 3 = w)
 #define FGPU_DST(file, index, mask) \
     ((uint32_t)(file) | ((uint32_t)(index) << 4) | ((uint32_t)(mask) << 12))
+
+// Version 2: bits 22-25 are bits 8-11 of the register number.
+#define FGPU_SRC_EX(file, index, swizzle) \
+    (FGPU_SRC(file, (index) & 0xFFu, swizzle) | ((uint32_t)((index) >> 8) << 22))
+#define FGPU_OPERAND_INDEX_EX(w) (FGPU_OPERAND_INDEX(w) | ((((w) >> 22) & 0xFu) << 8))
 
 #define FGPU_OPERAND_FILE(w)    ((w) & 0xFu)
 #define FGPU_OPERAND_INDEX(w)   (((w) >> 4) & 0xFFu)
@@ -397,10 +576,33 @@ enum {
     FGPU_SOP_JMP,       // jump to instruction (destination word)
     FGPU_SOP_JZ,        // jump to instruction (destination word) if a.x == 0
     FGPU_SOP_BUFFER_LOAD, // d = vec4(buffer[b], uint(a.x)); out-of-range reads return zero
+    // Version 2
+    FGPU_SOP_DDX,       // fragment stage: difference to the pixel on the right
+    FGPU_SOP_DDY,       //   and to the next row, inside a 2x2 quad
+    FGPU_SOP_TEXL,      // TEX at level of detail c.x
+    FGPU_SOP_TEXB,      // TEX with c.x added to the level of detail
+    FGPU_SOP_TEXF,      // texel (a.x, a.y) of level c.x, no filter
+    FGPU_SOP_TEXS,      // d.xy = size in texels of level c.x of unit b
+    FGPU_SOP_UNIFORM_LOAD, // d = uniform[first + uint(a.x)]; b (raw) = first | count << 16;
+                        //   an index outside 0..count-1 reads zero
+    FGPU_SOP_TRUNC,     // towards zero
+    FGPU_SOP_AND,       // on the values as 32-bit integers
+    FGPU_SOP_OR,
+    FGPU_SOP_XOR,
+    FGPU_SOP_SHL,
+    FGPU_SOP_SHR,
+    FGPU_SOP_LOOP,      // jump back to instruction (destination word)
     FGPU_SOP_COUNT
 };
+#define FGPU_SOP_COUNT_V1 (FGPU_SOP_BUFFER_LOAD + 1)
 
 #define FGPU_SHADER_FLAG_DISCARD (1u << 0)  // fragment stage may discard
+// Version 2
+#define FGPU_SHADER_FLAG_DEPTH      (1u << 1)   // fragment output 1.x is the depth
+#define FGPU_SHADER_FLAG_POINT_SIZE (1u << 2)   // vertex output 1 + varying_count .x
+#define FGPU_SHADER_FLAG_QUADS      (1u << 3)   // uses DDX / DDY
+// Bits 16-31: varyings that are not interpolated (the last vertex's value).
+#define FGPU_SHADER_FLAT(varying)   (1u << (16 + (varying)))
 
 typedef struct {
     uint32_t magic;             // FGPU_SHADER_MAGIC

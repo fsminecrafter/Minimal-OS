@@ -22,6 +22,7 @@ typedef struct {
     float lod_bias;             // added to the computed level of detail
     float min_lod;              // clamp (0 = none)
     float max_lod;              // clamp (<= 0 = none)
+    uint32_t depth;             // ABI 5: the pixels are floats (a depth surface)
 } fgpu_texture_t;
 
 typedef struct {
@@ -37,6 +38,17 @@ typedef struct {
     const float (*consts)[4];
     void* jit;                  // compiled code (fgpu_jit_x64.h), NULL = interpreter only
 } fgpu_program_t;
+
+// Uniform registers the program may read: the caller's array has at least these.
+static inline uint32_t fgpu_program_uniforms(const fgpu_program_t* p) {
+    return p->h.version == FGPU_SHADER_VERSION ? FGPU_SHADER_MAX_UNIFORMS : p->h.uniform_count;
+}
+
+// Output registers a stage writes.
+static inline uint32_t fgpu_program_outputs(const fgpu_program_t* p, bool fragment) {
+    if (fragment) return (p->h.flags & FGPU_SHADER_FLAG_DEPTH) ? 2u : 1u;
+    return 1u + p->h.varying_count + ((p->h.flags & FGPU_SHADER_FLAG_POINT_SIZE) ? 1u : 0u);
+}
 
 // Checks a blob and fills *out. On failure returns false and, if `why`
 // is not NULL, sets it to a short reason.
@@ -55,12 +67,13 @@ typedef struct {
 /* Batches: FGPU_LANES invocations at once (how the rasterizer runs
  * fragment shaders). Registers are [register][component][lane]. */
 #define FGPU_LANES 8
+#define FGPU_BATCH_OUTPUTS (2u + FGPU_GL_MAX_VARYINGS)  // position, varyings, point size
 
 typedef struct {
-    float temp[FGPU_SHADER_MAX_TEMPS][4][FGPU_LANES];
-    float input[FGPU_MAX_ATTRIBS][4][FGPU_LANES];    // attributes or varyings
-    float output[1 + FGPU_SHADER_MAX_VARYINGS][4][FGPU_LANES];
-    float special[2][4][FGPU_LANES];                // fragment stage
+    float temp[FGPU_GL_MAX_TEMPS][4][FGPU_LANES];
+    float input[FGPU_GL_MAX_ATTRIBS][4][FGPU_LANES];    // attributes or varyings
+    float output[FGPU_BATCH_OUTPUTS][4][FGPU_LANES];
+    float special[3][4][FGPU_LANES];
     // Fragment stage: set by the rasterizer when the lanes are 2x2 pixel
     // quads (lanes 4q .. 4q + 3 = (x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1),
     // helper pixels outside the triangle included), so texture sampling can
@@ -91,6 +104,10 @@ void fgpu_shader_run_vertex(const fgpu_shader_io_t* io);
 // Runs the fragment stage. Returns false when the fragment was discarded.
 bool fgpu_shader_run_fragment(const fgpu_shader_io_t* io);
 
+// The UNIFORM_LOAD instruction: `range` is its b word; out[c * FGPU_LANES + lane].
+void fgpu_uniform_load_batch(const float (*uniforms)[4], uint32_t range, const float* index,
+                             uint32_t lanes, float* out);
+
 // Samples a texture at (u, v): rgba in 0..1, level 0 only. Exposed for tests.
 void fgpu_texture_sample(const fgpu_texture_t* t, float u, float v, float out[4]);
 
@@ -115,3 +132,8 @@ void fgpu_texture_sample_lod(const fgpu_texture_t* t, float u, float v, float lo
 // detail of each lane comes from its 2x2 quad (lane groups of 4, in order).
 void fgpu_texture_sample_batch(const fgpu_texture_t* t, const float* u, const float* v,
                                uint32_t lanes, bool quads, float* out);
+
+// The version-2 sampling instructions (`op`: FGPU_SOP_TEXL, TEXB, TEXF, TEXS) for lanes
+// 0 .. lanes - 1; w is the level or bias. out as above.
+void fgpu_texture_op_batch(const fgpu_texture_t* t, uint32_t op, const float* u, const float* v,
+                           const float* w, uint32_t lanes, bool quads, float* out);

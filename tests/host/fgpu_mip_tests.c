@@ -326,7 +326,7 @@ static const fgpu_layout_t* layout_uv(void) {
 static void draw(fb_t* fb, fgpu_raster_mode_t mode, const fgpu_texture_t* tex, const float* verts, uint32_t nverts,
                  uint32_t state, bool depth) {
     fgpu_raster_set_mode(mode);
-    fgpu_target_t t = { fb->color, W, depth ? fb->depth : NULL, W, W, H };
+    fgpu_target_t t = { fb->color, W, depth ? fb->depth : NULL, W, W, H, false, NULL, 0 };
     fgpu_pipeline_t p;
     memset(&p, 0, sizeof(p));
     p.vp_w = W; p.vp_h = H;
@@ -339,7 +339,7 @@ static void draw(fb_t* fb, fgpu_raster_mode_t mode, const fgpu_texture_t* tex, c
 }
 
 static void clear_fb(fb_t* fb) {
-    fgpu_target_t t = { fb->color, W, fb->depth, W, W, H };
+    fgpu_target_t t = { fb->color, W, fb->depth, W, W, H, false, NULL, 0 };
     fgpu_raster_clear(&t, FGPU_CLEAR_COLOR | FGPU_CLEAR_DEPTH, 0x010203, 1.0f);
 }
 
@@ -485,7 +485,7 @@ static void test_plane(void) {
             set_threads(threads);
             fb_t* fb = &fbs[idx++];
             fgpu_raster_set_mode(mode ? FGPU_RASTER_IMMEDIATE : FGPU_RASTER_BINNED);
-            fgpu_target_t tg = { fb->color, W, fb->depth, W, W, H };
+            fgpu_target_t tg = { fb->color, W, fb->depth, W, W, H, false, NULL, 0 };
             fgpu_raster_clear(&tg, FGPU_CLEAR_COLOR | FGPU_CLEAR_DEPTH, 0x010203, 1.0f);
             fgpu_pipeline_t p;
             memset(&p, 0, sizeof(p));
@@ -574,7 +574,7 @@ static void test_units(void) {
     for (int mode = 0; mode < 2; mode++) {
         fgpu_raster_set_mode(mode ? FGPU_RASTER_IMMEDIATE : FGPU_RASTER_BINNED);
         static fb_t fb;
-        fgpu_target_t tg = { fb.color, W, NULL, W, W, H };
+        fgpu_target_t tg = { fb.color, W, NULL, W, W, H, false, NULL, 0 };
         fgpu_raster_clear(&tg, FGPU_CLEAR_COLOR, 0, 1.0f);
         fgpu_raster_draw_layout(&tg, &p, layout_uv(), verts, 6, NULL, 6);
         int r = (int)((fb.color[H / 2 * W + W / 2] >> 16) & 255);

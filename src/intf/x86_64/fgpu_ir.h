@@ -64,8 +64,15 @@ typedef enum {
     // Only produced with FGPU_IR_EXACT (the CPU JIT; see below):
     FGPU_IR_SUB,        // a - b (IEEE subtraction, not a + -b)
     FGPU_IR_DIV,        // a / b (IEEE division, no zero special case)
+    FGPU_IR_DDX,        // version-2 programs: see FGPU_SOP_DDX
+    FGPU_IR_DDY,
     FGPU_IR_OP_COUNT
 } fgpu_ir_op_t;
+
+// aux of FGPU_IR_TEX: the unit for FGPU_SOP_TEX; version-2 programs also use
+// FGPU_IR_FETCH(op, x) with three sources (u, v, level): x is the unit for
+// FGPU_SOP_TEXL/B/F/S and the packed range (first | count << 12) for UNIFORM_LOAD.
+#define FGPU_IR_FETCH(op, x) (((uint32_t)(op) << 24) | (uint32_t)(x))
 
 // aux for INPUT / SPECIAL / UNIFORM / OUTPUT: register * 4 + component.
 #define FGPU_IR_SLOT(reg, comp) ((uint32_t)(reg) * 4u + (uint32_t)(comp))

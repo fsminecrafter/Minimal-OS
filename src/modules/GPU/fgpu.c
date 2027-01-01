@@ -44,6 +44,7 @@ typedef struct {
     bool in_vram;
     uint64_t vram_offset;
     gpu_adapter_t* adapter;
+    uint64_t stencil_at;        // byte offset in mem of the stencil plane (width bytes per row), 0 = none
     void* shadow;               // system-memory copy for CPU reads of slow VRAM, or NULL
 } fgpu_surface_t;
 
@@ -260,7 +261,7 @@ static uint64_t blob_hash(const uint32_t* w, uint32_t bytes) {
 
 // The backend's program for `program` (made from `blob`): an existing one, or compiled now.
 static void* hwprog_get(const fgpu_program_t* program, const uint32_t* blob, uint32_t bytes) {
-    if (!g_hw || !g_hw->program_create) return NULL;
+    if (!g_hw || !g_hw->program_create || program->h.version != FGPU_SHADER_VERSION) return NULL;
     uint64_t h = blob_hash(blob, bytes);
     hwprog_lock();
     g_hwprog_clock++;
@@ -426,7 +427,7 @@ enum { OBJ_SURFACE = 1, OBJ_BUFFER = 2, OBJ_PROGRAM = 3, OBJ_TYPES = 4 };
 
 #define FGPU_TABLE_MAX (1u << 16)
 // Per-program quotas, so that one program cannot use up the tables.
-static const uint32_t k_quota[OBJ_TYPES] = { 0, 1024, 4096, 1024 };
+static const uint32_t k_quota[OBJ_TYPES] = { 0, 8192, 16384, 4096 };
 
 typedef struct {
     void* obj;
@@ -856,7 +857,8 @@ typedef struct {
     fgpu_surface_t* depth;
     fgpu_pipeline_t pipe;
     fgpu_layout_t layout;
-    float constants[FGPU_SHADER_MAX_UNIFORMS][4];
+    float constants[FGPU_GL_MAX_UNIFORMS][4];
+    fgpu_sources_t sources;     // FGPU_OP_SET_STREAMS
     void* hw_program;           // compiled form of pipe.shader, NULL if none
     fgpu_surface_t* textures[FGPU_TEXTURE_UNITS];
     fgpu_buffer_t* storage_buffers[FGPU_MAX_STORAGE_BUFFERS];
@@ -884,8 +886,19 @@ static bool make_target(exec_state_t* st, fgpu_target_t* t) {
         (st->depth->width < w || st->depth->height < h)) return false;
     t->width = w;
     t->height = h;
-    if (st->color) { t->color = (uint32_t*)st->color->mem; t->color_pitch = st->color->pitch; }
-    if (st->depth) { t->depth = (float*)st->depth->mem; t->depth_pitch = st->depth->pitch; }
+    if (st->color) {
+        t->color = (uint32_t*)st->color->mem;
+        t->color_pitch = st->color->pitch;
+        t->alpha = (st->color->flags & FGPU_SURFACE_ALPHA) != 0;
+    }
+    if (st->depth) {
+        t->depth = (float*)st->depth->mem;
+        t->depth_pitch = st->depth->pitch;
+        if (st->depth->stencil_at) {
+            t->stencil = (uint8_t*)st->depth->mem + st->depth->stencil_at;
+            t->stencil_pitch = st->depth->width;
+        }
+    }
     return true;
 }
 
@@ -1216,6 +1229,128 @@ void fgpu_verify_report(void (*print)(const char* text)) {
     }
 }
 
+static bool raster_state_valid(const fgpu_raster_state_t* r) {
+    uint32_t a[2] = { r->blend_rgb, r->blend_alpha };
+    for (int i = 0; i < 2; i++) {
+        if ((a[i] & 0xFFu) >= FGPU_BLEND_FACTORS || ((a[i] >> 8) & 0xFFu) >= FGPU_BLEND_FACTORS ||
+            (a[i] >> 16) >= FGPU_BLEND_EQUATIONS) return false;
+        const fgpu_stencil_t* s = &r->stencil[i];
+        if (s->func > FGPU_COMPARE_ALWAYS || s->sfail >= FGPU_STENCIL_OPS || s->zfail >= FGPU_STENCIL_OPS ||
+            s->zpass >= FGPU_STENCIL_OPS) return false;
+    }
+    return r->depth_func <= FGPU_COMPARE_ALWAYS && r->alpha_func <= FGPU_COMPARE_ALWAYS &&
+           r->depth_near >= 0.0f && r->depth_near <= 1.0f && r->depth_far >= 0.0f && r->depth_far <= 1.0f;
+}
+
+static uint64_t set_streams(exec_state_t* st, const uint32_t* arg, uint32_t n) {
+    if (n < 1 || arg[0] > FGPU_GL_MAX_ATTRIBS || n - 1 < arg[0] * (sizeof(fgpu_stream_t) / 4)) return SYS_ERR_INVAL;
+    memset(&st->sources, 0, sizeof(st->sources));
+    for (uint32_t i = 0; i < arg[0]; i++) {
+        fgpu_stream_t s;
+        memcpy(&s, arg + 1 + i * (sizeof(s) / 4), sizeof(s));
+        uint32_t type = s.format & 0xFFu, comps = (s.format >> 8) & 0xFFu;
+        if (s.location >= FGPU_GL_MAX_ATTRIBS || type >= FGPU_TYPE_COUNT ||
+            (s.format & ~(0xFFFFu | FGPU_STREAM_NORMALIZED | FGPU_STREAM_BGRA))) return SYS_ERR_INVAL;
+        fgpu_attrib_source_t* a = &st->sources.a[s.location];
+        memset(a, 0, sizeof(*a));
+        for (int k = 0; k < 4; k++) a->value[k] = s.value[k];
+        if (type == FGPU_TYPE_CONSTANT) continue;
+        if (comps < 1 || comps > 4) return SYS_ERR_INVAL;
+        fgpu_buffer_t* b = find_buffer(s.buffer, st->owner);
+        if (!b) return SYS_ERR_NOTFOUND;
+        a->data = (const uint8_t*)b->mem;
+        a->size = b->size;
+        a->offset = s.offset;
+        a->stride = s.stride;
+        a->format = s.format;
+        a->divisor = s.divisor;
+    }
+    return SYS_SUCCESS;
+}
+
+static uint64_t draw_primitives(exec_state_t* st, const fgpu_primitives_t* d) {
+    if (d->primitive >= FGPU_PRIM_COUNT || !d->instances || !st->pipe.shader ||
+        st->pipe.shader->h.version != FGPU_SHADER_VERSION_GL) return SYS_ERR_INVAL;
+    const uint8_t* indices = NULL;
+    uint64_t avail = 0;
+    if (d->index_buffer) {
+        fgpu_buffer_t* ib = find_buffer(d->index_buffer, st->owner);
+        if (!ib) return SYS_ERR_NOTFOUND;
+        if ((d->index_bytes != 1 && d->index_bytes != 2 && d->index_bytes != 4) || d->index_offset > ib->size)
+            return SYS_ERR_INVAL;
+        indices = (const uint8_t*)ib->mem + d->index_offset;
+        avail = ib->size - d->index_offset;
+    }
+    fgpu_target_t t;
+    if (!make_target(st, &t)) return SYS_ERR_INVAL;
+    if (!g_pass) return SYS_ERR_NOMEM;
+    if (g_hw && g_hw->cpu_draw && t.depth && (st->pipe.state & (FGPU_STATE_DEPTH_TEST | FGPU_STATE_DEPTH_WRITE))) {
+        fgpu_hw_target_t cht;
+        make_hw_target(st, &t, &cht);
+        g_hw->cpu_draw(&cht);
+    }
+    fgpu_pass_draw_primitives(g_pass, &t, &st->pipe, &st->sources, d, indices, avail);
+    return SYS_SUCCESS;
+}
+
+// One plane of a mip level: where it starts, bytes per pixel and per row.
+typedef struct {
+    uint8_t* mem;
+    uint32_t width, height, bpp;
+    size_t pitch;
+} plane_t;
+
+static bool surface_plane(const fgpu_surface_t* s, uint32_t level, bool stencil, plane_t* p) {
+    if (level >= s->mip_count || (stencil && !s->stencil_at)) return false;
+    p->mem = (uint8_t*)s->mem;
+    p->width = s->width;
+    p->height = s->height;
+    p->bpp = stencil ? 1u : 4u;
+    p->pitch = stencil ? (size_t)s->width : (size_t)s->pitch * 4;
+    if (stencil) p->mem += s->stencil_at;
+    if (level) {
+        uint32_t offsets[FGPU_MAX_MIP_LEVELS];
+        fgpu_mip_layout(s->width, s->height, s->pitch, offsets, NULL);
+        p->width = s->width >> level; if (!p->width) p->width = 1;
+        p->height = s->height >> level; if (!p->height) p->height = 1;
+        p->pitch = (size_t)p->width * 4;
+        p->mem += (size_t)offsets[level] * 4;
+    }
+    return true;
+}
+
+static bool rect_inside(const plane_t* p, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    return w && h && x >= 0 && y >= 0 && (uint32_t)x < p->width && (uint32_t)y < p->height &&
+           w <= p->width - (uint32_t)x && h <= p->height - (uint32_t)y;
+}
+
+static uint64_t copy_rect(exec_state_t* st, const fgpu_copy_t* c) {
+    fgpu_surface_t* s = find_surface(c->src, st->owner);
+    fgpu_surface_t* d = find_surface(c->dst, st->owner);
+    if (!s || !d) return SYS_ERR_NOTFOUND;
+    plane_t a, b;
+    if (s->format != d->format || !surface_plane(s, c->src_level, false, &a) ||
+        !surface_plane(d, c->dst_level, false, &b) || !rect_inside(&a, c->sx, c->sy, c->width, c->height) ||
+        !rect_inside(&b, c->dx, c->dy, c->width, c->height)) return SYS_ERR_INVAL;
+    st->triangles += pass_flush();      // draws recorded so far come first
+    hw_sync();
+    bool opaque = s->format == FGPU_FORMAT_XRGB8888 && !(s->flags & FGPU_SURFACE_ALPHA);
+    int planes = s->stencil_at && d->stencil_at && !c->src_level && !c->dst_level ? 2 : 1;
+    for (int k = 0; k < planes; k++) {
+        if (k) { surface_plane(s, 0, true, &a); surface_plane(d, 0, true, &b); }
+        // Within one surface: the order that reads every row before it is overwritten.
+        bool up = a.mem == b.mem && c->dy > c->sy;
+        for (uint32_t i = 0; i < c->height; i++) {
+            uint32_t row = up ? c->height - 1 - i : i;
+            uint32_t from = (c->flags & FGPU_COPY_FLIP) ? c->height - 1 - row : row;
+            uint8_t* to = b.mem + ((size_t)c->dy + row) * b.pitch + (size_t)c->dx * b.bpp;
+            memmove(to, a.mem + ((size_t)c->sy + from) * a.pitch + (size_t)c->sx * a.bpp, (size_t)c->width * a.bpp);
+            if (!k && opaque) for (uint32_t x = 0; x < c->width; x++) ((uint32_t*)to)[x] |= 0xFF000000u;
+        }
+    }
+    return SYS_SUCCESS;
+}
+
 static uint64_t execute(exec_state_t* st, const uint32_t* cmd, uint32_t words) {
     uint32_t pos = 0;
     while (pos < words) {
@@ -1283,6 +1418,55 @@ static uint64_t execute(exec_state_t* st, const uint32_t* cmd, uint32_t words) {
                 else { hw_sync(); fgpu_raster_clear(&t, arg[0], arg[1], depth); }
                 break;
             }
+            case FGPU_OP_CLEAR_MASKED: {
+                if (n * 4 < sizeof(fgpu_clear_t)) return SYS_ERR_INVAL;
+                fgpu_clear_t c;
+                memcpy(&c, arg, sizeof(c));
+                fgpu_target_t t;
+                if (!make_target(st, &t)) return SYS_ERR_INVAL;
+                if (!(c.depth >= 0.0f)) c.depth = 0.0f;
+                if (c.depth > 1.0f) c.depth = 1.0f;
+                if (g_hw && g_hw->cpu_draw && t.depth && (c.flags & FGPU_CLEAR_DEPTH)) {
+                    fgpu_hw_target_t cht;
+                    make_hw_target(st, &t, &cht);
+                    g_hw->cpu_draw(&cht);
+                }
+                hw_sync();
+                if (st->pipe.scissor)
+                    fgpu_pass_clear_masked(g_pass, &t, &c, st->pipe.sc_x, st->pipe.sc_y, st->pipe.sc_w, st->pipe.sc_h);
+                else
+                    fgpu_pass_clear_masked(g_pass, &t, &c, 0, 0, (int32_t)t.width, (int32_t)t.height);
+                break;
+            }
+            case FGPU_OP_SET_RASTER_STATE: {
+                if (n * 4 < sizeof(fgpu_raster_state_t)) return SYS_ERR_INVAL;
+                fgpu_raster_state_t rs;
+                memcpy(&rs, arg, sizeof(rs));
+                if (!raster_state_valid(&rs)) return SYS_ERR_INVAL;
+                st->pipe.rs = rs;
+                break;
+            }
+            case FGPU_OP_SET_STREAMS: {
+                uint64_t res = set_streams(st, arg, n);
+                if (res != SYS_SUCCESS) return res;
+                break;
+            }
+            case FGPU_OP_DRAW_PRIMITIVES: {
+                if (n * 4 < sizeof(fgpu_primitives_t)) return SYS_ERR_INVAL;
+                fgpu_primitives_t d;
+                memcpy(&d, arg, sizeof(d));
+                uint64_t res = draw_primitives(st, &d);
+                if (res != SYS_SUCCESS) return res;
+                break;
+            }
+            case FGPU_OP_COPY_RECT: {
+                if (n * 4 < sizeof(fgpu_copy_t)) return SYS_ERR_INVAL;
+                fgpu_copy_t c;
+                memcpy(&c, arg, sizeof(c));
+                uint64_t res = copy_rect(st, &c);
+                if (res != SYS_SUCCESS) return res;
+                break;
+            }
             case FGPU_OP_SET_STATE:
                 if (n < 1) return SYS_ERR_INVAL;
                 st->pipe.state = arg[0];
@@ -1308,7 +1492,7 @@ static uint64_t execute(exec_state_t* st, const uint32_t* cmd, uint32_t words) {
             case FGPU_OP_SET_CONSTANTS: {
                 if (n < 2) return SYS_ERR_INVAL;
                 uint32_t first = arg[0], count = arg[1];
-                if (first > FGPU_SHADER_MAX_UNIFORMS || count > FGPU_SHADER_MAX_UNIFORMS - first ||
+                if (first > FGPU_GL_MAX_UNIFORMS || count > FGPU_GL_MAX_UNIFORMS - first ||
                     n - 2 < count * 4) return SYS_ERR_INVAL;
                 memcpy(st->constants[first], arg + 2, (size_t)count * 16);
                 break;
@@ -1331,8 +1515,9 @@ static uint64_t execute(exec_state_t* st, const uint32_t* cmd, uint32_t words) {
                 st->textures[arg[0]] = NULL;
                 if (!arg[1]) break;
                 fgpu_surface_t* s = find_surface(arg[1], st->owner);
-                if (!s || s->format != FGPU_FORMAT_XRGB8888) return SYS_ERR_NOTFOUND;
+                if (!s) return SYS_ERR_NOTFOUND;
                 st->textures[arg[0]] = s;
+                tex->depth = s->format == FGPU_FORMAT_DEPTH32F;
                 tex->pixels = (const uint32_t*)s->mem;
                 tex->width = s->width;
                 tex->height = s->height;
@@ -1407,6 +1592,7 @@ static uint64_t execute(exec_state_t* st, const uint32_t* cmd, uint32_t words) {
                 } else {
                     return SYS_ERR_INVAL;
                 }
+                if (st->pipe.shader && st->pipe.shader->h.version != FGPU_SHADER_VERSION) return SYS_ERR_INVAL;
                 fgpu_buffer_t* vb = find_buffer(d.vertex_buffer, st->owner);
                 if (!vb) return SYS_ERR_NOTFOUND;
                 uint64_t stride = (uint64_t)layout->stride * sizeof(float);
@@ -1432,6 +1618,9 @@ static uint64_t execute(exec_state_t* st, const uint32_t* cmd, uint32_t words) {
                 bool cpu_only = false;
                 for (uint32_t u = FGPU_MAX_TEXTURE_UNITS; u < FGPU_TEXTURE_UNITS && !cpu_only; u++)
                     if (st->pipe.textures[u].pixels) cpu_only = true;
+                // Texture state of ABI 5.
+                for (uint32_t u = 0; u < FGPU_TEXTURE_UNITS && !cpu_only; u++)
+                    if (st->pipe.textures[u].depth || (st->pipe.textures[u].flags & ~0xFu)) cpu_only = true;
                 if (g_hw) {
                     if (cpu_only) g_hw_counts.texture_units++;
                     else if (st->pipe.shader && !st->hw_program) g_hw_counts.shader_on_cpu++;
@@ -1533,7 +1722,7 @@ static uint64_t op_info(syscall_gpu_request_t* r) {
     }
     // Scissor, mipmaps and 16 units are drawn by the CPU backend whatever the adapter is.
     info.caps |= FGPU_CAP_SHADERS | FGPU_CAP_ASYNC | FGPU_CAP_SCALED_PRESENT | FGPU_CAP_PACED_PRESENT |
-                 FGPU_CAP_SCISSOR | FGPU_CAP_MIPMAPS | FGPU_CAP_TEXTURE_UNITS16;
+                 FGPU_CAP_SCISSOR | FGPU_CAP_MIPMAPS | FGPU_CAP_TEXTURE_UNITS16 | FGPU_CAP_GL_STATE;
     if (g_hw) info.caps |= g_hw->caps;
     info.screen_width = graphics_get_width();
     info.screen_height = graphics_get_height();
@@ -1585,6 +1774,11 @@ static uint64_t op_create_surface(syscall_gpu_request_t* r, uint64_t owner) {
     // must be in VRAM.
     bool cpu_reads = !scanout;
     bool allow_vram = !(r->flags & FGPU_SURFACE_SYSTEM_MEMORY) && !mips;
+    uint64_t stencil_at = 0;
+    if (!color && r->version >= 5 && (r->flags & FGPU_SURFACE_STENCIL)) {
+        stencil_at = bytes;
+        bytes += (uint64_t)r->width * r->height;
+    }
     s->mem = place(bytes, cpu_reads, allow_vram || scanout, true, owner,
                    &s->in_vram, &s->vram_offset, &s->adapter);
     if (!s->mem) { free_mem(s); return SYS_ERR_NOMEM; }
@@ -1597,7 +1791,8 @@ static uint64_t op_create_surface(syscall_gpu_request_t* r, uint64_t owner) {
     s->width = r->width;
     s->height = r->height;
     s->format = r->format;
-    s->flags = r->flags;
+    s->flags = r->version >= 5 ? r->flags : (r->flags & 7u);
+    s->stencil_at = stencil_at;
     s->pitch = pitch;
     s->mip_count = mip_count;
     s->id = table_insert(OBJ_SURFACE, s, owner);
@@ -1607,10 +1802,12 @@ static uint64_t op_create_surface(syscall_gpu_request_t* r, uint64_t owner) {
 }
 
 static uint64_t op_create_buffer(syscall_gpu_request_t* r, uint64_t owner) {
-    if (!r->bytes || r->bytes > FGPU_MAX_BUFFER_BYTES) return SYS_ERR_INVAL;
+    if (!r->bytes || r->bytes > (r->version >= 5 ? FGPU_GL_MAX_BUFFER_BYTES : FGPU_MAX_BUFFER_BYTES))
+        return SYS_ERR_INVAL;
+    bool allow_vram = r->version < 5 || !(r->flags & FGPU_BUFFER_SYSTEM_MEMORY);
     fgpu_buffer_t* b = (fgpu_buffer_t*)alloc(sizeof(fgpu_buffer_t));
     if (!b) return SYS_ERR_NOMEM;
-    b->mem = place(r->bytes, true, true, true, owner, &b->in_vram, &b->vram_offset, &b->adapter);
+    b->mem = place(r->bytes, true, allow_vram, true, owner, &b->in_vram, &b->vram_offset, &b->adapter);
     if (!b->mem) { free_mem(b); return SYS_ERR_NOMEM; }
     b->owner = owner;
     b->size = r->bytes;
@@ -1748,7 +1945,8 @@ static uint64_t op_present_to(syscall_gpu_request_t* r, fgpu_surface_t* s, uint6
 }
 
 static uint64_t op_create_program(syscall_gpu_request_t* r, uint64_t owner) {
-    if (!r->data || r->bytes < sizeof(fgpu_shader_header_t) || r->bytes > FGPU_MAX_PROGRAM_BYTES ||
+    if (!r->data || r->bytes < sizeof(fgpu_shader_header_t) ||
+        r->bytes > (r->version >= 5 ? FGPU_GL_MAX_PROGRAM_BYTES : FGPU_MAX_PROGRAM_BYTES) ||
         (r->bytes & 3) || !syscall_user_range_ok(r->data, (size_t)r->bytes, false))
         return SYS_ERR_INVAL;
     // Check the kernel's own copy, so the program cannot change afterwards.
@@ -1809,6 +2007,27 @@ static uint64_t op_write_surface(syscall_gpu_request_t* r, uint64_t owner) {
     return SYS_SUCCESS;
 }
 
+// SYS_GPU_WRITE_RECT and SYS_GPU_READ_RECT.
+static uint64_t op_rect(syscall_gpu_request_t* r, uint64_t owner, bool write) {
+    fgpu_surface_t* s = find_surface(r->handle, owner);
+    if (!s) return SYS_ERR_NOTFOUND;
+    plane_t p;
+    if (r->version < 5 || (r->format && r->format != FGPU_FORMAT_STENCIL8) || r->offset >= s->mip_count ||
+        !surface_plane(s, (uint32_t)r->offset, r->format == FGPU_FORMAT_STENCIL8, &p) ||
+        !rect_inside(&p, r->x, r->y, r->width, r->height)) return SYS_ERR_INVAL;
+    size_t row = (size_t)r->width * p.bpp;
+    const void* user = write ? r->data : r->out;
+    if (!user || r->pitch < row ||
+        !syscall_user_range_ok(user, (size_t)r->pitch * (r->height - 1) + row, !write)) return SYS_ERR_INVAL;
+    surface_sync(s, write);
+    for (uint32_t i = 0; i < r->height; i++) {
+        uint8_t* m = p.mem + ((size_t)r->y + i) * p.pitch + (size_t)r->x * p.bpp;
+        if (write) memcpy(m, (const uint8_t*)r->data + (size_t)i * r->pitch, row);
+        else memcpy((uint8_t*)r->out + (size_t)i * r->pitch, m, row);
+    }
+    return SYS_SUCCESS;
+}
+
 static uint64_t fgpu_syscall_checked(syscall_gpu_request_t* r);
 
 // The request is copied into the kernel first: sizes and pointers are
@@ -1840,6 +2059,17 @@ static uint64_t run_commands(uint64_t owner, const uint32_t* cmd, uint32_t words
     st->pipe.constants = (const float (*)[4])st->constants;
     // Scissor off; the rectangle covers any target (ABI 4).
     st->pipe.sc_w = st->pipe.sc_h = 0x7FFFFFFF;
+    fgpu_raster_state_t* rs = &st->pipe.rs;             // ABI 5: what OpenGL starts with
+    rs->blend_rgb = rs->blend_alpha = FGPU_BLEND_FUNC(FGPU_BLEND_ONE, FGPU_BLEND_ZERO, FGPU_BLEND_ADD);
+    rs->color_mask = 15;
+    rs->depth_func = FGPU_COMPARE_LESS;
+    rs->depth_far = 1.0f;
+    rs->alpha_func = FGPU_COMPARE_ALWAYS;
+    rs->line_width = rs->point_size = 1.0f;
+    for (int i = 0; i < 2; i++) {
+        rs->stencil[i].func = FGPU_COMPARE_ALWAYS;
+        rs->stencil[i].read_mask = rs->stencil[i].write_mask = 255;
+    }
     fgpu_layout_default(&st->layout);
     if (!g_pass) g_pass = fgpu_pass_create();     // NULL: draws run immediately
     uint64_t result = execute(st, cmd, words);
@@ -2063,7 +2293,8 @@ static uint64_t fgpu_syscall_checked(syscall_gpu_request_t* r) {
             bool skip = lazy && (r->op == SYS_GPU_CREATE_SURFACE || r->op == SYS_GPU_CREATE_BUFFER ||
                                  r->op == SYS_GPU_CREATE_PROGRAM || r->op == SYS_GPU_UPLOAD_BUFFER ||
                                  r->op == SYS_GPU_READBACK || r->op == SYS_GPU_PRESENT ||
-                                 r->op == SYS_GPU_WRITE_SURFACE);
+                                 r->op == SYS_GPU_WRITE_SURFACE || r->op == SYS_GPU_WRITE_RECT ||
+                                 r->op == SYS_GPU_READ_RECT);
             if (!skip) hw_idle();
         }
     }
@@ -2164,6 +2395,10 @@ static uint64_t fgpu_syscall_checked(syscall_gpu_request_t* r) {
         }
         case SYS_GPU_WRITE_SURFACE:
             result = op_write_surface(r, group);
+            break;
+        case SYS_GPU_WRITE_RECT:
+        case SYS_GPU_READ_RECT:
+            result = op_rect(r, group, r->op == SYS_GPU_WRITE_RECT);
             break;
         default:
             break;

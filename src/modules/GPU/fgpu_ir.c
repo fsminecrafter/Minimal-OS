@@ -26,8 +26,8 @@ typedef struct {
     const fgpu_program_t* p;
     bool overflow;
     bool exact;         // FGPU_IR_EXACT
-    src_t temp[FGPU_SHADER_MAX_TEMPS][4];
-    src_t out[1 + FGPU_SHADER_MAX_VARYINGS][4];
+    src_t temp[FGPU_GL_MAX_TEMPS][4];
+    src_t out[FGPU_BATCH_OUTPUTS][4];
     src_t wait;         // instruction this thread resumes at (as a float)
     src_t killed;       // 1.0 once a KILL hit this thread
     src_t active;       // 1.0 if the thread runs the current instruction
@@ -227,7 +227,7 @@ static src_t load(lw_t* w, uint32_t op, uint32_t aux) {
 
 // Component `comp` of a source operand word.
 static src_t read(lw_t* w, uint32_t word, uint32_t comp) {
-    uint32_t file = FGPU_OPERAND_FILE(word), index = FGPU_OPERAND_INDEX(word);
+    uint32_t file = FGPU_OPERAND_FILE(word), index = FGPU_OPERAND_INDEX_EX(word);
     uint32_t k = (FGPU_OPERAND_SWIZZLE(word) >> (2 * comp)) & 3;
     src_t s;
     switch (file) {
@@ -368,6 +368,11 @@ static src_t lower_comp(lw_t* w, uint32_t op, src_t a, src_t b, src_t c) {
         case FGPU_SOP_SIGN:
             return op3(w, FGPU_IR_SEL, 3, op2(w, FGPU_IR_SLT, zero, a), imm(w, 1.0f),
                        op3(w, FGPU_IR_SEL, 3, op2(w, FGPU_IR_SLT, a, zero), imm(w, -1.0f), zero));
+        case FGPU_SOP_TRUNC:
+            return op3(w, FGPU_IR_SEL, 3, op2(w, FGPU_IR_SLT, a, zero), neg(op1(w, FGPU_IR_FLOOR, neg(a))),
+                       op1(w, FGPU_IR_FLOOR, a));
+        case FGPU_SOP_DDX:   return op1(w, FGPU_IR_DDX, a);
+        case FGPU_SOP_DDY:   return op1(w, FGPU_IR_DDY, a);
         case FGPU_SOP_ATAN2: return atan2_(w, a, b);
         default:             return zero;
     }
@@ -379,7 +384,7 @@ static uint32_t sources_of(uint32_t op) {
         case FGPU_SOP_MOV: case FGPU_SOP_FLOOR: case FGPU_SOP_FRACT: case FGPU_SOP_SQRT:
         case FGPU_SOP_RSQ: case FGPU_SOP_EXP2: case FGPU_SOP_LOG2: case FGPU_SOP_SIN:
         case FGPU_SOP_COS: case FGPU_SOP_SIGN: case FGPU_SOP_TEX: case FGPU_SOP_KILL:
-        case FGPU_SOP_JZ:
+        case FGPU_SOP_JZ: case FGPU_SOP_DDX: case FGPU_SOP_DDY: case FGPU_SOP_TRUNC:
             return 1;
         case FGPU_SOP_MAD: case FGPU_SOP_MIX: case FGPU_SOP_CLAMP: case FGPU_SOP_SSTEP:
         case FGPU_SOP_SEL:
@@ -410,6 +415,22 @@ static void lower_inst(lw_t* w, const uint32_t* in) {
             w->killed = is_imm(w, w->killed) && imm_of(w, w->killed) == 0.0f
                             ? k : op2(w, FGPU_IR_MAX, w->killed, k);
             return;
+        }
+        case FGPU_SOP_TEXL: case FGPU_SOP_TEXB: case FGPU_SOP_TEXF: case FGPU_SOP_TEXS:
+        case FGPU_SOP_UNIFORM_LOAD: {
+            uint32_t x = op == FGPU_SOP_UNIFORM_LOAD ? ((in[3] & 0xFFFu) | ((in[3] >> 16) << 12)) : in[3];
+            src_t zero = imm(w, 0.0f);
+            fgpu_ir_inst_t t = { .op = FGPU_IR_TEX, .nsrc = 3, .aux = FGPU_IR_FETCH(op, x) };
+            t.src[0] = op == FGPU_SOP_TEXS ? zero : read(w, in[2], 0);
+            t.src[1] = op == FGPU_SOP_TEXS || op == FGPU_SOP_UNIFORM_LOAD ? zero : read(w, in[2], 1);
+            t.src[2] = op == FGPU_SOP_UNIFORM_LOAD ? zero : read(w, in[4], 0);
+            res[0] = append(w, &t);
+            for (uint32_t c = 1; c < 4; c++) {
+                fgpu_ir_inst_t tc = { .op = FGPU_IR_TEXC, .nsrc = 1, .aux = c };
+                tc.src[0] = res[0];
+                res[c] = append(w, &tc);
+            }
+            break;
         }
         case FGPU_SOP_TEX: {
             fgpu_ir_inst_t t = { .op = FGPU_IR_TEX, .nsrc = 2, .aux = in[3] };
@@ -519,11 +540,11 @@ bool fgpu_ir_lower_ex(fgpu_ir_t* ir, const fgpu_program_t* p, bool fragment, uin
     w.p = p;
     w.exact = (flags & FGPU_IR_EXACT) != 0;
     src_t zero = imm(&w, 0.0f), one = imm(&w, 1.0f);
-    for (uint32_t t = 0; t < FGPU_SHADER_MAX_TEMPS; t++)
+    for (uint32_t t = 0; t < p->h.temp_count; t++)
         for (uint32_t c = 0; c < 4; c++) w.temp[t][c] = zero;
-    uint32_t outs = fragment ? 1u : 1u + p->h.varying_count;
+    uint32_t outs = fgpu_program_outputs(p, fragment);
     for (uint32_t o = 0; o < outs; o++)
-        for (uint32_t c = 0; c < 4; c++) w.out[o][c] = (o == 0 && c == 3) ? one : zero;
+        for (uint32_t c = 0; c < 4; c++) w.out[o][c] = (c == 3 && (fragment || o == 0)) ? one : zero;
     w.wait = zero;
     w.killed = zero;
 
@@ -535,6 +556,10 @@ bool fgpu_ir_lower_ex(fgpu_ir_t* ir, const fgpu_program_t* p, bool fragment, uin
         w.active_known = reach <= pc;
         if (!w.active_known) w.active = op2(&w, FGPU_IR_SLE, w.wait, imm(&w, (float)pc));
         const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
+        if (in[0] >= FGPU_SOP_AND) {
+            *why = in[0] == FGPU_SOP_LOOP ? "loop that is not unrolled" : "integer operation";
+            return false;
+        }
         lower_inst(&w, in);
         if ((in[0] == FGPU_SOP_JMP || in[0] == FGPU_SOP_JZ) && in[1] > reach) reach = in[1];
     }
@@ -672,7 +697,7 @@ static const char* const k_names[FGPU_IR_OP_COUNT] = {
     [FGPU_IR_SEL] = "FSEL",         [FGPU_IR_TEX] = "TEX",          [FGPU_IR_TEXC] = "",
     [FGPU_IR_BUFFER_LOAD] = "LDG",
     [FGPU_IR_OUTPUT] = "",          [FGPU_IR_DISCARD] = "KIL",      [FGPU_IR_SUB] = "FADD.NEG",
-    [FGPU_IR_DIV] = "FDIV",
+    [FGPU_IR_DIV] = "FDIV",         [FGPU_IR_DDX] = "DDX",          [FGPU_IR_DDY] = "DDY",
 };
 
 void fgpu_ir_print(const fgpu_ir_t* ir, void (*line)(void* ctx, const char* text), void* ctx) {

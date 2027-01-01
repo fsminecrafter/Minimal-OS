@@ -74,7 +74,7 @@ static void run(uint32_t width, uint32_t height, int kind) {
     float tri[3][4] = { { -1, 1, 0, 0 }, { -1, -3, 0, 2 * H }, { 3, 1, 2 * W, 0 } };
     fgpu_layout_t layout = { 4, 2, { FGPU_ATTRIB(0, 2), FGPU_ATTRIB(2, 2) } };
     uint32_t* got = calloc(width * height, 4);
-    fgpu_target_t t = { got, width, NULL, 0, width, height };
+    fgpu_target_t t = { got, width, NULL, 0, width, height, false, NULL, 0 };
     fgpu_raster_draw_layout(&t, &p, &layout, &tri[0][0], 3, NULL, 3);
     uint32_t bad = 0;
     for (uint32_t i = 0; i < width * height; i++)

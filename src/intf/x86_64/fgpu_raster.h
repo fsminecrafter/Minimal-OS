@@ -22,6 +22,10 @@ typedef struct {
     float* depth;               // may be NULL
     uint32_t depth_pitch;       // in floats
     uint32_t width, height;
+    // ABI 5
+    bool alpha;                 // color keeps alpha (ARGB8888)
+    uint8_t* stencil;           // may be NULL
+    uint32_t stencil_pitch;     // in bytes
 } fgpu_target_t;
 
 // Where each attribute sits in a vertex (FGPU_OP_SET_VERTEX_LAYOUT).
@@ -46,7 +50,22 @@ typedef struct {
     // fgpu_raster_clear_rect() / fgpu_pass_clear_rect(), to clears.
     uint32_t scissor;                   // 0 = off
     int32_t sc_x, sc_y, sc_w, sc_h;
+    // ABI 5: used by fgpu_pass_draw_primitives() only.
+    fgpu_raster_state_t rs;
 } fgpu_pipeline_t;
+
+// Where the attributes of an fgpu_pass_draw_primitives() come from.
+typedef struct {
+    const uint8_t* data;        // NULL: `value` for every vertex
+    uint64_t size;              // bytes at data; elements outside read as 0, 0, 0, 1
+    uint64_t offset;
+    uint32_t stride, format, divisor;
+    float value[4];
+} fgpu_attrib_source_t;
+
+typedef struct {
+    fgpu_attrib_source_t a[FGPU_GL_MAX_ATTRIBS];
+} fgpu_sources_t;
 
 /* Several cores. The rasterizer splits a draw into parts (groups of
  * triangles for the vertex stage, bands of rows for rasterization; each
@@ -146,6 +165,14 @@ void fgpu_pass_draw_layout(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu
 // cannot be merged into the pass), then the rectangle is cleared right away.
 void fgpu_pass_clear_rect(fgpu_pass_t* pass, const fgpu_target_t* t, uint32_t flags, uint32_t color,
                           float depth, int32_t x, int32_t y, int32_t w, int32_t h);
+// FGPU_OP_DRAW_PRIMITIVES: p->shader must be set, `indices` is the index data at
+// index_offset (index_avail bytes) or NULL. Always the binned path.
+void fgpu_pass_draw_primitives(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu_pipeline_t* p,
+                               const fgpu_sources_t* sources, const fgpu_primitives_t* prim,
+                               const void* indices, uint64_t index_avail);
+// FGPU_OP_CLEAR_MASKED inside a rectangle.
+void fgpu_pass_clear_masked(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu_clear_t* c,
+                            int32_t x, int32_t y, int32_t w, int32_t h);
 // Renders what is pending. Returns the triangles drawn (the value
 // fgpu_raster_draw_layout() returns) by everything since the last flush.
 uint32_t fgpu_pass_flush(fgpu_pass_t* pass);

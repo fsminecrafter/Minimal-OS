@@ -872,6 +872,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/bootcfg_tests
 	./build/tests/host/edid_tests
 	./build/tests/host/minimafs_tests
+	bash tests/host/gl/run.sh
 
 build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules/Audio/audio_streams.c $(header_files)
 	mkdir -p $(dir $@)

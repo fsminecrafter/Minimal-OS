@@ -18,7 +18,6 @@
  * instructions.
  */
 
-#define VS_OUTPUTS (1u + FGPU_SHADER_MAX_VARYINGS)
 
 /* ---------------------------------------------------------------- math */
 
@@ -135,12 +134,30 @@ typedef struct {
     const uint32_t* px;
     int32_t w, h;
     size_t pitch;
-    bool clamp;
+    uint32_t flags;             // FGPU_TEXTURE_CLAMP_U ... MIRROR_V
+    bool depth;
 } level_t;
+
+static inline uint32_t wrap_flags(uint32_t f) {
+    return (f & FGPU_TEXTURE_CLAMP) ? (FGPU_TEXTURE_CLAMP_U | FGPU_TEXTURE_CLAMP_V) : f;
+}
+
+static inline int32_t wrap(int32_t x, int32_t n, bool clamp, bool mirror) {
+    if (clamp) return x < 0 ? 0 : (x >= n ? n - 1 : x);
+    if ((uint32_t)x < (uint32_t)n) return x;
+    if (mirror) {
+        x %= 2 * n;
+        if (x < 0) x += 2 * n;
+        return x < n ? x : 2 * n - 1 - x;
+    }
+    x %= n;
+    return x < 0 ? x + n : x;
+}
 
 static inline level_t level_of(const fgpu_texture_t* t, uint32_t k) {
     level_t l;
-    l.clamp = (t->flags & FGPU_TEXTURE_CLAMP) != 0;
+    l.flags = wrap_flags(t->flags);
+    l.depth = t->depth != 0;
     if (k == 0) {
         l.px = t->pixels; l.w = (int32_t)t->width; l.h = (int32_t)t->height; l.pitch = t->pitch;
     } else {
@@ -154,18 +171,14 @@ static inline level_t level_of(const fgpu_texture_t* t, uint32_t k) {
 }
 
 static inline void texel(const level_t* t, int32_t x, int32_t y, float out[4]) {
-    if (t->clamp) {
-        if (x < 0) x = 0;
-        if (y < 0) y = 0;
-        if (x >= t->w) x = t->w - 1;
-        if (y >= t->h) y = t->h - 1;
-    } else {
-        x %= t->w;
-        y %= t->h;
-        if (x < 0) x += t->w;
-        if (y < 0) y += t->h;
-    }
+    x = wrap(x, t->w, t->flags & FGPU_TEXTURE_CLAMP_U, t->flags & FGPU_TEXTURE_MIRROR_U);
+    y = wrap(y, t->h, t->flags & FGPU_TEXTURE_CLAMP_V, t->flags & FGPU_TEXTURE_MIRROR_V);
     uint32_t p = t->px[(size_t)y * t->pitch + (size_t)x];
+    if (t->depth) {
+        out[0] = out[1] = out[2] = bits_to_float(p);
+        out[3] = 1.0f;
+        return;
+    }
     const float k = 1.0f / 255.0f;
     out[0] = (float)((p >> 16) & 255u) * k;
     out[1] = (float)((p >> 8) & 255u) * k;
@@ -197,6 +210,12 @@ static inline void sample_level(const level_t* t, float u, float v, bool linear,
     }
 }
 
+// The filter for a magnified texture: the flags may ask for another one.
+static inline bool mag_linear(uint32_t flags) {
+    if (flags & FGPU_TEXTURE_MAG_NEAREST) return false;
+    return (flags & (FGPU_TEXTURE_LINEAR | FGPU_TEXTURE_MAG_LINEAR)) != 0;
+}
+
 void fgpu_texture_sample(const fgpu_texture_t* t, float u, float v, float out[4]) {
     if (!t || !t->pixels || !t->width || !t->height) {
         out[0] = out[1] = out[2] = 0.0f;
@@ -212,8 +231,9 @@ void fgpu_texture_sample(const fgpu_texture_t* t, float u, float v, float out[4]
 
 // Does sampling this texture depend on the level of detail?
 static inline bool texture_uses_lod(const fgpu_texture_t* t) {
-    return t && t->pixels && t->mip_count > 1 &&
-           (t->flags & (FGPU_TEXTURE_MIP_NEAREST | FGPU_TEXTURE_MIP_LINEAR));
+    if (!t || !t->pixels) return false;
+    if (t->flags & (FGPU_TEXTURE_MAG_NEAREST | FGPU_TEXTURE_MAG_LINEAR)) return true;
+    return t->mip_count > 1 && (t->flags & (FGPU_TEXTURE_MIP_NEAREST | FGPU_TEXTURE_MIP_LINEAR));
 }
 
 bool fgpu_texture_has_mips(const fgpu_texture_t* t) { return texture_uses_lod(t); }
@@ -230,12 +250,17 @@ void fgpu_texture_sample_lod(const fgpu_texture_t* t, float u, float v, float lo
     if (!(lod == lod)) lod = 0.0f;                  // NaN
     if (lod < t->min_lod) lod = t->min_lod;
     if (t->max_lod > 0.0f && lod > t->max_lod) lod = t->max_lod;
-    float last = (float)(t->mip_count - 1);
     if (!(lod > 0.0f)) {                            // magnification: the base level
+        level_t l = level_of(t, 0);
+        sample_level(&l, u, v, mag_linear(t->flags), out);
+        return;
+    }
+    if (t->mip_count <= 1 || !(t->flags & (FGPU_TEXTURE_MIP_NEAREST | FGPU_TEXTURE_MIP_LINEAR))) {
         level_t l = level_of(t, 0);
         sample_level(&l, u, v, linear, out);
         return;
     }
+    float last = (float)(t->mip_count - 1);
     if (lod > last) lod = last;
     if (t->flags & FGPU_TEXTURE_MIP_LINEAR) {
         uint32_t k0 = (uint32_t)m_floor(lod);
@@ -281,6 +306,33 @@ void fgpu_texture_sample_batch(const fgpu_texture_t* t, const float* u, const fl
         float px[4];
         if (lod) fgpu_texture_sample_lod(t, u[l], v[l], quad_lod(t, u, v, l), px);
         else fgpu_texture_sample(t, u[l], v[l], px);
+        for (int c = 0; c < 4; c++) out[c * FGPU_LANES + l] = px[c];
+    }
+}
+
+void fgpu_texture_op_batch(const fgpu_texture_t* t, uint32_t op, const float* u, const float* v,
+                           const float* w, uint32_t lanes, bool quads, float* out) {
+    bool bound = t && t->pixels && t->width && t->height;
+    uint32_t levels = bound && t->mip_count > 1 ? t->mip_count : 1;
+    for (uint32_t l = 0; l < lanes; l++) {
+        float px[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        if (op == FGPU_SOP_TEXF || op == FGPU_SOP_TEXS) {
+            uint32_t k = bound && w[l] >= 1.0f ? (w[l] < (float)levels ? (uint32_t)w[l] : levels) : 0;
+            if (bound && k < levels) {
+                level_t lv = level_of(t, k);
+                if (op == FGPU_SOP_TEXS) {
+                    px[0] = (float)lv.w;
+                    px[1] = (float)lv.h;
+                } else if (u[l] > -1.0f && v[l] > -1.0f && u[l] < (float)lv.w && v[l] < (float)lv.h) {
+                    texel(&lv, (int32_t)u[l], (int32_t)v[l], px);
+                }
+            }
+        } else if (op == FGPU_SOP_TEXL) {
+            fgpu_texture_sample_lod(t, u[l], v[l], w[l], px);
+        } else {
+            float lod = quads && bound ? quad_lod(t, u, v, l) + w[l] : w[l];
+            fgpu_texture_sample_lod(t, u[l], v[l], lod, px);
+        }
         for (int c = 0; c < 4; c++) out[c * FGPU_LANES + l] = px[c];
     }
 }
@@ -346,7 +398,8 @@ void fgpu_mip_generate(uint32_t* pixels, uint32_t width, uint32_t height, uint32
 /* ---------------------------------------------------------- validation */
 
 static bool op_has_dst(uint32_t op) {
-    return op != FGPU_SOP_NOP && op != FGPU_SOP_KILL && op != FGPU_SOP_JMP && op != FGPU_SOP_JZ;
+    return op != FGPU_SOP_NOP && op != FGPU_SOP_KILL && op != FGPU_SOP_JMP && op != FGPU_SOP_JZ &&
+           op != FGPU_SOP_LOOP;
 }
 
 // Which of a, b, c each opcode reads (bit 0 = a).
@@ -361,13 +414,29 @@ static const uint8_t k_op_sources[FGPU_SOP_COUNT] = {
     [FGPU_SOP_SEQ] = 3, [FGPU_SOP_SNE] = 3, [FGPU_SOP_SEL] = 7, [FGPU_SOP_MOD] = 3,
     [FGPU_SOP_SIGN] = 1, [FGPU_SOP_ATAN2] = 3, [FGPU_SOP_TEX] = 1, [FGPU_SOP_KILL] = 1,
     [FGPU_SOP_JMP] = 0, [FGPU_SOP_JZ] = 1, [FGPU_SOP_BUFFER_LOAD] = 1,
+    [FGPU_SOP_DDX] = 1, [FGPU_SOP_DDY] = 1, [FGPU_SOP_TEXL] = 5, [FGPU_SOP_TEXB] = 5,
+    [FGPU_SOP_TEXF] = 5, [FGPU_SOP_TEXS] = 4, [FGPU_SOP_UNIFORM_LOAD] = 1, [FGPU_SOP_TRUNC] = 1,
+    [FGPU_SOP_AND] = 3, [FGPU_SOP_OR] = 3, [FGPU_SOP_XOR] = 3, [FGPU_SOP_SHL] = 3,
+    [FGPU_SOP_SHR] = 3, [FGPU_SOP_LOOP] = 0,
 };
 
 static inline uint32_t op_sources(uint32_t op) { return k_op_sources[op]; }
 
 static bool check_src(const fgpu_shader_header_t* h, uint32_t w, bool fragment) {
-    uint32_t file = FGPU_OPERAND_FILE(w), index = FGPU_OPERAND_INDEX(w);
-    if (w & ~0x3FFFFFu) return false;           // unknown modifier bits
+    bool v2 = h->version != FGPU_SHADER_VERSION;
+    uint32_t file = FGPU_OPERAND_FILE(w), index = FGPU_OPERAND_INDEX_EX(w);
+    if (w & ~(v2 ? 0x3FFFFFFu : 0x3FFFFFu)) return false;           // unknown modifier bits
+    if (v2) {
+        switch (file) {
+            case FGPU_FILE_TEMP:    return index < h->temp_count;
+            case FGPU_FILE_INPUT:   return fragment ? index < h->varying_count : index < FGPU_GL_MAX_ATTRIBS;
+            case FGPU_FILE_OUTPUT:  return index < (fragment ? 2u : 2u + h->varying_count);
+            case FGPU_FILE_UNIFORM: return index < h->uniform_count;
+            case FGPU_FILE_CONST:   return index < h->const_count;
+            case FGPU_FILE_SPECIAL: return index < (fragment ? 3u : 1u);
+            default:                return false;
+        }
+    }
     switch (file) {
         case FGPU_FILE_TEMP:    return index < h->temp_count;
         case FGPU_FILE_INPUT:   return fragment ? index < h->varying_count : index < FGPU_MAX_ATTRIBS;
@@ -384,16 +453,20 @@ static bool check_stage(const fgpu_shader_header_t* h, const uint32_t* code, uin
     for (uint32_t pc = 0; pc < count; pc++) {
         const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
         uint32_t op = in[0] & 0xFF;
-        if ((in[0] & ~0xFFu) || op >= FGPU_SOP_COUNT) { *why = "unknown opcode"; return false; }
+        bool v2 = h->version != FGPU_SHADER_VERSION;
+        if ((in[0] & ~0xFFu) || op >= (v2 ? (uint32_t)FGPU_SOP_COUNT : (uint32_t)FGPU_SOP_COUNT_V1)) { *why = "unknown opcode"; return false; }
         if (op == FGPU_SOP_KILL && !fragment) { *why = "discard in vertex stage"; return false; }
         if (op == FGPU_SOP_JMP || op == FGPU_SOP_JZ) {
             // Forward only, so every program terminates.
             if (in[1] <= pc || in[1] > count) { *why = "bad jump target"; return false; }
+        } else if (op == FGPU_SOP_LOOP) {
+            if (in[1] > pc) { *why = "bad jump target"; return false; }     // counted: see run()
         } else if (op_has_dst(op)) {
             uint32_t d = in[1], file = FGPU_OPERAND_FILE(d), index = FGPU_OPERAND_INDEX(d);
             if ((d & ~0xFFFFu) || !FGPU_DST_MASK(d)) { *why = "bad destination"; return false; }
             bool ok = (file == FGPU_FILE_TEMP && index < h->temp_count) ||
-                      (file == FGPU_FILE_OUTPUT && index < (fragment ? 1u : 1u + h->varying_count));
+                      (file == FGPU_FILE_OUTPUT && index < (v2 ? (fragment ? 2u : 2u + h->varying_count)
+                                                               : (fragment ? 1u : 1u + h->varying_count)));
             if (!ok) { *why = "bad destination register"; return false; }
         }
         uint32_t used = op_sources(op);
@@ -401,7 +474,12 @@ static bool check_stage(const fgpu_shader_header_t* h, const uint32_t* code, uin
             if (!(used & (1u << k))) continue;
             if (!check_src(h, in[2 + k], fragment)) { *why = "bad source register"; return false; }
         }
-        if (op == FGPU_SOP_TEX && in[3] >= FGPU_TEXTURE_UNITS) { *why = "bad texture unit"; return false; }
+        if ((op == FGPU_SOP_DDX || op == FGPU_SOP_DDY) && !fragment) { *why = "derivative in vertex stage"; return false; }
+        if (op == FGPU_SOP_UNIFORM_LOAD && ((in[3] & 0xFFFFu) + (in[3] >> 16) > h->uniform_count)) {
+            *why = "bad uniform range";
+            return false;
+        }
+        if ((op == FGPU_SOP_TEX || (op >= FGPU_SOP_TEXL && op <= FGPU_SOP_TEXS)) && in[3] >= FGPU_TEXTURE_UNITS) { *why = "bad texture unit"; return false; }
         if (op == FGPU_SOP_BUFFER_LOAD &&
             (in[3] >= FGPU_MAX_STORAGE_BUFFERS || !(h->storage_buffer_mask & (1u << in[3])))) {
             *why = "bad storage buffer binding";
@@ -419,15 +497,19 @@ bool fgpu_program_check(const void* blob, uint32_t bytes, fgpu_program_t* out, c
         ((uintptr_t)blob & 3)) { *why = "too small"; return false; }
     const fgpu_shader_header_t* h = (const fgpu_shader_header_t*)blob;
     uint32_t words = bytes / 4;
-    if (h->magic != FGPU_SHADER_MAGIC || h->version != FGPU_SHADER_VERSION) { *why = "not an FGSL program"; return false; }
+    if (h->magic != FGPU_SHADER_MAGIC ||
+        (h->version != FGPU_SHADER_VERSION && h->version != FGPU_SHADER_VERSION_GL)) { *why = "not an FGSL program"; return false; }
     if (h->size != bytes) { *why = "size mismatch"; return false; }
-    if (h->vs_count == 0 || h->fs_count == 0 ||
-        h->vs_count > FGPU_SHADER_MAX_INSTRUCTIONS || h->fs_count > FGPU_SHADER_MAX_INSTRUCTIONS) {
+    bool v2 = h->version != FGPU_SHADER_VERSION;
+    uint32_t max_inst = v2 ? FGPU_GL_MAX_INSTRUCTIONS : FGPU_SHADER_MAX_INSTRUCTIONS;
+    if (h->vs_count == 0 || h->fs_count == 0 || h->vs_count > max_inst || h->fs_count > max_inst) {
         *why = "bad instruction count"; return false;
     }
-    if (h->temp_count > FGPU_SHADER_MAX_TEMPS || h->varying_count > FGPU_SHADER_MAX_VARYINGS ||
-        h->uniform_count > FGPU_SHADER_MAX_UNIFORMS || h->const_count > FGPU_SHADER_MAX_CONSTANTS ||
-        (h->attrib_mask >> FGPU_MAX_ATTRIBS) || (h->texture_mask >> FGPU_TEXTURE_UNITS) ||
+    if (h->temp_count > (v2 ? FGPU_GL_MAX_TEMPS : FGPU_SHADER_MAX_TEMPS) ||
+        h->varying_count > (v2 ? FGPU_GL_MAX_VARYINGS : FGPU_SHADER_MAX_VARYINGS) ||
+        h->uniform_count > (v2 ? FGPU_GL_MAX_UNIFORMS : FGPU_SHADER_MAX_UNIFORMS) ||
+        h->const_count > (v2 ? FGPU_GL_MAX_CONSTANTS : FGPU_SHADER_MAX_CONSTANTS) ||
+        (h->attrib_mask >> (v2 ? FGPU_GL_MAX_ATTRIBS : FGPU_MAX_ATTRIBS)) || (h->texture_mask >> FGPU_TEXTURE_UNITS) ||
         (h->storage_buffer_mask >> FGPU_MAX_STORAGE_BUFFERS)) {
         *why = "limits exceeded"; return false;
     }
@@ -488,7 +570,7 @@ static const float k_zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 // has modifiers.
 static inline __attribute__((always_inline))
 void operand(vm_t* vm, uint32_t w, uint32_t need, row_t tmp[4], const float* rows[4]) {
-    uint32_t file = FGPU_OPERAND_FILE(w), index = FGPU_OPERAND_INDEX(w);
+    uint32_t file = FGPU_OPERAND_FILE(w), index = FGPU_OPERAND_INDEX_EX(w);
     uint32_t sw = FGPU_OPERAND_SWIZZLE(w);
     bool mods = (w & (FGPU_SRC_ABS | FGPU_SRC_NEGATE)) != 0;
     const float (*lanes)[L] = NULL;             // per-lane register, [comp][lane]
@@ -671,10 +753,28 @@ static inline bool reads(uint32_t w, uint32_t d) {
     return (w & 0xFFFu) == (d & 0xFFFu);
 }
 
+// Integers live in floats; values that do not fit become 0. Values from 2^31 up are
+// unsigned ones: they keep their bits.
+static inline int32_t to_int(float x) {
+    if (x >= 2147483648.0f && x < 4294967296.0f) return (int32_t)(uint32_t)x;
+    return (x > -2147483648.0f && x < 2147483648.0f) ? (int32_t)x : 0;
+}
+
+void fgpu_uniform_load_batch(const float (*uniforms)[4], uint32_t range, const float* index,
+                             uint32_t lanes, float* out) {
+    uint32_t first = range & 0xFFFFu, count = range >> 16;
+    for (uint32_t l = 0; l < lanes; l++) {
+        float i = index[l];
+        const float* r = uniforms && i > -1.0f && i < (float)count ? uniforms[first + (uint32_t)(int32_t)i] : k_zero;
+        for (int c = 0; c < 4; c++) out[c * L + l] = r[c];
+    }
+}
+
 static uint32_t run(vm_t* vm, const uint32_t* code, uint32_t count, uint32_t live) {
     uint32_t wait[L];
     for (int l = 0; l < L; l++) wait[l] = 0;
     uint32_t pc = 0, active = live;
+    uint32_t loops = 0;
     uint32_t wake = count;      // the next instruction a waiting lane resumes at
     const uint32_t all = (1u << L) - 1;
     while (pc < count && live) {
@@ -703,6 +803,28 @@ static uint32_t run(vm_t* vm, const uint32_t* code, uint32_t count, uint32_t liv
                 for (int l = 0; l < L; l++) if (active & (1u << l)) wait[l] = in[1];
                 control = true;
                 break;
+            case FGPU_SOP_LOOP:
+                // Back to the start of a loop for the lanes still in it; the others wait
+                // behind it. A shader that never ends is cut off.
+                if (++loops >= FGPU_GL_MAX_LOOPS) break;
+                for (int l = 0; l < L; l++) if (active & (1u << l)) wait[l] = in[1];
+                pc = in[1];
+                control = true;
+                break;
+            case FGPU_SOP_TEXL: case FGPU_SOP_TEXB: case FGPU_SOP_TEXF: case FGPU_SOP_TEXS: {
+                if (op != FGPU_SOP_TEXS) operand(vm, in[2], 3, vm->ops[0], a);
+                operand(vm, in[4], 1, vm->ops[2], cc);
+                fgpu_texture_op_batch(vm->textures ? &vm->textures[in[3]] : NULL, op, a[0],
+                                      op == FGPU_SOP_TEXS ? a[0] : a[1], cc[0], L, vm->b->quad != 0, &vm->res[0][0]);
+                store(vm, in[1], active);
+                break;
+            }
+            case FGPU_SOP_UNIFORM_LOAD: {
+                operand(vm, in[2], 1, vm->ops[0], a);
+                fgpu_uniform_load_batch(vm->uniforms, in[3], a[0], L, &vm->res[0][0]);
+                store(vm, in[1], active);
+                break;
+            }
             case FGPU_SOP_JZ:
                 operand(vm, in[2], 1, vm->ops[0], a);
                 for (int l = 0; l < L; l++)
@@ -809,6 +931,18 @@ static uint32_t run(vm_t* vm, const uint32_t* code, uint32_t count, uint32_t liv
                     case FGPU_SOP_MOD:   VEACH(vsel(B != vsplat(0.0f), A - B * vfloor(vdiv(A, B)), vsplat(0.0f))); break;
                     case FGPU_SOP_SIGN:  VEACH(vsel(A > vsplat(0.0f), vsplat(1.0f), vsel(A < vsplat(0.0f), vsplat(-1.0f), vsplat(0.0f)))); break;
                     case FGPU_SOP_ATAN2: EACH_SLOW(m_atan2(A[l], B[l])); break;
+                    case FGPU_SOP_TRUNC: VEACH(vsel(A < vsplat(0.0f), -vfloor(-A), vfloor(A))); break;
+                    case FGPU_SOP_DDX:
+                        EACH(vm->b->quad ? A[l | 1] - A[l & ~1] : 0.0f);
+                        break;
+                    case FGPU_SOP_DDY:
+                        EACH(vm->b->quad ? A[l | 2] - A[l & ~2] : 0.0f);
+                        break;
+                    case FGPU_SOP_AND:   EACH((float)(to_int(A[l]) & to_int(B[l]))); break;
+                    case FGPU_SOP_OR:    EACH((float)(to_int(A[l]) | to_int(B[l]))); break;
+                    case FGPU_SOP_XOR:   EACH((float)(to_int(A[l]) ^ to_int(B[l]))); break;
+                    case FGPU_SOP_SHL:   EACH((float)(int32_t)((uint32_t)to_int(A[l]) << (to_int(B[l]) & 31))); break;
+                    case FGPU_SOP_SHR:   EACH((float)(to_int(A[l]) >> (to_int(B[l]) & 31))); break;
                     default:             VEACH(vsplat(0.0f)); break;
                 }
                 if (!direct) store(vm, in[1], active);
@@ -830,7 +964,7 @@ static uint32_t run(vm_t* vm, const uint32_t* code, uint32_t count, uint32_t liv
 
 void fgpu_shader_batch_reset(fgpu_shader_batch_t* b, uint32_t temps) {
     // Registers start at zero: a shader must never see old data.
-    if (temps > FGPU_SHADER_MAX_TEMPS) temps = FGPU_SHADER_MAX_TEMPS;
+    if (temps > FGPU_GL_MAX_TEMPS) temps = FGPU_GL_MAX_TEMPS;
     float* t = &b->temp[0][0][0];
     for (size_t i = 0; i < (size_t)temps * 4 * L; i++) t[i] = 0.0f;
 }
@@ -852,7 +986,7 @@ uint32_t fgpu_shader_run_batch_buffers(const fgpu_program_t* p, bool fragment, f
     vm.consts = p->consts;
     vm.textures = textures;
     vm.storage_buffers = storage_buffers;
-    uint32_t outs = fragment ? 1u : 1u + p->h.varying_count;
+    uint32_t outs = fgpu_program_outputs(p, fragment);
     for (uint32_t o = 0; o < outs; o++) {
         for (int c = 0; c < 4; c++) {
             float v = (c == 3 && (fragment || o == 0)) ? 1.0f : 0.0f;

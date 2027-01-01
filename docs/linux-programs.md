@@ -126,6 +126,11 @@ QEMU with 1 and with 4 CPUs. It passes on Linux too, which shows that the checks
 back. With `--java` it also compiles and runs `tests/linux/JTest.java` on Minimal-OS, and
 `GlTest.java` with LWJGL 3.3.6 (4 MB, downloaded once).
 
+Without KVM, QEMU sometimes breaks Java: Java replaces instructions while other processors
+run them, which is fine on a real processor, but QEMU reads an instruction byte by byte and can
+get half of each. `ci-linux` then runs the Java test again and says so. The sign of it in
+Java's report is that the address of the fault fits such a mix of the bytes at `pc`.
+
 ```bash
 bash tests/host/gl/run.sh
 ```

@@ -149,6 +149,25 @@ def run(label, iso, cpus, memory, commands, verdict, seconds):
             vm.wait()
 
 
+def run_java(label, *rest):
+    """run(), and again when QEMU broke the program (docs/linux-programs.md, "Tests").
+
+    Java writes over instructions that other processors are running; a real one reads
+    each in one piece. QEMU without KVM reads them byte by byte and now and then runs half
+    of the old and half of the new one, and Java stops with a fatal error."""
+    broken = 0
+    while True:
+        result = run(label, *rest)
+        with open(os.path.join(OUT, label + '.log'), 'rb') as f:
+            crash = b'A fatal error has been detected by the Java' in f.read()
+        if result[1] or not crash or os.access('/dev/kvm', os.W_OK) or broken == 3:
+            break
+        broken += 1
+        os.replace(os.path.join(OUT, label + '.log'), os.path.join(OUT, '%s.crash%d.log' % (label, broken)))
+    note = 'after %d crash(es) in Java, see %s.crash1.log' % (broken, label) if broken else ''
+    return (*result[:2], '; '.join(filter(None, (result[2], note))), result[3])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--java', action='store_true')
@@ -183,13 +202,13 @@ def main():
                              't/JTest.java': os.path.join(TOP, 'tests', 'linux', 'JTest.java'),
                              't/GlTest.java': os.path.join(TOP, 'tests', 'linux', 'GlTest.java'),
                              **{'t/jars/' + name: path for name, path in jars.items()}}, 700)
-        results.append(run('java-4cpu', big, 4, '3000M',
-                           ['run 0:/java/bin/javac -d 0:/t/c 0:/t/JTest.java', 'run 0:/java/bin/java -cp 0:/t/c JTest'],
-                           rb'JTEST PASS', 150))
-        results.append(run('lwjgl-4cpu', big, 4, '3000M',
-                           ['run 0:/java/bin/javac -cp /t/jars/* -d /t/c /t/GlTest.java',
-                            'run 0:/java/bin/java --enable-native-access=ALL-UNNAMED -cp /t/c:/t/jars/* GlTest 10'],
-                           rb'GLTEST PASS', 150))
+        results.append(run_java('java-4cpu', big, 4, '3000M',
+                                ['run 0:/java/bin/javac -d 0:/t/c 0:/t/JTest.java', 'run 0:/java/bin/java -cp 0:/t/c JTest'],
+                                rb'JTEST PASS', 150))
+        results.append(run_java('lwjgl-4cpu', big, 4, '3000M',
+                                ['run 0:/java/bin/javac -cp /t/jars/* -d /t/c /t/GlTest.java',
+                                 'run 0:/java/bin/java --enable-native-access=ALL-UNNAMED -cp /t/c:/t/jars/* GlTest 10'],
+                                rb'GLTEST PASS', 150))
     for label, good, why, took in results:
         print('%-14s %s  %.0f s  %s' % (label, 'PASS' if good else 'FAIL', took, why))
     sys.exit(0 if all(r[1] for r in results) else 1)

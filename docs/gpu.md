@@ -122,8 +122,8 @@ it; `fgpu_abi.h` ("OpenGL state") has the details:
 threads of a program share its surfaces, buffers and shaders, and a thread
 that ends frees nothing. They live in one table per type (grown on
 demand); a handle encodes slot, type and a generation, so a stale or
-wrong-type handle is not found. Each program may hold 1024 surfaces, 4096
-buffers and 1024 shader programs. Each program has a context: a lock (its
+wrong-type handle is not found. Each program may hold 8192 surfaces, 16384
+buffers and 4096 shader programs. Each program has a context: a lock (its
 calls and queued buffers run one at a time), its counts, its fences.
 Drawing and presenting share one render lock (the CPU rasterizer keeps one
 pass and per-worker scratch). With the CPU backend alone, creating,

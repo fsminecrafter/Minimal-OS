@@ -50,10 +50,15 @@ context_switch:
     mov dword [rdx], 0
 .no_on_cpu:
     
+    ; Where to go on is read before popfq turns interrupts on, and waits on the
+    ; new stack. A timer interrupt right after popfq may switch away from this
+    ; process, and that saves a new regs[7] over it: a process that runs for the
+    ; first time then came back to return_point instead of its start, and the
+    ; "ret" there took a 0 from its empty stack.
+    push qword [rsi + 0x0000000000000090 + 7*8]
     push qword [rsi + 0x0000000000000090 + 8*8]
     popfq
-    
-    jmp qword [rsi + 0x0000000000000090 + 7*8]
+    ret
 
 return_point:
     ret

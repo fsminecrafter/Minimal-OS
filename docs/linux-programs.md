@@ -138,12 +138,17 @@ card played. `drvtest.c` reads a second drive with 12,000 files in one folder. W
 also compiles and runs `tests/linux/JTest.java` on Minimal-OS, and with LWJGL 3.3.6
 (downloaded once) `GlTest.java` and `AlTest.java`, which plays a tone with OpenAL.
 
-Without KVM, QEMU sometimes breaks Java: Java replaces instructions while other processors
-run them, which is fine on a real processor, but QEMU reads an instruction byte by byte and can
-get half of each. `ci-linux` then runs the Java test again and says so. The sign of it in
-Java's report is that the address of the fault fits such a mix of the bytes at `pc`.
-Real Linux crashes as often there: starting Java with a 69 MB program archive failed in 2 of 19 runs
-on Ubuntu's kernel 6.8 and in 2 of 8 on Minimal-OS (QEMU 8.2.2, 4 processors).
+Without KVM, QEMU breaks Java in two ways. Both happen on real Linux as well (Ubuntu's kernel 6.8
+in the same QEMU), and neither on a real processor:
+
+| QEMU | What goes wrong | What helps |
+| --- | --- | --- |
+| 8.2.2, always | An instruction that starts in the last two bytes of a page keeps its old constant after the constant, on the next page, was changed. Java then uses the address an object had before the garbage collector moved it | A newer QEMU: 10.1.2 does not do it |
+| 10.1.2 too, with `-accel tcg,thread=multi`, which is the default | Java replaces instructions while other processors run them, and QEMU can read half of each. 7 of 20 starts of Java failed on Linux with 4 processors | `-accel tcg,thread=single`, which is slower |
+
+For a long run of a Java program, use the newer QEMU with `thread=single`. `ci-linux` keeps the
+parallel processors, because they find mistakes in the kernel, runs a Java test again when it
+ended this way, and says so. `QEMU=/path/to/qemu-system-x86_64` chooses the QEMU it uses.
 
 ```bash
 bash tests/host/gl/run.sh

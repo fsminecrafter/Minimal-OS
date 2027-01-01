@@ -146,7 +146,7 @@ def run(label, iso, cpus, memory, commands, verdict, seconds, tones=(), disk=Non
     with tempfile.TemporaryDirectory() as tmp, open(os.path.join(OUT, label + '.log'), 'wb') as log:
         path = os.path.join(tmp, 'serial')
         accel = ['-accel', 'kvm', '-cpu', 'host'] if os.access('/dev/kvm', os.W_OK) else ['-cpu', 'max']
-        vm = subprocess.Popen(['qemu-system-x86_64', *accel, '-smp', str(cpus), '-m', memory, '-cdrom', iso,
+        vm = subprocess.Popen([os.environ.get('QEMU', 'qemu-system-x86_64'), *accel, '-smp', str(cpus), '-m', memory, '-cdrom', iso,
                                '-boot', 'd', '-display', 'none', '-monitor', 'none', '-no-reboot', *sound, *more,
                                '-serial', 'unix:%s,server=on,wait=on' % path],
                               stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

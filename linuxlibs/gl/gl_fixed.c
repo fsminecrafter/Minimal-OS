@@ -141,7 +141,7 @@ void glLightfv(GLenum l, GLenum what, const GLfloat* v) {
     }
 }
 static float int_color(GLint v) { return (float)(((double)v * 2.0 + 1.0) / 4294967295.0); }
-void glLightf(GLenum l, GLenum what, GLfloat v) { glLightfv(l, what, &v); }
+void glLightf(GLenum l, GLenum what, GLfloat v) { glLightfv(l, what, (GLfloat[4]){ v }); }
 void glLighti(GLenum l, GLenum what, GLint v) { glLightf(l, what, (GLfloat)v); }
 void glLightiv(GLenum l, GLenum what, const GLint* v) {
     float f[4] = { 0 };
@@ -177,7 +177,7 @@ void glLightModelfv(GLenum what, const GLfloat* v) {
         default: ERR(GL_INVALID_ENUM, "glLightModel 0x%x", what);
     }
 }
-void glLightModelf(GLenum what, GLfloat v) { glLightModelfv(what, &v); }
+void glLightModelf(GLenum what, GLfloat v) { glLightModelfv(what, (GLfloat[4]){ v }); }
 void glLightModeli(GLenum what, GLint v) { glLightModelf(what, (GLfloat)v); }
 void glLightModeliv(GLenum what, const GLint* v) { float f[4]; for (int i = 0; i < 4; i++) f[i] = what == GL_LIGHT_MODEL_AMBIENT ? int_color(v[i]) : i ? 0 : (float)v[0]; glLightModelfv(what, f); }
 void glMaterialfv(GLenum face, GLenum what, const GLfloat* v) {
@@ -195,7 +195,7 @@ void glMaterialfv(GLenum face, GLenum what, const GLfloat* v) {
         }
     }
 }
-void glMaterialf(GLenum face, GLenum what, GLfloat v) { glMaterialfv(face, what, &v); }
+void glMaterialf(GLenum face, GLenum what, GLfloat v) { glMaterialfv(face, what, (GLfloat[4]){ v }); }
 void glMateriali(GLenum face, GLenum what, GLint v) { glMaterialf(face, what, (GLfloat)v); }
 void glMaterialiv(GLenum face, GLenum what, const GLint* v) { float f[4] = { (float)v[0], 0, 0, 0 }; if (what != GL_SHININESS) for (int i = 0; i < 4; i++) f[i] = int_color(v[i]); glMaterialfv(face, what, f); }
 void glGetMaterialfv(GLenum face, GLenum what, GLfloat* out) {
@@ -235,7 +235,7 @@ void glFogfv(GLenum what, const GLfloat* v) {
         default: ERR(GL_INVALID_ENUM, "glFog 0x%x", what);
     }
 }
-void glFogf(GLenum what, GLfloat v) { glFogfv(what, &v); }
+void glFogf(GLenum what, GLfloat v) { glFogfv(what, (GLfloat[4]){ v }); }
 void glFogi(GLenum what, GLint v) { glFogf(what, (GLfloat)v); }
 void glFogiv(GLenum what, const GLint* v) { float f[4] = { (float)v[0], 0, 0, 0 }; if (what == GL_FOG_COLOR) for (int i = 0; i < 4; i++) f[i] = int_color(v[i]); glFogfv(what, f); }
 
@@ -270,7 +270,7 @@ void glTexEnvfv(GLenum target, GLenum what, const GLfloat* v) {
         default: ERR(GL_INVALID_ENUM, "glTexEnv 0x%x", what);
     }
 }
-void glTexEnvf(GLenum t, GLenum what, GLfloat v) { glTexEnvfv(t, what, &v); }
+void glTexEnvf(GLenum t, GLenum what, GLfloat v) { glTexEnvfv(t, what, (GLfloat[4]){ v }); }
 void glTexEnvi(GLenum t, GLenum what, GLint v) { glTexEnvf(t, what, (GLfloat)v); }
 void glTexEnviv(GLenum t, GLenum what, const GLint* v) { float f[4] = { (float)v[0], 0, 0, 0 }; if (what == GL_TEXTURE_ENV_COLOR) for (int i = 0; i < 4; i++) f[i] = int_color(v[i]); glTexEnvfv(t, what, f); }
 void glGetTexEnviv(GLenum t, GLenum what, GLint* out) { CTX; (void)t; if (c->active < FF_UNITS) *out = what == GL_TEXTURE_ENV_MODE ? c->env[c->active].mode : 0; }
@@ -284,7 +284,7 @@ void glTexGenfv(GLenum coord, GLenum what, const GLfloat* v) {
     else if (what == GL_OBJECT_PLANE) memcpy(e->gen_object[k], v, 16);
     else if (what == GL_EYE_PLANE) { float i[16]; inverse(i, TOP(c->modelview)); transposed(i, i); transform(e->gen_eye[k], i, v); }
 }
-void glTexGenf(GLenum a, GLenum b, GLfloat v) { glTexGenfv(a, b, &v); }
+void glTexGenf(GLenum a, GLenum b, GLfloat v) { glTexGenfv(a, b, (GLfloat[4]){ v }); }
 void glTexGeni(GLenum a, GLenum b, GLint v) { glTexGenf(a, b, (GLfloat)v); }
 void glTexGend(GLenum a, GLenum b, GLdouble v) { glTexGenf(a, b, (GLfloat)v); }
 void glTexGendv(GLenum a, GLenum b, const GLdouble* v) { float f[4] = { (float)v[0], 0, 0, 0 }; if (b != GL_TEXTURE_GEN_MODE) for (int i = 1; i < 4; i++) f[i] = (float)v[i]; glTexGenfv(a, b, f); }

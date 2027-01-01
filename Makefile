@@ -355,11 +355,17 @@ sdk_add = $(foreach part,$(sdk_parts),sdk/$(part)=Minimal-OS-SDK/$(part)) gcc/bi
 # The package stays in build/ and is put on the ISO by name.
 tools_graft = $(if $(tools_on),boot/mostools.mpkg.gz=$(tools_mpkg).gz)
 
+# OpenGL and GLFW for Linux programs: ours, next to Linux's own libraries.
+linux_libs := build/linuxlibs/libGL.so.1 build/linuxlibs/libglfw.so.3
+build/linuxlibs/libglfw.so.3: build/linuxlibs/libGL.so.1
+build/linuxlibs/libGL.so.1: linuxlibs/build.sh $(wildcard linuxlibs/*/*.[ch]) src/intf/x86_64/fgpu_abi.h
+	linuxlibs/build.sh build/linuxlibs
+
 .PHONY: toolchain tools-payload
 toolchain:
 	@Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"
 
-tools-payload:
+tools-payload: $(if $(filter 1,$(JAVA)),$(linux_libs))
 	@if [ -z "$(tools_on)" ]; then exit 0; fi; set -e; \
 	root=; java=; \
 	if [ -n "$(gcc_on)" ]; then root=$$(Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"); fi; \
@@ -372,7 +378,8 @@ tools-payload:
 		"$$root/../cross/bin/x86_64-minimalos-linux-musl-gcc" --sysroot="$$root/../sysroot" -O2 -s -Wall -o $(msdk_program) Minimal-OS-SDK/programs/msdk/msdk.c; \
 	fi; \
 	$(MKPKG) "$$root" $(tools_mpkg) --store $(addprefix --add ,$(if $(filter 1,$(SDK)),$(sdk_add)) $(TOOLS_ADD)) \
-		$${java:+--add java=$$java/java --add linux=$$java/linux}; \
+		$${java:+--add java=$$java/java --add linux=$$java/linux} \
+		$(if $(filter 1,$(JAVA)),$(foreach lib,$(linux_libs),--add linux/lib/x86_64-linux-gnu/$(notdir $(lib))=$(lib))); \
 	if ! [ $(tools_mpkg).gz -nt $(tools_mpkg) ]; then \
 		gzip -9 -n -c $(tools_mpkg) > $(tools_mpkg).part; mv $(tools_mpkg).part $(tools_mpkg).gz; \
 	fi; \

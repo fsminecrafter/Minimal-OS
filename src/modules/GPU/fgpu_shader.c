@@ -310,6 +310,106 @@ void fgpu_texture_sample_batch(const fgpu_texture_t* t, const float* u, const fl
     }
 }
 
+#include "x86_64/fgpu_simd.h"
+FGPU_AVX2_BEGIN
+
+static inline __m256i wrap8(__m256i x, int32_t n, bool clamp, bool mirror) {
+    const __m256i last = _mm256_set1_epi32(n - 1), zero = _mm256_setzero_si256();
+    __m256i in = _mm256_min_epi32(_mm256_max_epi32(x, zero), last);
+    if (clamp || _mm256_movemask_epi8(_mm256_cmpeq_epi32(in, x)) == -1) return in;
+    if (!(n & (n - 1))) {
+        if (!mirror) return _mm256_and_si256(x, last);
+        x = _mm256_and_si256(x, _mm256_set1_epi32(2 * n - 1));
+        return _mm256_min_epi32(x, _mm256_sub_epi32(_mm256_set1_epi32(2 * n - 1), x));
+    }
+    int32_t v[8];
+    _mm256_storeu_si256((__m256i*)v, x);
+    for (int i = 0; i < 8; i++) v[i] = wrap(v[i], n, false, mirror);
+    return _mm256_loadu_si256((const __m256i*)v);
+}
+
+static inline void texel8(const level_t* t, __m256i x, __m256i y, __m256 out[4]) {
+    __m256i at = _mm256_add_epi32(_mm256_mullo_epi32(y, _mm256_set1_epi32((int32_t)t->pitch)), x);
+    __m256i p = _mm256_i32gather_epi32((const int*)t->px, at, 4);
+    if (t->depth) {
+        out[0] = out[1] = out[2] = _mm256_castsi256_ps(p);
+        out[3] = _mm256_set1_ps(1.0f);
+        return;
+    }
+    const __m256 k = _mm256_set1_ps(1.0f / 255.0f);
+    const __m256i m = _mm256_set1_epi32(255);
+    out[0] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(p, 16), m)), k);
+    out[1] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(p, 8), m)), k);
+    out[2] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(p, m)), k);
+    out[3] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(p, 24)), k);
+}
+
+static inline __m256 mix8(__m256 a, __m256 b, __m256 k) { return _mm256_add_ps(a, _mm256_mul_ps(_mm256_sub_ps(b, a), k)); }
+
+bool fgpu_texture_sample_avx2(const fgpu_texture_t* t, const float* pu, const float* pv, bool quads, float* out) {
+    if (!t || !t->pixels || !t->width || !t->height) return false;
+    bool linear = (t->flags & FGPU_TEXTURE_LINEAR) != 0;
+    uint32_t level = 0;
+    if (quads && texture_uses_lod(t)) {
+        bool mips = t->mip_count > 1 && (t->flags & (FGPU_TEXTURE_MIP_NEAREST | FGPU_TEXTURE_MIP_LINEAR));
+        bool lin = false;
+        uint32_t lev = 0;
+        for (uint32_t l = 0; l < FGPU_LANES; l++) {         // as fgpu_texture_sample_lod()
+            float lod = quad_lod(t, pu, pv, l) + t->lod_bias;
+            if (!(lod == lod)) lod = 0.0f;
+            if (lod < t->min_lod) lod = t->min_lod;
+            if (t->max_lod > 0.0f && lod > t->max_lod) lod = t->max_lod;
+            bool small = lod > 0.0f, f = small ? linear : mag_linear(t->flags);
+            uint32_t k = 0;
+            if (small && mips) {
+                if (t->flags & FGPU_TEXTURE_MIP_LINEAR) return false;
+                float last = (float)(t->mip_count - 1);
+                if (lod > last) lod = last;
+                k = (uint32_t)m_floor(lod + 0.5f);
+                if (k > t->mip_count - 1) k = t->mip_count - 1;
+            }
+            if (l && (f != lin || k != lev)) return false;
+            lin = f;
+            lev = k;
+        }
+        linear = lin;
+        level = lev;
+    }
+    level_t lv = level_of(t, level);
+    const bool cu = lv.flags & FGPU_TEXTURE_CLAMP_U, cv = lv.flags & FGPU_TEXTURE_CLAMP_V;
+    const bool mu = lv.flags & FGPU_TEXTURE_MIRROR_U, mv = lv.flags & FGPU_TEXTURE_MIRROR_V;
+    const __m256 big = _mm256_set1_ps(65536.0f), sign = _mm256_set1_ps(-0.0f);
+    __m256 u = _mm256_loadu_ps(pu), v = _mm256_loadu_ps(pv);
+    u = _mm256_and_ps(u, _mm256_cmp_ps(_mm256_andnot_ps(sign, u), big, _CMP_LT_OQ));
+    v = _mm256_and_ps(v, _mm256_cmp_ps(_mm256_andnot_ps(sign, v), big, _CMP_LT_OQ));
+    __m256 x = _mm256_mul_ps(u, _mm256_set1_ps((float)lv.w)), y = _mm256_mul_ps(v, _mm256_set1_ps((float)lv.h));
+    __m256 r[4];
+    if (!linear) {
+        __m256i xi = _mm256_cvttps_epi32(_mm256_floor_ps(x)), yi = _mm256_cvttps_epi32(_mm256_floor_ps(y));
+        texel8(&lv, wrap8(xi, lv.w, cu, mu), wrap8(yi, lv.h, cv, mv), r);
+    } else {
+        const __m256 half = _mm256_set1_ps(0.5f);
+        const __m256i one = _mm256_set1_epi32(1);
+        x = _mm256_sub_ps(x, half);
+        y = _mm256_sub_ps(y, half);
+        __m256 fx = _mm256_floor_ps(x), fy = _mm256_floor_ps(y);
+        __m256 ax = _mm256_sub_ps(x, fx), ay = _mm256_sub_ps(y, fy);
+        __m256i xi = _mm256_cvttps_epi32(fx), yi = _mm256_cvttps_epi32(fy);
+        __m256i x0 = wrap8(xi, lv.w, cu, mu), x1 = wrap8(_mm256_add_epi32(xi, one), lv.w, cu, mu);
+        __m256i y0 = wrap8(yi, lv.h, cv, mv), y1 = wrap8(_mm256_add_epi32(yi, one), lv.h, cv, mv);
+        __m256 a[4], b[4], c[4], d[4];
+        texel8(&lv, x0, y0, a);
+        texel8(&lv, x1, y0, b);
+        texel8(&lv, x0, y1, c);
+        texel8(&lv, x1, y1, d);
+        for (int i = 0; i < 4; i++) r[i] = mix8(mix8(a[i], b[i], ax), mix8(c[i], d[i], ax), ay);
+    }
+    for (int i = 0; i < 4; i++) _mm256_storeu_ps(out + i * FGPU_LANES, r[i]);
+    return true;
+}
+
+FGPU_AVX2_END
+
 void fgpu_texture_op_batch(const fgpu_texture_t* t, uint32_t op, const float* u, const float* v,
                            const float* w, uint32_t lanes, bool quads, float* out) {
     bool bound = t && t->pixels && t->width && t->height;

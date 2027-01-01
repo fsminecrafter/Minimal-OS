@@ -31,6 +31,7 @@ process_t* findProcessByPID(uint64_t pid) { (void)pid; return &g_self; }
 process_t* proc_create(const char* name, void (*entry)()) { (void)name; (void)entry; return NULL; }
 gpu_device_t* getSystemGPU(void) { return NULL; }
 gpu_adapter_t* gpu_primary_adapter(void) { return NULL; }
+uint64_t proc_window_pid(void) { return 1; }
 uint64_t gpu_vram_alloc(gpu_adapter_t* a, uint64_t size, uint64_t align, uint64_t owner) { (void)a; (void)size; (void)align; (void)owner; return GPU_VRAM_INVALID; }
 void gpu_vram_free(gpu_adapter_t* a, uint64_t o) { (void)a; (void)o; }
 uint64_t gpu_vram_used(const gpu_adapter_t* a) { (void)a; return 0; }

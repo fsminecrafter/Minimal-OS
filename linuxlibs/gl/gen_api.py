@@ -19,6 +19,8 @@ GL_ARB_texture_rg GL_ARB_texture_float GL_ARB_half_float_pixel GL_ARB_depth_text
 GL_EXT_bgra GL_ARB_vertex_program GL_EXT_texture_filter_anisotropic GL_ARB_texture_storage GL_ARB_debug_output GL_KHR_debug
 GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_texture_rectangle GL_ARB_timer_query GL_ARB_get_program_binary
 GL_ARB_ES2_compatibility GL_NV_primitive_restart GL_ARB_color_buffer_float GL_ARB_vertex_type_2_10_10_10_rev
+GL_ARB_point_parameters GL_ARB_transpose_matrix GL_ARB_window_pos GL_EXT_secondary_color GL_EXT_fog_coord
+GL_EXT_draw_range_elements GL_EXT_multi_draw_arrays GL_EXT_texture_object
 """.split()
 
 root = ET.parse(sys.argv[1]).getroot()
@@ -71,11 +73,12 @@ for n in want_enums:
     if n in enums:
         print('#define %s %s' % (n, enums[n]))
 names = [n for n in want_cmds if n in commands]
-print()
+print('\n#pragma GCC visibility push(default)')
 for n in names:
     c = commands[n]
     params = ', '.join(text(p) for p in c.findall('param')) or 'void'
     print('%s(%s);' % (text(c.find('proto')), params))
+print('#pragma GCC visibility pop')
 print('\n// X(result, name, parameters) for every function; X is defined by who includes it.\n#define GL_FUNCTIONS(X) \\')
 for n in names:
     c = commands[n]

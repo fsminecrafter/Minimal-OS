@@ -4,6 +4,13 @@
 #if __STDC_HOSTED__
 #include <stdlib.h>
 #endif
+#if !__STDC_HOSTED__ && !defined(FGPU_ENABLE_JIT)
+#define FGPU_ENABLE_JIT 1       // as in fgpu_shader.c
+#endif
+#ifdef FGPU_ENABLE_JIT
+#include "x86_64/fgpu_jit_x64.h"
+#include "x86_64/fgpu_simd.h"
+#endif
 
 #define NEAR_EPS 1e-5f
 #define FIXED_VARS 10           // built-in programs: world[3], normal[3], color[4]
@@ -1729,6 +1736,7 @@ typedef struct {
     bool depth_test, depth_write, blending, late, color_on, quad;
     // ABI 5 draws: everything after the shader goes through output_merge() when `merge` is set.
     bool merge, lequal, depth_out, has_depth, from_bottom;
+    bool wide;                  // shade_block() draws this state
     uint32_t mode;
     fgpu_shader_batch_t* fsb;
     fbatch_t fb;
@@ -1961,6 +1969,11 @@ static void set_state(tctx_t* c, uint32_t idx) {
             if (c->depth_out || !early || (rs->flags & FGPU_RASTER_STENCIL)) c->depth_test = false;
         }
     }
+    c->wide = false;
+#ifdef FGPU_ENABLE_JIT
+    c->wide = s->mode == 0 && s->pipe.shader->jit && (fgpu_jit_cpu_support() & FGPU_JIT_CPU_AVX2) &&
+              (fgpu_jit_get_mode() == FGPU_JIT_AUTO || fgpu_jit_get_mode() == FGPU_JIT_AVX2);
+#endif
     if (s->mode == 0) {
         c->fsb = worker_batch(c->F->pass, c->W, s, true);
         c->fsb->quad = c->quad ? 1u : 0u;
@@ -2097,12 +2110,244 @@ static void quad_flush(tctx_t* c, const tri_rec_t* r) {
     }
 }
 
+#ifdef FGPU_ENABLE_JIT
+/* ---- eight pixels at once ----
+ *
+ * The fragment stage of a program that is compiled for AVX2: a block of 4 x 2 pixels goes
+ * through edges, depth, shader and blending together. The same operations in the same order
+ * as frag(), quad_flush() and flush_merge(), so the image is the same bit for bit. The
+ * lanes are two 2x2 quads next to each other, which serves quad mode too. */
+
+FGPU_AVX2_BEGIN
+
+// The lanes' pixel offsets in the block.
+static const int32_t k_lane_x[8] = { 0, 1, 0, 1, 2, 3, 2, 3 }, k_lane_y[8] = { 0, 0, 1, 1, 0, 0, 1, 1 };
+
+// Two rows of four <-> eight lanes.
+static inline __m256i rows_load(const void* p, size_t pitch) {
+    __m128i a = _mm_loadu_si128((const __m128i*)p), b = _mm_loadu_si128((const __m128i*)((const uint32_t*)p + pitch));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(a, b)), _mm_unpackhi_epi64(a, b), 1);
+}
+static inline void rows_store(void* p, size_t pitch, __m256i v) {
+    __m128i a = _mm256_castsi256_si128(v), b = _mm256_extracti128_si256(v, 1);
+    _mm_storeu_si128((__m128i*)p, _mm_unpacklo_epi64(a, b));
+    _mm_storeu_si128((__m128i*)((uint32_t*)p + pitch), _mm_unpackhi_epi64(a, b));
+}
+static inline __m256i lane_mask(uint32_t m) {
+    const __m256i bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int32_t)m), bit), bit);
+}
+
+// (float)x of edge values: below 2^51, so the way over double is exact and rounds once.
+static inline __m128 edge_to_float(__m256i x) {
+    const __m256i magic = _mm256_set1_epi64x(0x4338000000000000ll);
+    return _mm256_cvtpd_ps(_mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(x, magic)), _mm256_castsi256_pd(magic)));
+}
+
+static inline __m256 factor8(uint32_t f, const __m256 s[4], const __m256 d[4], const float* k, int ch) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    switch (f) {
+        case FGPU_BLEND_ZERO:                     return _mm256_setzero_ps();
+        case FGPU_BLEND_SRC_COLOR:                return s[ch];
+        case FGPU_BLEND_ONE_MINUS_SRC_COLOR:      return _mm256_sub_ps(one, s[ch]);
+        case FGPU_BLEND_DST_COLOR:                return d[ch];
+        case FGPU_BLEND_ONE_MINUS_DST_COLOR:      return _mm256_sub_ps(one, d[ch]);
+        case FGPU_BLEND_SRC_ALPHA:                return s[3];
+        case FGPU_BLEND_ONE_MINUS_SRC_ALPHA:      return _mm256_sub_ps(one, s[3]);
+        case FGPU_BLEND_DST_ALPHA:                return d[3];
+        case FGPU_BLEND_ONE_MINUS_DST_ALPHA:      return _mm256_sub_ps(one, d[3]);
+        case FGPU_BLEND_CONST_COLOR:              return _mm256_set1_ps(k[ch]);
+        case FGPU_BLEND_ONE_MINUS_CONST_COLOR:    return _mm256_set1_ps(1.0f - k[ch]);
+        case FGPU_BLEND_CONST_ALPHA:              return _mm256_set1_ps(k[3]);
+        case FGPU_BLEND_ONE_MINUS_CONST_ALPHA:    return _mm256_set1_ps(1.0f - k[3]);
+        case FGPU_BLEND_SRC_ALPHA_SATURATE:       return ch == 3 ? one : _mm256_min_ps(s[3], _mm256_sub_ps(one, d[3]));
+        default:                                  return one;
+    }
+}
+
+// blend_gl() for eight pixels.
+static inline __m256i blend8(const fgpu_raster_state_t* rs, bool blending, bool alpha, const float (*o)[FGPU_LANES], __m256i dst) {
+    const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f);
+    const __m256i m = _mm256_set1_epi32(255);
+    __m256 s[4], r[4];
+    for (int i = 0; i < 4; i++) r[i] = s[i] = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(o[i]), zero), one);
+    if (blending) {
+        const __m256 k = _mm256_set1_ps(1.0f / 255.0f);
+        __m256 d[4];
+        d[0] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(dst, 16), m)), k);
+        d[1] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(dst, 8), m)), k);
+        d[2] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(dst, m)), k);
+        d[3] = alpha ? _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(dst, 24)), k) : one;
+        for (int i = 0; i < 4; i++) {
+            uint32_t b = i == 3 ? rs->blend_alpha : rs->blend_rgb, eq = b >> 16;
+            __m256 v;
+            if (eq == FGPU_BLEND_MIN) v = _mm256_min_ps(s[i], d[i]);
+            else if (eq == FGPU_BLEND_MAX) v = _mm256_max_ps(s[i], d[i]);
+            else {
+                __m256 x = _mm256_mul_ps(s[i], factor8(b & 255, s, d, rs->blend_color, i));
+                __m256 y = _mm256_mul_ps(d[i], factor8((b >> 8) & 255, s, d, rs->blend_color, i));
+                v = eq == FGPU_BLEND_SUBTRACT ? _mm256_sub_ps(x, y) : eq == FGPU_BLEND_REVERSE_SUBTRACT ? _mm256_sub_ps(y, x) : _mm256_add_ps(x, y);
+            }
+            r[i] = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+        }
+    }
+    __m256i c[4];
+    for (int i = 0; i < 4; i++) c[i] = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(r[i], _mm256_set1_ps(255.0f)), _mm256_set1_ps(0.5f)));
+    __m256i px = _mm256_or_si256(_mm256_or_si256(_mm256_slli_epi32(c[3], 24), _mm256_slli_epi32(c[0], 16)), _mm256_or_si256(_mm256_slli_epi32(c[1], 8), c[2]));
+    if (!alpha) px = _mm256_or_si256(px, _mm256_set1_epi32((int32_t)0xFF000000u));
+    if ((rs->color_mask & 15u) != 15u) {
+        uint32_t w = ((rs->color_mask & 1) ? 0x00FF0000u : 0) | ((rs->color_mask & 2) ? 0x0000FF00u : 0) |
+                     ((rs->color_mask & 4) ? 0x000000FFu : 0) | ((rs->color_mask & 8) ? 0xFF000000u : 0);
+        px = _mm256_blendv_epi8(dst, px, _mm256_set1_epi32((int32_t)w));
+    }
+    return px;
+}
+
+static inline void depth_write8(tile_t* T, uint32_t idx, __m256 z, uint32_t mask, bool note) {
+    __m256 old = _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE));
+    rows_store(&T->dep[idx], TILE, _mm256_castps_si256(_mm256_blendv_ps(old, z, _mm256_castsi256_ps(lane_mask(mask)))));
+    if (!note) return;
+    float v[8];
+    _mm256_storeu_ps(v, z);
+    for (uint32_t m = mask; m; m &= m - 1) hiz_note(T, idx, v[__builtin_ctz(m)]);       // one 8x8 block
+}
+
+// The block at (lx, ly) of the tile (multiples of 4 and 2); e: the edge values at its first
+// pixel. `inside`: every pixel of `mask` is in the triangle.
+static void shade_block(tctx_t* c, const tri_rec_t* r, int32_t lx, int32_t ly, const int64_t e[3],
+                        uint32_t mask, bool inside, bool depth_ok, bool note) {
+    const __m256 k = _mm256_set1_ps(W_K), inv = _mm256_set1_ps(r->inv_area);
+    __m256 l[3];
+    __m256i out_lo = _mm256_setzero_si256(), out_hi = out_lo;
+    for (int i = 0; i < 3; i++) {
+        int64_t dx = (int64_t)r->A[i] * 256, dy = (int64_t)r->B[i] * 256;
+        __m256i lo = _mm256_add_epi64(_mm256_set1_epi64x(e[i]), _mm256_setr_epi64x(0, dx, dy, dx + dy));
+        __m256i hi = _mm256_add_epi64(lo, _mm256_set1_epi64x(2 * dx));
+        if (!inside) {
+            __m256i m = _mm256_set1_epi64x(r->m[i]);
+            out_lo = _mm256_or_si256(out_lo, _mm256_sub_epi64(lo, m));
+            out_hi = _mm256_or_si256(out_hi, _mm256_sub_epi64(hi, m));
+        }
+        __m256 w = _mm256_insertf128_ps(_mm256_castps128_ps256(edge_to_float(lo)), edge_to_float(hi), 1);
+        l[i] = _mm256_mul_ps(_mm256_mul_ps(w, k), inv);
+    }
+    if (!inside) {
+        mask &= ~((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(out_lo)) | (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(out_hi)) << 4);
+        if (!mask) return;
+    }
+#define PLANE(a, b, d) _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(l[0], _mm256_set1_ps(a)), _mm256_mul_ps(l[1], _mm256_set1_ps(b))), _mm256_mul_ps(l[2], _mm256_set1_ps(d)))
+    tile_t* T = c->T;
+    uint32_t idx = (uint32_t)ly * TILE + (uint32_t)lx;
+    __m256 z = PLANE(r->z[0], r->z[1], r->z[2]);
+    if (c->depth_test && !depth_ok) {
+        __m256 d = _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE));
+        mask &= ~(uint32_t)_mm256_movemask_ps(c->lequal ? _mm256_cmp_ps(z, d, _CMP_GT_OQ) : _mm256_cmp_ps(z, d, _CMP_GE_OQ));
+        if (!mask) return;
+    }
+    if (c->depth_write && !c->late && !c->merge) depth_write8(T, idx, z, mask, note);
+    if (!c->color_on && !c->late && !c->merge) return;
+
+    fgpu_shader_batch_t* sb = c->fsb;
+    const bstate_t* s = c->s;
+    __m256 iw = PLANE(r->inv_w[0], r->inv_w[1], r->inv_w[2]);
+    __m256 wpix = _mm256_and_ps(_mm256_div_ps(_mm256_set1_ps(1.0f), iw), _mm256_cmp_ps(iw, _mm256_setzero_ps(), _CMP_NEQ_UQ));
+    uint32_t nv = s->nv;
+    const float *va = r->var, *vb = va + nv, *vc = vb + nv;
+    for (uint32_t v = 0; v < nv; v++)
+        _mm256_storeu_ps(sb->input[v >> 2][v & 3], _mm256_mul_ps(PLANE(va[v], vb[v], vc[v]), wpix));
+#undef PLANE
+    const __m256 half = _mm256_set1_ps(0.5f);
+    __m256i xi = _mm256_add_epi32(_mm256_set1_epi32(c->tx0 + lx), _mm256_loadu_si256((const __m256i*)k_lane_x));
+    __m256i yi = _mm256_add_epi32(_mm256_set1_epi32(c->ty0 + ly), _mm256_loadu_si256((const __m256i*)k_lane_y));
+    __m256 x = _mm256_add_ps(_mm256_cvtepi32_ps(xi), half), y = _mm256_add_ps(_mm256_cvtepi32_ps(yi), half);
+    _mm256_storeu_ps(sb->special[0][0], x);
+    _mm256_storeu_ps(sb->special[0][1], y);
+    _mm256_storeu_ps(sb->special[0][2], z);
+    _mm256_storeu_ps(sb->special[0][3], iw);
+    __m256 front = _mm256_set1_ps(r->front ? 1.0f : 0.0f);
+    for (int i = 0; i < 4; i++) _mm256_storeu_ps(sb->special[1][i], front);
+    if (s->prims) {             // gl_specials()
+        __m256 size = _mm256_set1_ps(r->point[2]);
+        __m256 py = _mm256_mul_ps(_mm256_sub_ps(y, _mm256_set1_ps(r->point[1])), size);
+        if (c->from_bottom) py = _mm256_sub_ps(_mm256_set1_ps(1.0f), py);
+        else _mm256_storeu_ps(sb->special[0][1], _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_set1_epi32((int32_t)c->t->height - 1), yi)), half));
+        _mm256_storeu_ps(sb->special[2][0], _mm256_mul_ps(_mm256_sub_ps(x, _mm256_set1_ps(r->point[0])), size));
+        _mm256_storeu_ps(sb->special[2][1], py);
+        _mm256_storeu_ps(sb->special[2][2], _mm256_set1_ps(c->from_bottom ? 1.0f : -1.0f));
+        _mm256_storeu_ps(sb->special[2][3], _mm256_setzero_ps());
+    }
+
+    uint32_t run = mask;
+    if (c->quad) {              // whole quads, for their differences
+        if (run & 0x0F) run |= 0x0F;
+        if (run & 0xF0) run |= 0xF0;
+    }
+    uint32_t kept = mask & fgpu_shader_run_batch_buffers(s->pipe.shader, true, sb, run, (const float (*)[4])s->constants,
+                                                         s->pipe.textures, s->pipe.storage_buffers);
+    if (!kept) return;
+    if (c->merge) {
+        fbatch_t* fb = &c->fb;
+        _mm256_storeu_ps(fb->z, z);
+        for (uint32_t i = 0; i < 8; i++) fb->idx[i] = idx + (uint32_t)k_lane_y[i] * TILE + (uint32_t)k_lane_x[i];
+        fb->n = 8;
+        fb->cov = kept;
+        fb->back = r->front ? 0 : 0xFF;
+        flush_merge(c, kept);
+        return;
+    }
+    const fgpu_raster_state_t* rs = &s->pipe.rs;
+    if (s->prims && (rs->flags & FGPU_RASTER_ALPHA_TEST))
+        for (uint32_t m = kept; m; m &= m - 1) {
+            uint32_t i = (uint32_t)__builtin_ctz(m);
+            if (!compare(rs->alpha_func, sb->output[0][3][i], rs->alpha_ref)) kept &= ~(1u << i);
+        }
+    if (!kept) return;
+    if (c->late && c->depth_write) depth_write8(T, idx, z, kept, true);
+    if (!c->color_on) return;
+    if (!s->prims) {
+        for (uint32_t m = kept; m; m &= m - 1) {
+            uint32_t i = (uint32_t)__builtin_ctz(m);
+            float out[4] = { sb->output[0][0][i], sb->output[0][1][i], sb->output[0][2][i], sb->output[0][3][i] };
+            uint32_t* px = &T->col[idx + (uint32_t)k_lane_y[i] * TILE + (uint32_t)k_lane_x[i]];
+            *px = c->blending ? blend(out, *px) : pack_color(out);
+        }
+        return;
+    }
+    __m256i dst = rows_load(&T->col[idx], TILE);
+    __m256i px = blend8(rs, c->blending, c->t->alpha, (const float (*)[FGPU_LANES])sb->output[0], dst);
+    rows_store(&T->col[idx], TILE, _mm256_blendv_epi8(dst, px, lane_mask(kept)));
+}
+
+// The pixels x0..x1, y0..y1 (inclusive, of one tile) in blocks.
+static void shade_rect(tctx_t* c, const tri_rec_t* r, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                       bool inside, bool depth_ok, bool note) {
+    for (int32_t ly = (y0 - c->ty0) & ~1; ly <= y1 - c->ty0; ly += 2) {
+        uint32_t rows = (c->ty0 + ly >= y0 ? 0x33u : 0) | (c->ty0 + ly + 1 <= y1 ? 0xCCu : 0);
+        int64_t Y = (int64_t)(c->ty0 + ly) * 256 + 128;
+        for (int32_t lx = (x0 - c->tx0) & ~3; lx <= x1 - c->tx0; lx += 4) {
+            int32_t x = c->tx0 + lx;
+            uint32_t m = rows;
+            if (x < x0 || x + 3 > x1)
+                for (int i = 0; i < 4; i++) if (x + i < x0 || x + i > x1) m &= ~((i < 2 ? 0x05u : 0x50u) << (i & 1));
+            int64_t X = (int64_t)x * 256 + 128, e[3];
+            for (int i = 0; i < 3; i++) e[i] = r->A[i] * X + r->B[i] * Y + r->C[i];
+            shade_block(c, r, lx, ly, e, m, inside, depth_ok, note);
+        }
+    }
+}
+
+FGPU_AVX2_END
+#endif
+
 // Pixels of a small triangle (rect up to DIRECT_PIXELS): edge functions at
 // each sample, no blocks and no hierarchical Z.
 static void tri_direct(tctx_t* c, const tri_rec_t* r) {
     int32_t x0 = imax(r->x0, c->tx0), x1 = imin(r->x1, c->tx0 + TILE);
     int32_t y0 = imax(r->y0, c->ty0), y1 = imin(r->y1, c->ty0 + TILE);
     if (x0 >= x1 || y0 >= y1) return;
+#ifdef FGPU_ENABLE_JIT
+    if (c->wide) { shade_rect(c, r, x0, y0, x1 - 1, y1 - 1, false, false, true); return; }
+#endif
     int64_t X0 = (int64_t)x0 * 256 + 128;
     int64_t dA0 = (int64_t)r->A[0] * 256, dA1 = (int64_t)r->A[1] * 256, dA2 = (int64_t)r->A[2] * 256;
     int64_t m0 = r->m[0], m1 = r->m[1], m2 = r->m[2];
@@ -2184,6 +2429,13 @@ static void tri_big(tctx_t* c, const tri_rec_t* r) {
             bool exact_after = cls == 2 && c->depth_write && !c->late && !c->merge && px1 - px0 == BLK - 1 &&
                                py1 - py0 == BLK - 1 && (depth_ok || !c->depth_test);
             bool note = !exact_after;
+#ifdef FGPU_ENABLE_JIT
+            if (c->wide) {
+                shade_rect(c, r, px0, py0, px1, py1, cls == 2, depth_ok, note);
+                if (exact_after) hiz_recompute(T, b);
+                continue;
+            }
+#endif
             for (int32_t y = py0; y <= py1; y++) {
                 int64_t dy = (int64_t)(y - py0) * 256;
                 int64_t w0 = eb[0][0] + (int64_t)r->B[0] * dy;
@@ -2208,7 +2460,7 @@ static void tri_big(tctx_t* c, const tri_rec_t* r) {
 static void tri_draw(tctx_t* c, const tri_rec_t* r) {
     if (r->state != c->state_idx) set_state(c, r->state);
     if ((r->x1 - r->x0) * (r->y1 - r->y0) <= DIRECT_PIXELS) tri_direct(c, r); else tri_big(c, r);
-    if (c->quad) quad_flush(c, r);
+    if (c->quad && !c->wide) quad_flush(c, r);
     if (c->late) flush_frags(c);
 }
 

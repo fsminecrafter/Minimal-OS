@@ -26,6 +26,12 @@
 extern uint64_t pml4_phys_addr;
 
 process_t* proc_list_head = NULL;
+
+uint64_t proc_window_pid(void) {
+	process_t* p = current_process;
+	if (!p) return 0;
+	return p->lxt ? proc_mem_owner(p)->pid : p->pid;
+}
 static uint64_t pid_counter = 1;
 
 struct user_heap_allocation {

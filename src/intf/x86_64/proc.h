@@ -202,6 +202,12 @@ static inline process_t* proc_mem_owner(process_t* p) {
     return (p && p->mem_owner) ? p->mem_owner : p;
 }
 
+// Whose windows and screen the caller uses. In a program made for Minimal-OS
+// they belong to the thread that made them. In a Linux program they belong to
+// the whole program: Java opens a window in one thread, draws in another and
+// ends the first one when it likes.
+uint64_t proc_window_pid(void);
+
 // Global process list head (defined in proc.c)
 extern process_t* proc_list_head;
 

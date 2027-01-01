@@ -1426,6 +1426,10 @@ typedef GLDEBUGPROC GLDEBUGPROCARB;
 #define GL_QUERY_RESULT_ARB 0x8866
 #define GL_QUERY_RESULT_AVAILABLE_ARB 0x8867
 #define GL_SAMPLES_PASSED_ARB 0x8914
+#define GL_POINT_SIZE_MIN_ARB 0x8126
+#define GL_POINT_SIZE_MAX_ARB 0x8127
+#define GL_POINT_FADE_THRESHOLD_SIZE_ARB 0x8128
+#define GL_POINT_DISTANCE_ATTENUATION_ARB 0x8129
 #define GL_PROGRAM_OBJECT_ARB 0x8B40
 #define GL_SHADER_OBJECT_ARB 0x8B48
 #define GL_OBJECT_TYPE_ARB 0x8B4E
@@ -1496,6 +1500,10 @@ typedef GLDEBUGPROC GLDEBUGPROCARB;
 #define GL_PROXY_TEXTURE_RECTANGLE_ARB 0x84F7
 #define GL_MAX_RECTANGLE_TEXTURE_SIZE_ARB 0x84F8
 #define GL_TEXTURE_IMMUTABLE_FORMAT 0x912F
+#define GL_TRANSPOSE_MODELVIEW_MATRIX_ARB 0x84E3
+#define GL_TRANSPOSE_PROJECTION_MATRIX_ARB 0x84E4
+#define GL_TRANSPOSE_TEXTURE_MATRIX_ARB 0x84E5
+#define GL_TRANSPOSE_COLOR_MATRIX_ARB 0x84E6
 #define GL_BUFFER_SIZE_ARB 0x8764
 #define GL_BUFFER_USAGE_ARB 0x8765
 #define GL_ARRAY_BUFFER_ARB 0x8892
@@ -1632,6 +1640,16 @@ typedef GLDEBUGPROC GLDEBUGPROCARB;
 #define GL_MAX_EXT 0x8008
 #define GL_FUNC_ADD_EXT 0x8006
 #define GL_BLEND_EQUATION_EXT 0x8009
+#define GL_MAX_ELEMENTS_VERTICES_EXT 0x80E8
+#define GL_MAX_ELEMENTS_INDICES_EXT 0x80E9
+#define GL_FOG_COORDINATE_SOURCE_EXT 0x8450
+#define GL_FOG_COORDINATE_EXT 0x8451
+#define GL_FRAGMENT_DEPTH_EXT 0x8452
+#define GL_CURRENT_FOG_COORDINATE_EXT 0x8453
+#define GL_FOG_COORDINATE_ARRAY_TYPE_EXT 0x8454
+#define GL_FOG_COORDINATE_ARRAY_STRIDE_EXT 0x8455
+#define GL_FOG_COORDINATE_ARRAY_POINTER_EXT 0x8456
+#define GL_FOG_COORDINATE_ARRAY_EXT 0x8457
 #define GL_READ_FRAMEBUFFER_EXT 0x8CA8
 #define GL_DRAW_FRAMEBUFFER_EXT 0x8CA9
 #define GL_DRAW_FRAMEBUFFER_BINDING_EXT 0x8CA6
@@ -1694,12 +1712,24 @@ typedef GLDEBUGPROC GLDEBUGPROCARB;
 #define GL_UNSIGNED_INT_24_8_EXT 0x84FA
 #define GL_DEPTH24_STENCIL8_EXT 0x88F0
 #define GL_TEXTURE_STENCIL_SIZE_EXT 0x88F1
+#define GL_COLOR_SUM_EXT 0x8458
+#define GL_CURRENT_SECONDARY_COLOR_EXT 0x8459
+#define GL_SECONDARY_COLOR_ARRAY_SIZE_EXT 0x845A
+#define GL_SECONDARY_COLOR_ARRAY_TYPE_EXT 0x845B
+#define GL_SECONDARY_COLOR_ARRAY_STRIDE_EXT 0x845C
+#define GL_SECONDARY_COLOR_ARRAY_POINTER_EXT 0x845D
+#define GL_SECONDARY_COLOR_ARRAY_EXT 0x845E
 #define GL_COMPRESSED_RGB_S3TC_DXT1_EXT 0x83F0
 #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
 #define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
 #define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
 #define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#define GL_TEXTURE_PRIORITY_EXT 0x8066
+#define GL_TEXTURE_RESIDENT_EXT 0x8067
+#define GL_TEXTURE_1D_BINDING_EXT 0x8068
+#define GL_TEXTURE_2D_BINDING_EXT 0x8069
+#define GL_TEXTURE_3D_BINDING_EXT 0x806A
 #define GL_DEBUG_OUTPUT_SYNCHRONOUS 0x8242
 #define GL_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH 0x8243
 #define GL_DEBUG_CALLBACK_FUNCTION 0x8244
@@ -1741,6 +1771,7 @@ typedef GLDEBUGPROC GLDEBUGPROCARB;
 #define GL_PRIMITIVE_RESTART_NV 0x8558
 #define GL_PRIMITIVE_RESTART_INDEX_NV 0x8559
 
+#pragma GCC visibility push(default)
 void glCullFace(GLenum mode);
 void glFrontFace(GLenum mode);
 void glHint(GLenum target, GLenum mode);
@@ -2563,6 +2594,8 @@ void glEndQueryARB(GLenum target);
 void glGetQueryivARB(GLenum target, GLenum pname, GLint *params);
 void glGetQueryObjectivARB(GLuint id, GLenum pname, GLint *params);
 void glGetQueryObjectuivARB(GLuint id, GLenum pname, GLuint *params);
+void glPointParameterfARB(GLenum pname, GLfloat param);
+void glPointParameterfvARB(GLenum pname, const GLfloat *params);
 void glDeleteObjectARB(GLhandleARB obj);
 GLhandleARB glGetHandleARB(GLenum pname);
 void glDetachObjectARB(GLhandleARB containerObj, GLhandleARB attachedObj);
@@ -2612,6 +2645,10 @@ void glGetCompressedTexImageARB(GLenum target, GLint level, void *img);
 void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width);
 void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
 void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+void glLoadTransposeMatrixfARB(const GLfloat *m);
+void glLoadTransposeMatrixdARB(const GLdouble *m);
+void glMultTransposeMatrixfARB(const GLfloat *m);
+void glMultTransposeMatrixdARB(const GLdouble *m);
 void glBindBufferARB(GLenum target, GLuint buffer);
 void glDeleteBuffersARB(GLsizei n, const GLuint *buffers);
 void glGenBuffersARB(GLsizei n, GLuint *buffers);
@@ -2688,12 +2725,34 @@ GLboolean glIsProgramARB(GLuint program);
 void glBindAttribLocationARB(GLhandleARB programObj, GLuint index, const GLcharARB *name);
 void glGetActiveAttribARB(GLhandleARB programObj, GLuint index, GLsizei maxLength, GLsizei *length, GLint *size, GLenum *type, GLcharARB *name);
 GLint glGetAttribLocationARB(GLhandleARB programObj, const GLcharARB *name);
+void glWindowPos2dARB(GLdouble x, GLdouble y);
+void glWindowPos2dvARB(const GLdouble *v);
+void glWindowPos2fARB(GLfloat x, GLfloat y);
+void glWindowPos2fvARB(const GLfloat *v);
+void glWindowPos2iARB(GLint x, GLint y);
+void glWindowPos2ivARB(const GLint *v);
+void glWindowPos2sARB(GLshort x, GLshort y);
+void glWindowPos2svARB(const GLshort *v);
+void glWindowPos3dARB(GLdouble x, GLdouble y, GLdouble z);
+void glWindowPos3dvARB(const GLdouble *v);
+void glWindowPos3fARB(GLfloat x, GLfloat y, GLfloat z);
+void glWindowPos3fvARB(const GLfloat *v);
+void glWindowPos3iARB(GLint x, GLint y, GLint z);
+void glWindowPos3ivARB(const GLint *v);
+void glWindowPos3sARB(GLshort x, GLshort y, GLshort z);
+void glWindowPos3svARB(const GLshort *v);
 void glBlendColorEXT(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
 void glBlendEquationSeparateEXT(GLenum modeRGB, GLenum modeAlpha);
 void glBlendFuncSeparateEXT(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha);
 void glBlendEquationEXT(GLenum mode);
 void glDrawArraysInstancedEXT(GLenum mode, GLint start, GLsizei count, GLsizei primcount);
 void glDrawElementsInstancedEXT(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei primcount);
+void glDrawRangeElementsEXT(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices);
+void glFogCoordfEXT(GLfloat coord);
+void glFogCoordfvEXT(const GLfloat *coord);
+void glFogCoorddEXT(GLdouble coord);
+void glFogCoorddvEXT(const GLdouble *coord);
+void glFogCoordPointerEXT(GLenum type, GLsizei stride, const void *pointer);
 void glBlitFramebufferEXT(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
 void glRenderbufferStorageMultisampleEXT(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
 GLboolean glIsRenderbufferEXT(GLuint renderbuffer);
@@ -2713,6 +2772,31 @@ void glFramebufferTexture3DEXT(GLenum target, GLenum attachment, GLenum textarge
 void glFramebufferRenderbufferEXT(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
 void glGetFramebufferAttachmentParameterivEXT(GLenum target, GLenum attachment, GLenum pname, GLint *params);
 void glGenerateMipmapEXT(GLenum target);
+void glMultiDrawArraysEXT(GLenum mode, const GLint *first, const GLsizei *count, GLsizei primcount);
+void glMultiDrawElementsEXT(GLenum mode, const GLsizei *count, GLenum type, const void *const*indices, GLsizei primcount);
+void glSecondaryColor3bEXT(GLbyte red, GLbyte green, GLbyte blue);
+void glSecondaryColor3bvEXT(const GLbyte *v);
+void glSecondaryColor3dEXT(GLdouble red, GLdouble green, GLdouble blue);
+void glSecondaryColor3dvEXT(const GLdouble *v);
+void glSecondaryColor3fEXT(GLfloat red, GLfloat green, GLfloat blue);
+void glSecondaryColor3fvEXT(const GLfloat *v);
+void glSecondaryColor3iEXT(GLint red, GLint green, GLint blue);
+void glSecondaryColor3ivEXT(const GLint *v);
+void glSecondaryColor3sEXT(GLshort red, GLshort green, GLshort blue);
+void glSecondaryColor3svEXT(const GLshort *v);
+void glSecondaryColor3ubEXT(GLubyte red, GLubyte green, GLubyte blue);
+void glSecondaryColor3ubvEXT(const GLubyte *v);
+void glSecondaryColor3uiEXT(GLuint red, GLuint green, GLuint blue);
+void glSecondaryColor3uivEXT(const GLuint *v);
+void glSecondaryColor3usEXT(GLushort red, GLushort green, GLushort blue);
+void glSecondaryColor3usvEXT(const GLushort *v);
+void glSecondaryColorPointerEXT(GLint size, GLenum type, GLsizei stride, const void *pointer);
+GLboolean glAreTexturesResidentEXT(GLsizei n, const GLuint *textures, GLboolean *residences);
+void glBindTextureEXT(GLenum target, GLuint texture);
+void glDeleteTexturesEXT(GLsizei n, const GLuint *textures);
+void glGenTexturesEXT(GLsizei n, GLuint *textures);
+GLboolean glIsTextureEXT(GLuint texture);
+void glPrioritizeTexturesEXT(GLsizei n, const GLuint *textures, const GLclampf *priorities);
 void glDebugMessageControl(GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint *ids, GLboolean enabled);
 void glDebugMessageInsert(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *buf);
 void glDebugMessageCallback(GLDEBUGPROC callback, const void *userParam);
@@ -2725,6 +2809,7 @@ void glObjectPtrLabel(const void *ptr, GLsizei length, const GLchar *label);
 void glGetObjectPtrLabel(const void *ptr, GLsizei bufSize, GLsizei *length, GLchar *label);
 void glPrimitiveRestartNV(void);
 void glPrimitiveRestartIndexNV(GLuint index);
+#pragma GCC visibility pop
 
 // X(result, name, parameters) for every function; X is defined by who includes it.
 #define GL_FUNCTIONS(X) \
@@ -3550,6 +3635,8 @@ void glPrimitiveRestartIndexNV(GLuint index);
     X(void, glGetQueryivARB, (GLenum target, GLenum pname, GLint *params)) \
     X(void, glGetQueryObjectivARB, (GLuint id, GLenum pname, GLint *params)) \
     X(void, glGetQueryObjectuivARB, (GLuint id, GLenum pname, GLuint *params)) \
+    X(void, glPointParameterfARB, (GLenum pname, GLfloat param)) \
+    X(void, glPointParameterfvARB, (GLenum pname, const GLfloat *params)) \
     X(void, glDeleteObjectARB, (GLhandleARB obj)) \
     X(GLhandleARB, glGetHandleARB, (GLenum pname)) \
     X(void, glDetachObjectARB, (GLhandleARB containerObj, GLhandleARB attachedObj)) \
@@ -3599,6 +3686,10 @@ void glPrimitiveRestartIndexNV(GLuint index);
     X(void, glTexStorage1D, (GLenum target, GLsizei levels, GLenum internalformat, GLsizei width)) \
     X(void, glTexStorage2D, (GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height)) \
     X(void, glTexStorage3D, (GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth)) \
+    X(void, glLoadTransposeMatrixfARB, (const GLfloat *m)) \
+    X(void, glLoadTransposeMatrixdARB, (const GLdouble *m)) \
+    X(void, glMultTransposeMatrixfARB, (const GLfloat *m)) \
+    X(void, glMultTransposeMatrixdARB, (const GLdouble *m)) \
     X(void, glBindBufferARB, (GLenum target, GLuint buffer)) \
     X(void, glDeleteBuffersARB, (GLsizei n, const GLuint *buffers)) \
     X(void, glGenBuffersARB, (GLsizei n, GLuint *buffers)) \
@@ -3675,12 +3766,34 @@ void glPrimitiveRestartIndexNV(GLuint index);
     X(void, glBindAttribLocationARB, (GLhandleARB programObj, GLuint index, const GLcharARB *name)) \
     X(void, glGetActiveAttribARB, (GLhandleARB programObj, GLuint index, GLsizei maxLength, GLsizei *length, GLint *size, GLenum *type, GLcharARB *name)) \
     X(GLint, glGetAttribLocationARB, (GLhandleARB programObj, const GLcharARB *name)) \
+    X(void, glWindowPos2dARB, (GLdouble x, GLdouble y)) \
+    X(void, glWindowPos2dvARB, (const GLdouble *v)) \
+    X(void, glWindowPos2fARB, (GLfloat x, GLfloat y)) \
+    X(void, glWindowPos2fvARB, (const GLfloat *v)) \
+    X(void, glWindowPos2iARB, (GLint x, GLint y)) \
+    X(void, glWindowPos2ivARB, (const GLint *v)) \
+    X(void, glWindowPos2sARB, (GLshort x, GLshort y)) \
+    X(void, glWindowPos2svARB, (const GLshort *v)) \
+    X(void, glWindowPos3dARB, (GLdouble x, GLdouble y, GLdouble z)) \
+    X(void, glWindowPos3dvARB, (const GLdouble *v)) \
+    X(void, glWindowPos3fARB, (GLfloat x, GLfloat y, GLfloat z)) \
+    X(void, glWindowPos3fvARB, (const GLfloat *v)) \
+    X(void, glWindowPos3iARB, (GLint x, GLint y, GLint z)) \
+    X(void, glWindowPos3ivARB, (const GLint *v)) \
+    X(void, glWindowPos3sARB, (GLshort x, GLshort y, GLshort z)) \
+    X(void, glWindowPos3svARB, (const GLshort *v)) \
     X(void, glBlendColorEXT, (GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)) \
     X(void, glBlendEquationSeparateEXT, (GLenum modeRGB, GLenum modeAlpha)) \
     X(void, glBlendFuncSeparateEXT, (GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha)) \
     X(void, glBlendEquationEXT, (GLenum mode)) \
     X(void, glDrawArraysInstancedEXT, (GLenum mode, GLint start, GLsizei count, GLsizei primcount)) \
     X(void, glDrawElementsInstancedEXT, (GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei primcount)) \
+    X(void, glDrawRangeElementsEXT, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices)) \
+    X(void, glFogCoordfEXT, (GLfloat coord)) \
+    X(void, glFogCoordfvEXT, (const GLfloat *coord)) \
+    X(void, glFogCoorddEXT, (GLdouble coord)) \
+    X(void, glFogCoorddvEXT, (const GLdouble *coord)) \
+    X(void, glFogCoordPointerEXT, (GLenum type, GLsizei stride, const void *pointer)) \
     X(void, glBlitFramebufferEXT, (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter)) \
     X(void, glRenderbufferStorageMultisampleEXT, (GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height)) \
     X(GLboolean, glIsRenderbufferEXT, (GLuint renderbuffer)) \
@@ -3700,6 +3813,31 @@ void glPrimitiveRestartIndexNV(GLuint index);
     X(void, glFramebufferRenderbufferEXT, (GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer)) \
     X(void, glGetFramebufferAttachmentParameterivEXT, (GLenum target, GLenum attachment, GLenum pname, GLint *params)) \
     X(void, glGenerateMipmapEXT, (GLenum target)) \
+    X(void, glMultiDrawArraysEXT, (GLenum mode, const GLint *first, const GLsizei *count, GLsizei primcount)) \
+    X(void, glMultiDrawElementsEXT, (GLenum mode, const GLsizei *count, GLenum type, const void *const*indices, GLsizei primcount)) \
+    X(void, glSecondaryColor3bEXT, (GLbyte red, GLbyte green, GLbyte blue)) \
+    X(void, glSecondaryColor3bvEXT, (const GLbyte *v)) \
+    X(void, glSecondaryColor3dEXT, (GLdouble red, GLdouble green, GLdouble blue)) \
+    X(void, glSecondaryColor3dvEXT, (const GLdouble *v)) \
+    X(void, glSecondaryColor3fEXT, (GLfloat red, GLfloat green, GLfloat blue)) \
+    X(void, glSecondaryColor3fvEXT, (const GLfloat *v)) \
+    X(void, glSecondaryColor3iEXT, (GLint red, GLint green, GLint blue)) \
+    X(void, glSecondaryColor3ivEXT, (const GLint *v)) \
+    X(void, glSecondaryColor3sEXT, (GLshort red, GLshort green, GLshort blue)) \
+    X(void, glSecondaryColor3svEXT, (const GLshort *v)) \
+    X(void, glSecondaryColor3ubEXT, (GLubyte red, GLubyte green, GLubyte blue)) \
+    X(void, glSecondaryColor3ubvEXT, (const GLubyte *v)) \
+    X(void, glSecondaryColor3uiEXT, (GLuint red, GLuint green, GLuint blue)) \
+    X(void, glSecondaryColor3uivEXT, (const GLuint *v)) \
+    X(void, glSecondaryColor3usEXT, (GLushort red, GLushort green, GLushort blue)) \
+    X(void, glSecondaryColor3usvEXT, (const GLushort *v)) \
+    X(void, glSecondaryColorPointerEXT, (GLint size, GLenum type, GLsizei stride, const void *pointer)) \
+    X(GLboolean, glAreTexturesResidentEXT, (GLsizei n, const GLuint *textures, GLboolean *residences)) \
+    X(void, glBindTextureEXT, (GLenum target, GLuint texture)) \
+    X(void, glDeleteTexturesEXT, (GLsizei n, const GLuint *textures)) \
+    X(void, glGenTexturesEXT, (GLsizei n, GLuint *textures)) \
+    X(GLboolean, glIsTextureEXT, (GLuint texture)) \
+    X(void, glPrioritizeTexturesEXT, (GLsizei n, const GLuint *textures, const GLclampf *priorities)) \
     X(void, glDebugMessageControl, (GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint *ids, GLboolean enabled)) \
     X(void, glDebugMessageInsert, (GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *buf)) \
     X(void, glDebugMessageCallback, (GLDEBUGPROC callback, const void *userParam)) \
@@ -3765,6 +3903,8 @@ void glPrimitiveRestartIndexNV(GLuint index);
     Y(void, glGetQueryivARB, (GLenum target, GLenum pname, GLint *params), glGetQueryiv, (target, pname, (void*)params)) \
     Y(void, glGetQueryObjectivARB, (GLuint id, GLenum pname, GLint *params), glGetQueryObjectiv, (id, pname, (void*)params)) \
     Y(void, glGetQueryObjectuivARB, (GLuint id, GLenum pname, GLuint *params), glGetQueryObjectuiv, (id, pname, (void*)params)) \
+    Y(void, glPointParameterfARB, (GLenum pname, GLfloat param), glPointParameterf, (pname, param)) \
+    Y(void, glPointParameterfvARB, (GLenum pname, const GLfloat *params), glPointParameterfv, (pname, (void*)params)) \
     Y(void, glDetachObjectARB, (GLhandleARB containerObj, GLhandleARB attachedObj), glDetachShader, (containerObj, attachedObj)) \
     Y(GLhandleARB, glCreateShaderObjectARB, (GLenum shaderType), glCreateShader, (shaderType)) \
     Y(void, glShaderSourceARB, (GLhandleARB shaderObj, GLsizei count, const GLcharARB **string, const GLint *length), glShaderSource, (shaderObj, count, (void*)string, (void*)length)) \
@@ -3805,6 +3945,10 @@ void glPrimitiveRestartIndexNV(GLuint index);
     Y(void, glCompressedTexSubImage2DARB, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void *data), glCompressedTexSubImage2D, (target, level, xoffset, yoffset, width, height, format, imageSize, (void*)data)) \
     Y(void, glCompressedTexSubImage1DARB, (GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLsizei imageSize, const void *data), glCompressedTexSubImage1D, (target, level, xoffset, width, format, imageSize, (void*)data)) \
     Y(void, glGetCompressedTexImageARB, (GLenum target, GLint level, void *img), glGetCompressedTexImage, (target, level, (void*)img)) \
+    Y(void, glLoadTransposeMatrixfARB, (const GLfloat *m), glLoadTransposeMatrixf, ((void*)m)) \
+    Y(void, glLoadTransposeMatrixdARB, (const GLdouble *m), glLoadTransposeMatrixd, ((void*)m)) \
+    Y(void, glMultTransposeMatrixfARB, (const GLfloat *m), glMultTransposeMatrixf, ((void*)m)) \
+    Y(void, glMultTransposeMatrixdARB, (const GLdouble *m), glMultTransposeMatrixd, ((void*)m)) \
     Y(void, glBindBufferARB, (GLenum target, GLuint buffer), glBindBuffer, (target, buffer)) \
     Y(void, glDeleteBuffersARB, (GLsizei n, const GLuint *buffers), glDeleteBuffers, (n, (void*)buffers)) \
     Y(void, glGenBuffersARB, (GLsizei n, GLuint *buffers), glGenBuffers, (n, (void*)buffers)) \
@@ -3862,12 +4006,34 @@ void glPrimitiveRestartIndexNV(GLuint index);
     Y(void, glBindAttribLocationARB, (GLhandleARB programObj, GLuint index, const GLcharARB *name), glBindAttribLocation, (programObj, index, (void*)name)) \
     Y(void, glGetActiveAttribARB, (GLhandleARB programObj, GLuint index, GLsizei maxLength, GLsizei *length, GLint *size, GLenum *type, GLcharARB *name), glGetActiveAttrib, (programObj, index, maxLength, (void*)length, (void*)size, (void*)type, (void*)name)) \
     Y(GLint, glGetAttribLocationARB, (GLhandleARB programObj, const GLcharARB *name), glGetAttribLocation, (programObj, (void*)name)) \
+    Y(void, glWindowPos2dARB, (GLdouble x, GLdouble y), glWindowPos2d, (x, y)) \
+    Y(void, glWindowPos2dvARB, (const GLdouble *v), glWindowPos2dv, ((void*)v)) \
+    Y(void, glWindowPos2fARB, (GLfloat x, GLfloat y), glWindowPos2f, (x, y)) \
+    Y(void, glWindowPos2fvARB, (const GLfloat *v), glWindowPos2fv, ((void*)v)) \
+    Y(void, glWindowPos2iARB, (GLint x, GLint y), glWindowPos2i, (x, y)) \
+    Y(void, glWindowPos2ivARB, (const GLint *v), glWindowPos2iv, ((void*)v)) \
+    Y(void, glWindowPos2sARB, (GLshort x, GLshort y), glWindowPos2s, (x, y)) \
+    Y(void, glWindowPos2svARB, (const GLshort *v), glWindowPos2sv, ((void*)v)) \
+    Y(void, glWindowPos3dARB, (GLdouble x, GLdouble y, GLdouble z), glWindowPos3d, (x, y, z)) \
+    Y(void, glWindowPos3dvARB, (const GLdouble *v), glWindowPos3dv, ((void*)v)) \
+    Y(void, glWindowPos3fARB, (GLfloat x, GLfloat y, GLfloat z), glWindowPos3f, (x, y, z)) \
+    Y(void, glWindowPos3fvARB, (const GLfloat *v), glWindowPos3fv, ((void*)v)) \
+    Y(void, glWindowPos3iARB, (GLint x, GLint y, GLint z), glWindowPos3i, (x, y, z)) \
+    Y(void, glWindowPos3ivARB, (const GLint *v), glWindowPos3iv, ((void*)v)) \
+    Y(void, glWindowPos3sARB, (GLshort x, GLshort y, GLshort z), glWindowPos3s, (x, y, z)) \
+    Y(void, glWindowPos3svARB, (const GLshort *v), glWindowPos3sv, ((void*)v)) \
     Y(void, glBlendColorEXT, (GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha), glBlendColor, (red, green, blue, alpha)) \
     Y(void, glBlendEquationSeparateEXT, (GLenum modeRGB, GLenum modeAlpha), glBlendEquationSeparate, (modeRGB, modeAlpha)) \
     Y(void, glBlendFuncSeparateEXT, (GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha), glBlendFuncSeparate, (sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha)) \
     Y(void, glBlendEquationEXT, (GLenum mode), glBlendEquation, (mode)) \
     Y(void, glDrawArraysInstancedEXT, (GLenum mode, GLint start, GLsizei count, GLsizei primcount), glDrawArraysInstanced, (mode, start, count, primcount)) \
     Y(void, glDrawElementsInstancedEXT, (GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei primcount), glDrawElementsInstanced, (mode, count, type, (void*)indices, primcount)) \
+    Y(void, glDrawRangeElementsEXT, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices), glDrawRangeElements, (mode, start, end, count, type, (void*)indices)) \
+    Y(void, glFogCoordfEXT, (GLfloat coord), glFogCoordf, (coord)) \
+    Y(void, glFogCoordfvEXT, (const GLfloat *coord), glFogCoordfv, ((void*)coord)) \
+    Y(void, glFogCoorddEXT, (GLdouble coord), glFogCoordd, (coord)) \
+    Y(void, glFogCoorddvEXT, (const GLdouble *coord), glFogCoorddv, ((void*)coord)) \
+    Y(void, glFogCoordPointerEXT, (GLenum type, GLsizei stride, const void *pointer), glFogCoordPointer, (type, stride, (void*)pointer)) \
     Y(void, glBlitFramebufferEXT, (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter), glBlitFramebuffer, (srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter)) \
     Y(void, glRenderbufferStorageMultisampleEXT, (GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height), glRenderbufferStorageMultisample, (target, samples, internalformat, width, height)) \
     Y(GLboolean, glIsRenderbufferEXT, (GLuint renderbuffer), glIsRenderbuffer, (renderbuffer)) \
@@ -3885,5 +4051,26 @@ void glPrimitiveRestartIndexNV(GLuint index);
     Y(void, glFramebufferRenderbufferEXT, (GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer), glFramebufferRenderbuffer, (target, attachment, renderbuffertarget, renderbuffer)) \
     Y(void, glGetFramebufferAttachmentParameterivEXT, (GLenum target, GLenum attachment, GLenum pname, GLint *params), glGetFramebufferAttachmentParameteriv, (target, attachment, pname, (void*)params)) \
     Y(void, glGenerateMipmapEXT, (GLenum target), glGenerateMipmap, (target)) \
+    Y(void, glMultiDrawArraysEXT, (GLenum mode, const GLint *first, const GLsizei *count, GLsizei primcount), glMultiDrawArrays, (mode, (void*)first, (void*)count, primcount)) \
+    Y(void, glMultiDrawElementsEXT, (GLenum mode, const GLsizei *count, GLenum type, const void *const*indices, GLsizei primcount), glMultiDrawElements, (mode, (void*)count, type, (void*)indices, primcount)) \
+    Y(void, glSecondaryColor3bEXT, (GLbyte red, GLbyte green, GLbyte blue), glSecondaryColor3b, (red, green, blue)) \
+    Y(void, glSecondaryColor3bvEXT, (const GLbyte *v), glSecondaryColor3bv, ((void*)v)) \
+    Y(void, glSecondaryColor3dEXT, (GLdouble red, GLdouble green, GLdouble blue), glSecondaryColor3d, (red, green, blue)) \
+    Y(void, glSecondaryColor3dvEXT, (const GLdouble *v), glSecondaryColor3dv, ((void*)v)) \
+    Y(void, glSecondaryColor3fEXT, (GLfloat red, GLfloat green, GLfloat blue), glSecondaryColor3f, (red, green, blue)) \
+    Y(void, glSecondaryColor3fvEXT, (const GLfloat *v), glSecondaryColor3fv, ((void*)v)) \
+    Y(void, glSecondaryColor3iEXT, (GLint red, GLint green, GLint blue), glSecondaryColor3i, (red, green, blue)) \
+    Y(void, glSecondaryColor3ivEXT, (const GLint *v), glSecondaryColor3iv, ((void*)v)) \
+    Y(void, glSecondaryColor3sEXT, (GLshort red, GLshort green, GLshort blue), glSecondaryColor3s, (red, green, blue)) \
+    Y(void, glSecondaryColor3svEXT, (const GLshort *v), glSecondaryColor3sv, ((void*)v)) \
+    Y(void, glSecondaryColor3ubEXT, (GLubyte red, GLubyte green, GLubyte blue), glSecondaryColor3ub, (red, green, blue)) \
+    Y(void, glSecondaryColor3ubvEXT, (const GLubyte *v), glSecondaryColor3ubv, ((void*)v)) \
+    Y(void, glSecondaryColor3uiEXT, (GLuint red, GLuint green, GLuint blue), glSecondaryColor3ui, (red, green, blue)) \
+    Y(void, glSecondaryColor3uivEXT, (const GLuint *v), glSecondaryColor3uiv, ((void*)v)) \
+    Y(void, glSecondaryColor3usEXT, (GLushort red, GLushort green, GLushort blue), glSecondaryColor3us, (red, green, blue)) \
+    Y(void, glSecondaryColor3usvEXT, (const GLushort *v), glSecondaryColor3usv, ((void*)v)) \
+    Y(void, glSecondaryColorPointerEXT, (GLint size, GLenum type, GLsizei stride, const void *pointer), glSecondaryColorPointer, (size, type, stride, (void*)pointer)) \
+    Y(void, glBindTextureEXT, (GLenum target, GLuint texture), glBindTexture, (target, texture)) \
+    Y(void, glPrioritizeTexturesEXT, (GLsizei n, const GLuint *textures, const GLclampf *priorities), glPrioritizeTextures, (n, (void*)textures, (void*)priorities)) \
 
 #endif

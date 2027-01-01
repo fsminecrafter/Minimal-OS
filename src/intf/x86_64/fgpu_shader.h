@@ -122,6 +122,9 @@ void fgpu_mip_generate(uint32_t* pixels, uint32_t width, uint32_t height, uint32
 
 // True when sampling `t` depends on the level of detail (a chain and a MIP flag).
 bool fgpu_texture_has_mips(const fgpu_texture_t* t);
+// fgpu_texture_sample_batch() for FGPU_LANES lanes with AVX2, the same results. False when
+// the lanes need different treatment: nothing is done then.
+bool fgpu_texture_sample_avx2(const fgpu_texture_t* t, const float* u, const float* v, bool quads, float* out);
 
 // Samples with an explicit level of detail (before the texture's bias and
 // clamps): see fgpu_abi.h, "Mipmaps". Textures without a chain: level 0.

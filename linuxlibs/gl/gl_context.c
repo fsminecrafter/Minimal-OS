@@ -230,9 +230,11 @@ void* mosgl_proc(const char* name) {
     for (int i = 0; k_functions[i].name; i++) if (!strcmp(k_functions[i].name, name)) return k_functions[i].f;
     return NULL;
 }
+#pragma GCC visibility push(default)
 void (*glXGetProcAddress(const GLubyte* name))(void) { return (void (*)(void))(uintptr_t)mosgl_proc((const char*)name); }
 void (*glXGetProcAddressARB(const GLubyte* name))(void) { return glXGetProcAddress(name); }
 void* glXGetCurrentContext(void) { return gl_current; }
+#pragma GCC visibility pop
 
 /* ---- plain state ---- */
 
@@ -346,7 +348,7 @@ void glPointParameterfv(GLenum what, const GLfloat* v) {
         default: break;
     }
 }
-void glPointParameterf(GLenum what, GLfloat v) { glPointParameterfv(what, &v); }
+void glPointParameterf(GLenum what, GLfloat v) { glPointParameterfv(what, (GLfloat[4]){ v }); }
 void glPointParameteri(GLenum what, GLint v) { glPointParameterf(what, (GLfloat)v); }
 void glPointParameteriv(GLenum what, const GLint* v) { GLfloat f[3] = { (GLfloat)v[0], what == GL_POINT_DISTANCE_ATTENUATION ? (GLfloat)v[1] : 0, what == GL_POINT_DISTANCE_ATTENUATION ? (GLfloat)v[2] : 0 }; glPointParameterfv(what, f); }
 void glShadeModel(GLenum m) { CTX; c->shade_model = m; }

@@ -3,6 +3,7 @@
 #define MOSGL_H
 #include <stdint.h>
 
+#pragma GCC visibility push(default)
 typedef struct context mosgl_context_t;
 
 // window: a mosWM window of this process, 0 = none (offscreen). share: NULL or a context.
@@ -15,4 +16,5 @@ void mosgl_swap(mosgl_context_t* c);                // the image goes to the win
 void mosgl_swap_interval(mosgl_context_t* c, int interval);
 void* mosgl_proc(const char* name);                 // a gl function, NULL = unknown
 
+#pragma GCC visibility pop
 #endif

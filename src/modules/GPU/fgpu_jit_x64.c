@@ -581,6 +581,7 @@ static void jit_tex_helper(const fgpu_texture_t* textures, uint32_t unit, const 
     bool quads = ((uintptr_t)textures & 1u) != 0;
     textures = (const fgpu_texture_t*)((uintptr_t)textures & ~(uintptr_t)1u);
     const fgpu_texture_t* t = textures ? &textures[unit] : NULL;
+    if (n == FGPU_LANES && fgpu_texture_sample_avx2(t, u, v, quads, out)) return;
     if (quads && fgpu_texture_has_mips(t)) {
         fgpu_texture_sample_batch(t, u, v, n, true, out);       // out is [4][FGPU_LANES] too
         return;

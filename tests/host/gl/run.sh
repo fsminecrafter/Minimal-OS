@@ -31,15 +31,17 @@ library="$cc -O1 -g -Wall -Wextra -Werror $san -DMOS_GL_HOST -I$root/src/intf/x8
 {
     echo "$kernel -include $out/spinlock.h -c $out/fgpu_host.c -o $out/fgpu.o"
     echo "$kernel -c $root/tests/host/gl/host_kernel.c -o $out/host_kernel.o"
-    for f in fgpu_raster fgpu_ir; do echo "$kernel -c $root/src/modules/GPU/$f.c -o $out/$f.o"; done
+    echo "$kernel -c $root/src/modules/GPU/fgpu_ir.c -o $out/fgpu_ir.o"
+    echo "$kernel -DFGPU_ENABLE_JIT -c $root/src/modules/GPU/fgpu_raster.c -o $out/raster_jit.o"
+    echo "$kernel -c $root/src/modules/GPU/fgpu_raster.c -o $out/raster_plain.o"
     echo "$kernel -DFGPU_ENABLE_JIT -c $root/src/modules/GPU/fgpu_jit_x64.c -o $out/fgpu_jit.o"
     echo "$kernel -DFGPU_ENABLE_JIT -c $root/src/modules/GPU/fgpu_shader.c -o $out/shader_jit.o"
     echo "$kernel -c $root/src/modules/GPU/fgpu_shader.c -o $out/shader_plain.o"
     for f in "$root"/linuxlibs/gl/*.c; do echo "$library -c $f -o $out/$(basename "$f" .c).lib.o"; done
     echo "$cc -O1 -g -Wall -Wextra -Werror $san -I$root/linuxlibs/gl -c $root/tests/host/gl/scenes.c -o $out/scenes.o"
 } | tr '\n' '\0' | xargs -0 -P "$(nproc)" -I{} bash -c '{}'
-common="$out/scenes.o $out/*.lib.o $out/fgpu.o $out/host_kernel.o $out/fgpu_raster.o $out/fgpu_ir.o $out/fgpu_jit.o"
-$cc $san $common $out/shader_jit.o -lm -lpthread -o "$out/gl_tests_jit"
-$cc $san $common $out/shader_plain.o -lm -lpthread -o "$out/gl_tests_plain"
+common="$out/scenes.o $out/*.lib.o $out/fgpu.o $out/host_kernel.o $out/fgpu_ir.o $out/fgpu_jit.o"
+$cc $san $common $out/shader_jit.o $out/raster_jit.o -lm -lpthread -o "$out/gl_tests_jit"
+$cc $san $common $out/shader_plain.o $out/raster_plain.o -lm -lpthread -o "$out/gl_tests_plain"
 "$out/gl_tests_jit" "$root/tests/host/gl/expected"
 "$out/gl_tests_plain" "$root/tests/host/gl/expected"

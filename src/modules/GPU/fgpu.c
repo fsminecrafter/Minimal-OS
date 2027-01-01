@@ -345,7 +345,7 @@ static void program_free(fgpu_shader_program_t* sp) {
 #include "x86_64/clock.h"
 #include "time.h"
 
-// The calling thread (window and screen ownership go by it, as before).
+// The calling thread.
 static uint64_t caller(void) {
     return current_process ? current_process->pid : 0;
 }
@@ -2239,7 +2239,7 @@ static uint64_t fgpu_syscall_checked(syscall_gpu_request_t* r) {
         r->version < SYS_GPU_ABI_VERSION_MIN || r->version > SYS_GPU_ABI_VERSION)
         return SYS_ERR_INVAL;
     if (r->op == SYS_GPU_INFO) return op_info(r);
-    uint64_t owner = caller();
+    uint64_t owner = proc_window_pid();         // whose windows and screen it may use
     uint64_t group = caller_group();
 
     // Rendering can take a while: let the timer and other processes run.

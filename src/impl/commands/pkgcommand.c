@@ -524,11 +524,10 @@ static bool pkg_zip_add_item(pkg_zip_item_t** items, uint32_t* count, uint32_t* 
 // `rel_prefix` ("" at the top level).
 static bool pkg_zip_collect_dir(const char* full_dir_path, const char* rel_prefix,
                                 pkg_zip_item_t** items, uint32_t* count, uint32_t* capacity) {
-    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)alloc(
-        MINIMAFS_MAX_ROOT_ENTRIES * sizeof(minimafs_dir_entry_t));
+    uint32_t n;
+    minimafs_dir_entry_t* entries = minimafs_list_dir_all(full_dir_path, &n);
     if (!entries) return false;
 
-    uint32_t n = minimafs_list_dir(full_dir_path, entries, MINIMAFS_MAX_ROOT_ENTRIES);
     bool ok = true;
 
     for (uint32_t i = 0; i < n && ok; i++) {

@@ -355,10 +355,10 @@ sdk_add = $(foreach part,$(sdk_parts),sdk/$(part)=Minimal-OS-SDK/$(part)) gcc/bi
 # The package stays in build/ and is put on the ISO by name.
 tools_graft = $(if $(tools_on),boot/mostools.mpkg.gz=$(tools_mpkg).gz)
 
-# OpenGL and GLFW for Linux programs: ours, next to Linux's own libraries.
-linux_libs := build/linuxlibs/libGL.so.1 build/linuxlibs/libglfw.so.3
-build/linuxlibs/libglfw.so.3: build/linuxlibs/libGL.so.1
-build/linuxlibs/libGL.so.1: linuxlibs/build.sh $(wildcard linuxlibs/*/*.[ch]) src/intf/x86_64/fgpu_abi.h
+# OpenGL, GLFW and ALSA for Linux programs: ours, next to Linux's own libraries.
+linux_libs := build/linuxlibs/libGL.so.1 build/linuxlibs/libglfw.so.3 build/linuxlibs/libasound.so.2
+build/linuxlibs/libglfw.so.3 build/linuxlibs/libasound.so.2: build/linuxlibs/libGL.so.1
+build/linuxlibs/libGL.so.1: linuxlibs/build.sh $(wildcard linuxlibs/*/*.[ch]) src/intf/x86_64/fgpu_abi.h src/intf/x86_64/syscall.h
 	linuxlibs/build.sh build/linuxlibs
 
 .PHONY: toolchain tools-payload
@@ -879,6 +879,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/bootcfg_tests
 	./build/tests/host/edid_tests
 	./build/tests/host/minimafs_tests
+	bash tests/host/mkdisk_tests.sh build/tests/host/minimafs_tests
 	bash tests/host/gl/run.sh
 
 build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules/Audio/audio_streams.c $(header_files)

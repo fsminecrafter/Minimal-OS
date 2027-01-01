@@ -112,7 +112,13 @@ the picture decoder.
   [linux-programs.md](linux-programs.md#windows-and-opengl). 39 scenes look like Mesa's.
 - FarcadeGL draws textured, blended 2D about three times faster on processors with AVX2.
 
-Next: the first game, Project Zomboid. It needs sound for Linux programs, and its own files.
+## In progress: Project Zomboid
+
+- Sound for Linux programs: our own `libasound`, which OpenAL also uses.
+- Folders with up to 32,768 files (the game's map has 12,212 in one), and `tools/mkdisk`,
+  which makes a drive of a folder on another computer.
+- Not yet: the game itself. It needs the files of its Linux version.
+
 After that, drawing with the graphics card.
 
 ## 1. Minimal-OS core

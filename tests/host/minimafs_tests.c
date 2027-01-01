@@ -2,15 +2,18 @@
 // shrink, a full or failing disk, and several threads at once.
 //
 //   minimafs_tests [seed]
+//   minimafs_tests IMAGE FOLDER     is the folder in the image that tools/mkdisk made of it?
 #include "x86_64/minimafs.h"
 #include "x86_64/blockdev.h"
 #include "time.h"
 #include <assert.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define DISK_BLOCKS 8192u               // 32 MB
 static uint8_t g_disk[DISK_BLOCKS * 4096u];
@@ -139,21 +142,19 @@ static bool same(const char* path, uint32_t size, uint32_t seed) {
 static minimafs_dir_entry_t g_list[MINIMAFS_MAX_ROOT_ENTRIES + 8];
 
 // ---- the tests ----
+#define MANY 1024u
 static void big_folder(void) {
     char p[200];
     fresh();
     uint32_t empty = used_blocks();
     CHECK(minimafs_mkdir("1:/include"));
-    for (uint32_t i = 0; i < MINIMAFS_MAX_ROOT_ENTRIES; i++) {
+    for (uint32_t i = 0; i < MANY; i++) {
         sprintf(p, "1:/include/%u_a_header_with_quite_a_long_name.h", i);
         CHECK(minimafs_create_file(p, "text", "txt"));
     }
-    CHECK(!minimafs_create_file("1:/include/one_too_many", "text", "txt"));
-    CHECK(!minimafs_mkdir("1:/include/one_too_many"));
-    CHECK(!minimafs_exists("1:/include/one_too_many"));
-    CHECK(minimafs_list_dir("1:/include", g_list, 5000) == MINIMAFS_MAX_ROOT_ENTRIES);
+    CHECK(minimafs_list_dir("1:/include", g_list, 5000) == MANY);
     check_blocks();
-    CHECK(minimafs_list_dir("1:/include", g_list, 5000) == MINIMAFS_MAX_ROOT_ENTRIES);
+    CHECK(minimafs_list_dir("1:/include", g_list, 5000) == MANY);
     CHECK(!strcmp(g_list[1023].name, "1023_a_header_with_quite_a_long_name.h"));
     CHECK(!strcmp(g_list[7].name, "7_a_header_with_quite_a_long_name.h"));
     CHECK(put("1:/include/1000_a_header_with_quite_a_long_name.h", 10000, 5));
@@ -167,8 +168,8 @@ static void big_folder(void) {
     for (int i = 0; i < 100; i++) CHECK(!minimafs_exists("1:/include/stdio.h"));
     CHECK(g_reads == 0);
 
-    for (uint32_t i = 0; i < MINIMAFS_MAX_ROOT_ENTRIES; i++) {
-        uint32_t k = (i * 7u) % MINIMAFS_MAX_ROOT_ENTRIES;
+    for (uint32_t i = 0; i < MANY; i++) {
+        uint32_t k = (i * 7u) % MANY;
         sprintf(p, "1:/include/%u_a_header_with_quite_a_long_name.h", k);
         CHECK(minimafs_delete_file(p));
         CHECK(!minimafs_delete_file(p));
@@ -177,6 +178,52 @@ static void big_folder(void) {
     CHECK(minimafs_rmdir("1:/include"));
     CHECK(!minimafs_exists("1:/include"));
     CHECK(used_blocks() == empty);
+}
+
+// A folder with as many files as there can be: found fast, listed, and changed.
+static void full_folder(void) {
+    char p[200];
+    fresh();
+    CHECK(minimafs_mkdir("1:/all") && put("1:/all/first", 5000, 1));
+    minimafs_folder_desc_t* d = minimafs_folder_desc_new();
+    CHECK(minimafs_read_folder_desc(get_drive(1), "/all", d) && d->entry_count == 1);
+    minimafs_dir_entry_t* big = calloc(MINIMAFS_MAX_ROOT_ENTRIES, sizeof(*big));
+    big[0] = d->entries[0];
+    for (uint32_t i = 1; i < MINIMAFS_MAX_ROOT_ENTRIES - 1; i++) { big[i] = big[0]; sprintf(big[i].name, "chunkdata_%u_%u.bin", i / 100, i % 100); }
+    free_mem(d->entries);
+    d->entries = big;
+    d->entry_room = MINIMAFS_MAX_ROOT_ENTRIES;
+    d->entry_count = MINIMAFS_MAX_ROOT_ENTRIES - 1;
+    CHECK(minimafs_write_folder_desc(get_drive(1), d));
+    minimafs_folder_desc_free(d);
+
+    for (int again = 0; again < 2; again++) {
+        g_reads = 0;
+        for (uint32_t i = 1; i < MINIMAFS_MAX_ROOT_ENTRIES - 1; i++) {
+            sprintf(p, "1:/all/chunkdata_%u_%u.bin", i / 100, i % 100);
+            CHECK(minimafs_exists(p));
+        }
+        CHECK(g_reads < 1000);
+        for (int i = 0; i < 30000; i++) { sprintf(p, "1:/all/nothing%d", i); CHECK(!minimafs_exists(p)); }
+        CHECK(g_reads < 1000);
+        restart();
+    }
+    CHECK(put("1:/all/last", 7000, 2) && same("1:/all/last", 7000, 2));
+    CHECK(!minimafs_create_file("1:/all/one_too_many", "text", "txt") && !minimafs_mkdir("1:/all/one_too_many"));
+    CHECK(put("1:/outside", 1, 1) && !minimafs_rename("1:/outside", "1:/all/outside") && same("1:/outside", 1, 1));
+    CHECK(!minimafs_exists("1:/all/one_too_many"));
+    uint32_t n;
+    minimafs_dir_entry_t* list = minimafs_list_dir_all("1:/all", &n);
+    CHECK(list && n == MINIMAFS_MAX_ROOT_ENTRIES && !strcmp(list[n - 1].name, "last") && !strcmp(list[12345].name, "chunkdata_123_45.bin"));
+    free_mem(list);
+    CHECK(minimafs_list_dir("1:/all", g_list, 10) == 10);
+    list = minimafs_list_dir_all("1:/nothing", &n);
+    CHECK(list && n == 0);
+    free_mem(list);
+    // The index follows a change.
+    CHECK(minimafs_rename("1:/all/last", "1:/all/renamed") && !minimafs_exists("1:/all/last") && same("1:/all/renamed", 7000, 2));
+    CHECK(minimafs_rename("1:/all/renamed", "1:/renamed") && !minimafs_exists("1:/all/renamed") && same("1:/renamed", 7000, 2));
+    CHECK(same("1:/all/first", 5000, 1));
 }
 
 static void names(void) {
@@ -365,9 +412,63 @@ static void old_disk(void) {
     CHECK(minimafs_list_dir("1:/", g_list, 10) == 2 && minimafs_exists("1:/r") && !minimafs_exists("1:/s"));
 }
 
+// ---- an image of tools/mkdisk ----
+static void same_folder(const char* source, const char* path, unsigned* files) {
+    uint32_t n, seen = 0;
+    minimafs_dir_entry_t* list = minimafs_list_dir_all(path, &n);
+    DIR* d = opendir(source);
+    CHECK(list && d && minimafs_is_dir(path));
+    for (struct dirent* e; d && (e = readdir(d)) != NULL; ) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char from[2000], to[2000];
+        struct stat st;
+        snprintf(from, sizeof(from), "%s/%s", source, e->d_name);
+        snprintf(to, sizeof(to), "%s/%s", path, e->d_name);
+        seen++;
+        CHECK(stat(from, &st) == 0);
+        if (S_ISDIR(st.st_mode)) { same_folder(from, to, files); continue; }
+        uint8_t* a = malloc((size_t)st.st_size + 1), *b = malloc((size_t)st.st_size + 1);
+        FILE* f = fopen(from, "rb");
+        CHECK(f && fread(a, 1, (size_t)st.st_size, f) == (size_t)st.st_size);
+        if (f) fclose(f);
+        minimafs_file_handle_t* h = minimafs_open(to, true);
+        minimafs_stat_t ms;
+        CHECK(h && minimafs_size(h) == st.st_size && minimafs_read(h, b, (uint32_t)st.st_size) == st.st_size && !memcmp(a, b, (size_t)st.st_size));
+        CHECK(minimafs_stat(to, &ms) && ms.size == (uint64_t)st.st_size && ms.last_changed[0]);
+        if (h) minimafs_close(h);
+        free(a); free(b);
+        ++*files;
+    }
+    if (d) closedir(d);
+    CHECK(seen == n);
+    free_mem(list);
+}
+static int image(const char* file, const char* folder) {
+    FILE* f = fopen(file, "rb");
+    size_t n = f ? fread(g_disk, 1, sizeof(g_disk), f) : 0;
+    if (f) fclose(f);
+    g_dev.sectors = n / 512;
+    unsigned files = 0;
+    static minimafs_storage_desc_t sd;
+    sscanf(strstr((char*)g_disk, "@USED_BLOCKS:"), "@USED_BLOCKS:%u@", &sd.used_blocks);
+    uint32_t used = sd.used_blocks;
+    restart();
+    CHECK(used_blocks() == used);
+    same_folder(folder, "1:", &files);
+    CHECK(put("1:/added", 9000, 1) && same("1:/added", 9000, 1));
+    check_blocks();
+    return (int)files;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3) {
+        int files = image(argv[1], argv[2]);
+        printf("minimafs_tests: %d files in the image, %d checks failed\n", files, g_failed);
+        return g_failed || !files;
+    }
     srand(argc > 1 ? (unsigned)atoi(argv[1]) : 1);
     big_folder();
+    full_folder();
     names();
     contents();
     deleted_while_open();

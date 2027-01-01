@@ -76,6 +76,16 @@ linuxlibs/build.sh /tmp/mos
 gcc game.c -Ilinuxlibs/glfw -Ilinuxlibs/gl /tmp/mos/libglfw.so.3 /tmp/mos/libGL.so.1 -lm -o game
 ```
 
+## Sound
+
+Programs that use ALSA (`libasound.so.2`) play sound, and so does what is built on it, such
+as OpenAL. Our `libasound` comes with `JAVA=1`. It has one output, `default`, for 8, 16, 24 and
+32-bit and floating-point sound with one or two channels, from 8000 to 96000 Hz. Programs play
+at the same time, also next to those of Minimal-OS.
+
+It has no recording, no mixer (`snd_mixer_*`), and no `mmap` access: programs are told so and
+write their sound with `snd_pcm_writei`.
+
 ## Running other Linux programs
 
 `run 0:/path/program` starts any of them; the system looks at the file and sees what it
@@ -88,7 +98,7 @@ A Linux program sees these places:
 | Path | What it is |
 | --- | --- |
 | `/` | Drive `0:/`. `0:/linux` is looked in first, so `/lib64` is `0:/linux/lib64` |
-| `/mnt/1` | Drive `1:/`, and so on |
+| `/mnt/1` | Drive `1:/`, and so on. `tools/mkdisk` makes a drive of a folder, for large programs: [storage](storage-and-packages.md#a-drive-made-on-another-computer) |
 | `/proc`, `/sys`, `/dev` | The parts that programs commonly read |
 | `/tmp` | `0:/linux/tmp` |
 
@@ -102,7 +112,7 @@ A Linux program sees these places:
 | Files, folders, pipes, `poll`, `epoll`, `eventfd` | Symbolic links, file owners and permissions |
 | Clocks, timers, sleeping | The network; only pairs of local sockets |
 | | Programs linked for a fixed address (`-no-pie`), 32-bit programs |
-| Windows and OpenGL, see above | X11 and Wayland, sound, the graphics card |
+| Windows, OpenGL and sound, see above | X11 and Wayland, recording sound, the graphics card |
 
 A system call that does not exist here gives the program the usual answer for that
 (`ENOSYS`), and the serial log says so once: `linux: no system call 334`. That one is
@@ -123,8 +133,10 @@ make ci-linux CI_LINUX=--java
 builds `tests/linux/lxtest.c`, an ordinary Linux program with 187 checks, and runs it in
 QEMU with 1 and with 4 CPUs. It passes on Linux too, which shows that the checks are right.
 `glcube.c` opens a window there, draws with OpenGL from two threads and reads the picture
-back. With `--java` it also compiles and runs `tests/linux/JTest.java` on Minimal-OS, and
-`GlTest.java` with LWJGL 3.3.6 (4 MB, downloaded once).
+back. `sndtest.c` plays two tones at once, and the script listens for them in what QEMU's sound
+card played. `drvtest.c` reads a second drive with 12,000 files in one folder. With `--java` it
+also compiles and runs `tests/linux/JTest.java` on Minimal-OS, and with LWJGL 3.3.6
+(downloaded once) `GlTest.java` and `AlTest.java`, which plays a tone with OpenAL.
 
 Without KVM, QEMU sometimes breaks Java: Java replaces instructions while other processors
 run them, which is fine on a real processor, but QEMU reads an instruction byte by byte and can
@@ -147,6 +159,7 @@ Mesa made. `make test-host` does it too.
 | `src/impl/lx/lx_file.c` | Paths, open files, pipes, `poll` and `epoll` |
 | `src/impl/lx/lx_virt.c` | What `/proc`, `/sys` and `/dev` contain |
 | `src/impl/lx/lx_signal.c` | Signals |
+| `linuxlibs/alsa/asound.c` | `libasound.so.2`, on top of `SYS_AUDIO_STREAM` |
 | `linuxlibs/glfw/glfw.c` | `libglfw.so.3`, on top of mosWM's windows |
 | `linuxlibs/gl/` | `libGL.so.1`: `gl_*.c` is OpenGL, `glsl_*.c` the shader compiler. `gen_api.py` makes `gl_api.h` from Khronos's list of functions |
 | `tools/java/build.sh` | Downloads Java and the C library, each checked against a fixed SHA-256 |

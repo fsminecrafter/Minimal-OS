@@ -174,6 +174,17 @@ bool ac97_init(void) {
     return true;
 }
 
+/* Stops the card and takes it back to buffer 0. */
+static void ac97_stop(void) {
+    /* The position (CIV) goes back to 0 with a register reset only. Without it the card went
+     * on from the old one, through buffers that it had already played. */
+    port_outb(g_nabm_base + AC97_NABM_POCR, 0x00);
+    port_outb(g_nabm_base + AC97_NABM_POCR, AC97_POCR_RR);
+    for (int i = 0; i < 10000 && (port_inb((uint16_t)(g_nabm_base + AC97_NABM_POCR)) & AC97_POCR_RR); i++) { }
+    port_outl(g_nabm_base + AC97_NABM_POBDBAR, (uint32_t)(uintptr_t)g_bd_list);
+    port_outb(g_nabm_base + AC97_NABM_POSR, 0x1C);
+}
+
 /*
  * ac97_start — prime buffers with real audio and start DMA.
  * Call this AFTER the player is set up and ready to provide samples,
@@ -184,9 +195,7 @@ void ac97_start(void) {
 
     serial_write_str("AC97: Starting DMA...\n");
 
-    /* Stop any running DMA and clear status */
-    port_outb(g_nabm_base + AC97_NABM_POCR, 0x00);
-    port_outb(g_nabm_base + AC97_NABM_POSR, 0x1C);
+    ac97_stop();
 
     /* Reset last valid index */
     g_last_valid = 0;
@@ -242,9 +251,9 @@ void ac97_update(void) {
     /* Only a halted engine needs a kick. CIV can legitimately sit still
      * for longer than one 21 ms buffer (QEMU advances it in bursts), and
      * kicking a running engine refilled all 32 buffers - mostly with
-     * silence - which was heard as long gaps. A halt at LVI after an
-     * underrun normally resumes on its own once LVI moves (below). */
-    if (stall > 250 && (port_inb((uint16_t)(g_nabm_base + AC97_NABM_POSR)) & 0x01)) {
+     * silence - which was heard as long gaps. A halt at LVI means that
+     * nothing was left to play: it resumes once LVI moves (below). */
+    if (stall > 250 && civ != g_last_valid && (port_inb((uint16_t)(g_nabm_base + AC97_NABM_POSR)) & 0x01)) {
         ac97_kick();
         stall = 0;
         return;
@@ -303,8 +312,7 @@ void ac97_kick(void) {
     if (!g_ac97_initialized) return;
     if (ADEBUG) serial_write_str("AC97: kick\n");
 
-    port_outb(g_nabm_base + AC97_NABM_POCR, 0x00);
-    port_outb(g_nabm_base + AC97_NABM_POSR, 0x1C);
+    ac97_stop();
 
     /* Restart like ac97_start(): a few buffers ahead, not all 32. */
     g_last_valid = 0;

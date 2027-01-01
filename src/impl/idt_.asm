@@ -47,6 +47,9 @@ global %1_wrapped
     ; Save the interrupted code's x87/SSE/AVX state (C code here may use
     ; SSE); the area is 64-byte aligned, so the ABI's 16 holds too.
     SIMD_SAVE
+    ; The program may have been copying backwards (std): C code, and memcpy
+    ; above all, counts on the direction flag being clear.
+    cld
     call %1
     ; Back to a program: a Linux one may have a signal waiting, or may have
     ; to end (src/impl/lx).

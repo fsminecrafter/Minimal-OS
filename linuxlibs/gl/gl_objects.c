@@ -1372,6 +1372,87 @@ void glDrawBuffers(GLsizei n, const GLenum* b) {
 }
 void glReadBuffer(GLenum b) { CTX; c->read_fb->read = b; }
 
+// A rectangle of s, enlarged or made smaller, on d, which the draw framebuffer draws to.
+// r: place and size on d (-1 to 1), q: the same on s (0 to 1).
+static void scaled_copy(context_t* c, texture_t* s, texture_t* d, const float r[4], const float q[4], GLenum filter) {
+    program_t* p = c->blit;
+    if (!p) p = c->blit = gl_internal_program(c,
+        "#version 120\nattribute vec4 v; uniform vec4 r, s; varying vec2 t; void main() { gl_Position = vec4(r.xy + r.zw * v.xy, 0.0, 1.0); t = s.xy + s.zw * v.xy; }",
+        "#version 120\nuniform sampler2D i; varying vec2 t; void main() { gl_FragColor = texture2D(i, t); }");
+    if (!p) return;
+    // The state of the draw, and back.
+    static const float quad[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+    enables_t on = c->on;
+    int vp[4], unit = c->active;
+    memcpy(vp, c->vp, sizeof(vp));
+    program_t* prog = c->program;
+    vao_t* vao = c->vao;
+    sampler_t* smp = c->sampler[0];
+    texture_t* tex = c->tex[0];
+    buffer_t* ab = c->array_buffer;
+    GLboolean cm[4];
+    memcpy(cm, c->color_mask, 4);
+    GLenum poly = c->polygon_mode;
+    texture_t view = *s;
+    view.min_filter = view.mag_filter = (GLint)filter;
+    view.wrap_s = view.wrap_t = GL_CLAMP_TO_EDGE;
+    view.levels = 1;
+    vao_t tmp = { 0 };
+    memset(&c->on, 0, sizeof(c->on));
+    c->on.scissor = on.scissor;
+    c->polygon_mode = GL_FILL;
+    memset(c->color_mask, 1, 4);
+    c->vp[0] = c->vp[1] = 0; c->vp[2] = d->w; c->vp[3] = d->h;
+    c->program = p;
+    c->vao = &tmp;
+    c->sampler[0] = NULL;
+    c->tex[0] = &view;
+    c->array_buffer = NULL;
+    array(0, 2, GL_FLOAT, 0, false, 0, quad);
+    tmp.a[0].on = true;
+    for (int u = 0; u < p->p.uniform_count; u++) {
+        if (!strcmp(p->p.uniforms[u].name, "r")) gl_reg_set(p, p->p.uniforms[u].reg, r, 4);
+        if (!strcmp(p->p.uniforms[u].name, "s")) gl_reg_set(p, p->p.uniforms[u].reg, q, 4);
+    }
+    gl_draw(c, GL_TRIANGLE_STRIP, 0, 4, 0, NULL, 0, 1, 0);
+    s->serial = c->serial;
+    c->on = on;
+    memcpy(c->vp, vp, sizeof(vp));
+    memcpy(c->color_mask, cm, 4);
+    c->polygon_mode = poly;
+    c->program = prog;
+    c->vao = vao;
+    c->sampler[0] = smp;
+    c->tex[0] = tex;
+    c->array_buffer = ab;
+    c->active = unit;
+}
+
+// The back buffer, as large as fits in the middle of a w x h image: that image.
+texture_t* gl_enlarged_back(context_t* c, int w, int h) {
+    texture_t* d = &c->front;
+    bool fresh = !d->surface || d->w != w || d->h != h;
+    if (fresh) gl_surface_make(c, d, w, h, false);
+    if (!d->surface) return NULL;
+    framebuffer_t f = { .draw = { GL_COLOR_ATTACHMENT0 }, .color = { { .t = d } } }, *before = c->draw_fb;
+    GLboolean cm[4];
+    memcpy(cm, c->color_mask, 4);
+    bool cut = c->on.scissor;
+    c->draw_fb = &f;
+    c->on.scissor = false;
+    memset(c->color_mask, 1, 4);
+    if (fresh) { static const GLfloat black[4] = { 0, 0, 0, 1 }; glClearBufferfv(GL_COLOR, 0, black); }
+    float x = 1, y = 1, wide = (float)w * (float)c->back.h, high = (float)h * (float)c->back.w;
+    if (wide > high) x = high / wide; else y = wide / high;
+    // Row 0 is the top one in both images.
+    const float r[4] = { -x, -y, 2 * x, 2 * y }, q[4] = { 0, 0, 1, 1 };
+    scaled_copy(c, &c->back, d, r, q, GL_LINEAR);
+    c->draw_fb = before;
+    c->on.scissor = cut;
+    memcpy(c->color_mask, cm, 4);
+    return d;
+}
+
 void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
     CTX;
     texture_t *dc, *dd;
@@ -1402,61 +1483,10 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
             continue;
         }
         if (pass) { gl_note("scaled depth blits are not supported"); continue; }
-        // Scaled: a textured rectangle.
-        program_t* p = c->blit;
-        if (!p) p = c->blit = gl_internal_program(c,
-            "#version 120\nattribute vec4 v; uniform vec4 r, s; varying vec2 t; void main() { gl_Position = vec4(r.xy + r.zw * v.xy, 0.0, 1.0); t = s.xy + s.zw * v.xy; }",
-            "#version 120\nuniform sampler2D i; varying vec2 t; void main() { gl_FragColor = texture2D(i, t); }");
-        if (!p) return;
         float dw = (float)d->w, dh = (float)d->h;
         float r[4] = { 2.0f * (float)dx0 / dw - 1.0f, 2.0f * (float)dy0 / dh - 1.0f, 2.0f * (float)(dx1 - dx0) / dw, 2.0f * (float)(dy1 - dy0) / dh };
         float q[4] = { (float)sx0 / (float)sw, (float)sy0 / (float)sh, (float)(sx1 - sx0) / (float)sw, (float)(sy1 - sy0) / (float)sh };
         if (!src_bottom) { q[1] = 1.0f - q[1]; q[3] = -q[3]; }
-        // The state of the draw, and back.
-        static const float quad[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
-        enables_t on = c->on;
-        int vp[4], unit = c->active;
-        memcpy(vp, c->vp, sizeof(vp));
-        program_t* prog = c->program;
-        vao_t* vao = c->vao;
-        sampler_t* smp = c->sampler[0];
-        texture_t* tex = c->tex[0];
-        buffer_t* ab = c->array_buffer;
-        GLboolean cm[4];
-        memcpy(cm, c->color_mask, 4);
-        GLenum poly = c->polygon_mode;
-        texture_t view = *s;
-        view.min_filter = view.mag_filter = (GLint)filter;
-        view.wrap_s = view.wrap_t = GL_CLAMP_TO_EDGE;
-        view.levels = 1;
-        vao_t tmp = { 0 };
-        memset(&c->on, 0, sizeof(c->on));
-        c->on.scissor = on.scissor;
-        c->polygon_mode = GL_FILL;
-        memset(c->color_mask, 1, 4);
-        c->vp[0] = c->vp[1] = 0; c->vp[2] = d->w; c->vp[3] = d->h;
-        c->program = p;
-        c->vao = &tmp;
-        c->sampler[0] = NULL;
-        c->tex[0] = &view;
-        c->array_buffer = NULL;
-        array(0, 2, GL_FLOAT, 0, false, 0, quad);
-        tmp.a[0].on = true;
-        for (int u = 0; u < p->p.uniform_count; u++) {
-            if (!strcmp(p->p.uniforms[u].name, "r")) gl_reg_set(p, p->p.uniforms[u].reg, r, 4);
-            if (!strcmp(p->p.uniforms[u].name, "s")) gl_reg_set(p, p->p.uniforms[u].reg, q, 4);
-        }
-        gl_draw(c, GL_TRIANGLE_STRIP, 0, 4, 0, NULL, 0, 1, 0);
-        s->serial = c->serial;
-        c->on = on;
-        memcpy(c->vp, vp, sizeof(vp));
-        memcpy(c->color_mask, cm, 4);
-        c->polygon_mode = poly;
-        c->program = prog;
-        c->vao = vao;
-        c->sampler[0] = smp;
-        c->tex[0] = tex;
-        c->array_buffer = ab;
-        c->active = unit;
+        scaled_copy(c, s, d, r, q, filter);
     }
 }

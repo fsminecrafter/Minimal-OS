@@ -26,8 +26,8 @@
 #define MINIMAFS_MAX_ENTRY_NAME     64          // Max name in dir entry (keep struct small)
 #define MINIMAFS_MAX_PATH           1024        // Max path length
 #define MINIMAFS_MAX_DRIVES         99          // 0: through 99:
-#define MINIMAFS_MAX_ROOT_ENTRIES   1024        // Max entries per folder
-#define MINIMAFS_FOLDER_MAX_PARTS   48          // Blocks a full folder's description can need
+#define MINIMAFS_MAX_ROOT_ENTRIES   32768       // Max entries per folder: too many for an array on a stack or in the kernel
+#define MINIMAFS_FOLDER_MAX_PARTS   1536        // Blocks a full folder's description can need
 #define MINIMAFS_STORAGE_ENTRIES    64          // Entry slots in the storage descriptor
 #define MINIMAFS_MAGIC              0x4D494E46  // "MINF"
 // Block numbers are 32-bit and 0xFFFFFFFF means "no block", so a volume
@@ -91,15 +91,18 @@ typedef struct {
 // DIRECTORY DESCRIPTOR
 // ===========================================
 
-// About 80 KiB: never on a stack. On disk a folder is one block of text, or a
-// chain of them ("NEXT:<block>") when its entries need more room.
+// On disk a folder is one block of text, or a chain of them ("NEXT:<block>")
+// when its entries need more room. From minimafs_folder_desc_new() only: the
+// arrays grow with the folder.
 typedef struct {
     char path[MINIMAFS_MAX_PATH];
     uint32_t block_offset;                      // The first block; stays the same for good
     uint32_t part_count;                        // Blocks in `parts` (0 counts as 1)
-    uint32_t parts[MINIMAFS_FOLDER_MAX_PARTS];  // parts[0] == block_offset
+    uint32_t part_room;
+    uint32_t* parts;                            // parts[0] == block_offset
     uint32_t entry_count;
-    minimafs_dir_entry_t entries[MINIMAFS_MAX_ROOT_ENTRIES]; // inline array
+    uint32_t entry_room;
+    minimafs_dir_entry_t* entries;
 } minimafs_folder_desc_t;
 
 // ===========================================
@@ -306,6 +309,15 @@ bool minimafs_rmdir(const char* path);
 uint32_t minimafs_list_dir(const char* path, minimafs_dir_entry_t* entries, uint32_t max_entries);
 
 /**
+ * All of a directory, however large
+ * @param path Directory path
+ * @param count Output: number of entries
+ * @return The entries, for free_mem(); NULL without memory. An empty or
+ *         missing directory has 0 entries
+ */
+minimafs_dir_entry_t* minimafs_list_dir_all(const char* path, uint32_t* count);
+
+/**
  * Check if path exists
  * @param path Full path
  * @return true if exists
@@ -376,6 +388,8 @@ bool minimafs_set_metadata(const char* path, const minimafs_file_metadata_t* met
  * @return true on success
  */
 bool minimafs_get_storage_desc(uint8_t drive_number, minimafs_storage_desc_t* desc);
+minimafs_folder_desc_t* minimafs_folder_desc_new(void);     // NULL without memory
+void minimafs_folder_desc_free(minimafs_folder_desc_t* desc);
 bool minimafs_read_folder_desc(minimafs_drive_t* drive, const char* path,
                                minimafs_folder_desc_t* desc);
 bool minimafs_write_folder_desc(minimafs_drive_t* drive, minimafs_folder_desc_t* desc);

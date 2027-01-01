@@ -36,7 +36,7 @@ extern const char* fs_get_current_directory(void);
 gpu_device_t g_gpu;
 terminal_t* terminal;
 
-#define INPUT_BUFFER_SIZE 256
+#define INPUT_BUFFER_SIZE 1024      // COMMAND_PROC_INPUT_BUF in commandhandler.c is the same
 #define COMMAND_HISTORY_SIZE 25
 static char input_buffer[INPUT_BUFFER_SIZE];
 static uint16_t input_pos = 0;

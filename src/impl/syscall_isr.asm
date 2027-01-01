@@ -28,6 +28,7 @@ isr_syscall_wrapped:
     ; User code expects its SSE/AVX registers to survive the int 0x80 (the
     ; SDK's inline asm does not list them as clobbered), so save them.
     SIMD_SAVE
+    cld                 ; the program's direction flag must not reach C code
     mov rdi, rbp        ; syscall_regs_t* (SIMD_SAVE left rbp = the frame)
     call syscall_dispatch
     SIMD_RESTORE

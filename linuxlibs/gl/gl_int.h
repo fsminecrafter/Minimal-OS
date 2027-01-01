@@ -137,6 +137,8 @@ typedef struct context {
     uint32_t window;            // mosWM window, 0 = none
     int width, height;          // default framebuffer
     texture_t back, back_depth;
+    texture_t front;            // the enlarged image, when the window has another size than `back`
+    int show_w, show_h;         // that size, 0 = the size of `back`
     int swap_interval;
     GLenum error;
     bool debug;
@@ -238,6 +240,7 @@ void gl_trash(context_t* c, uint32_t gpu_buffer);
 
 // gl_objects.c
 void gl_surface_make(context_t* c, texture_t* t, int w, int h, bool mips);
+texture_t* gl_enlarged_back(context_t* c, int w, int h);
 void gl_surface_drop(context_t* c, texture_t* t);
 bool gl_fb_targets(context_t* c, framebuffer_t* fb, texture_t** color, texture_t** depth);
 GLenum gl_fb_status(context_t* c, framebuffer_t* fb);

@@ -377,14 +377,13 @@ void service_manager_init(void) {
         return;
     }
 
-    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)alloc(
-        MINIMAFS_MAX_ROOT_ENTRIES * sizeof(minimafs_dir_entry_t));
+    uint32_t count;
+    minimafs_dir_entry_t* entries = minimafs_list_dir_all(SERVICES_DIR, &count);
     if (!entries) {
         serial_write_str("[SERVICES] OOM listing " SERVICES_DIR "\n");
         return;
     }
 
-    uint32_t count = minimafs_list_dir(SERVICES_DIR, entries, MINIMAFS_MAX_ROOT_ENTRIES);
     serial_write_str("[SERVICES] Scanning ");
     serial_write_dec(count);
     serial_write_str(" entries in " SERVICES_DIR "\n");

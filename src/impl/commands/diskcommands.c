@@ -606,7 +606,7 @@ void cmd_listroot_debug(int argc, const char** argv) {
     serial_write_str("\n");
     
     // Heap-allocate - folder_desc_t is ~6KB, unsafe on kernel stack
-    minimafs_folder_desc_t* root_desc = (minimafs_folder_desc_t*)alloc(sizeof(minimafs_folder_desc_t));
+    minimafs_folder_desc_t* root_desc = minimafs_folder_desc_new();
     if (!root_desc) {
         serial_write_str("ERROR: OOM\n");
         return;
@@ -615,7 +615,7 @@ void cmd_listroot_debug(int argc, const char** argv) {
     if (!minimafs_read_folder_desc(drive, "/", root_desc)) {
         serial_write_str("ERROR: Failed to read root folder.desc\n");
         graphics_write_textr("ERROR: Can't read root folder descriptor!\n");
-        free_mem(root_desc);
+        minimafs_folder_desc_free(root_desc);
         return;
     }
     
@@ -631,7 +631,7 @@ void cmd_listroot_debug(int argc, const char** argv) {
     if (root_desc->entry_count == 0) {
         serial_write_str("Root folder is empty!\n");
         graphics_write_textr("Root directory is empty.\n");
-        free_mem(root_desc);
+        minimafs_folder_desc_free(root_desc);
         return;
     }
     
@@ -650,19 +650,16 @@ void cmd_listroot_debug(int argc, const char** argv) {
         serial_write_str("\n");
     }
 
-    free_mem(root_desc);
+    minimafs_folder_desc_free(root_desc);
 
-    // Heap-allocate entries buffer - 64 * ~77 bytes = ~5KB, too large for stack
-    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)alloc(
-        MINIMAFS_MAX_ROOT_ENTRIES * sizeof(minimafs_dir_entry_t));
+    uint32_t count;
+    minimafs_dir_entry_t* entries = minimafs_list_dir_all("0:/", &count);
     if (!entries) {
         serial_write_str("ERROR: OOM for entries\n");
         return;
     }
 
-    uint32_t count = minimafs_list_dir("0:/", entries, MINIMAFS_MAX_ROOT_ENTRIES);
-    
-    serial_write_str("minimafs_list_dir returned ");
+    serial_write_str("minimafs_list_dir_all returned ");
     serial_write_dec(count);
     serial_write_str(" entries\n");
     
@@ -709,11 +706,11 @@ void list_recursive(uint8_t drive_number, const char* path, int indent) {
     if (!drive || !drive->mounted) return;
 
     // Heap-allocate: this is recursive so each level would add ~6KB to stack
-    minimafs_folder_desc_t* folder = (minimafs_folder_desc_t*)alloc(sizeof(minimafs_folder_desc_t));
+    minimafs_folder_desc_t* folder = minimafs_folder_desc_new();
     if (!folder) return;
 
     if (!minimafs_read_folder_desc(drive, path, folder)) {
-        free_mem(folder);
+        minimafs_folder_desc_free(folder);
         return;
     }
 
@@ -723,15 +720,14 @@ void list_recursive(uint8_t drive_number, const char* path, int indent) {
 
     uint32_t entry_count = folder->entry_count;
 
-    // HEAP — 64 * 1024 bytes is 16x the 4KB kernel stack; never on-stack,
-    // especially in a recursive function.
-    char (*subdirs)[MINIMAFS_MAX_PATH] =
-    (char (*)[MINIMAFS_MAX_PATH])alloc(MINIMAFS_MAX_ROOT_ENTRIES * MINIMAFS_MAX_PATH);
     uint32_t subdir_count = 0;
+    for (uint32_t i = 0; i < entry_count; i++) subdir_count += folder->entries[i].type == MINIMAFS_TYPE_DIR;
+    char (*subdirs)[MINIMAFS_MAX_PATH] = (char (*)[MINIMAFS_MAX_PATH])alloc((subdir_count + 1) * MINIMAFS_MAX_PATH);
+    subdir_count = 0;
 
     if (!subdirs) {
         serial_write_str("list_recursive: OOM allocating subdirs buffer\n");
-        free_mem(folder);
+        minimafs_folder_desc_free(folder);
         return;
     }
 
@@ -743,20 +739,13 @@ void list_recursive(uint8_t drive_number, const char* path, int indent) {
 
         if (entry->type == MINIMAFS_TYPE_DIR) {
             graphics_write_textr(" [DIR]\n");
-            if (subdir_count < MINIMAFS_MAX_ROOT_ENTRIES) {
-                if (strcmp(path, "/") == 0) {
-                    snprintf(subdirs[subdir_count], MINIMAFS_MAX_PATH, "/%s", entry->name);
-                } else {
-                    snprintf(subdirs[subdir_count], MINIMAFS_MAX_PATH, "%s/%s", path, entry->name);
-                }
-                subdir_count++;
-            }
+            snprintf(subdirs[subdir_count++], MINIMAFS_MAX_PATH, "%s/%s", strcmp(path, "/") == 0 ? "" : path, entry->name);
         } else {
             graphics_write_textr("\n");
         }
     }
 
-    free_mem(folder);
+    minimafs_folder_desc_free(folder);
 
     // Recurse into subdirs with folder already freed
     for (uint32_t i = 0; i < subdir_count; i++) {
@@ -808,15 +797,13 @@ void cmd_list(int argc, const char** argv) {
         return;
     }
 
-    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)alloc(
-        MINIMAFS_MAX_ROOT_ENTRIES * sizeof(minimafs_dir_entry_t));
+    uint32_t count;
+    minimafs_dir_entry_t* entries = minimafs_list_dir_all(g_resolved_path, &count);
     if (!entries) {
         graphics_write_textr("list: out of memory\n");
         return;
     }
 
-    uint32_t count = minimafs_list_dir(g_resolved_path, entries,
-                                       MINIMAFS_MAX_ROOT_ENTRIES);
     for (uint32_t i = 0; i < count; i++) {
         graphics_write_textr(entries[i].name);
         if (entries[i].type == MINIMAFS_TYPE_DIR)
@@ -863,9 +850,9 @@ static bool fs_set_directory_hidden(const char* path, bool hidden) {
     dirname[sizeof(dirname) - 1] = '\0';
 
     minimafs_folder_desc_t* descriptor =
-        (minimafs_folder_desc_t*)alloc(sizeof(minimafs_folder_desc_t));
+        minimafs_folder_desc_new();
     if (!descriptor || !minimafs_read_folder_desc(drive, parent, descriptor)) {
-        if (descriptor) free_mem(descriptor);
+        if (descriptor) minimafs_folder_desc_free(descriptor);
         return false;
     }
 
@@ -880,7 +867,7 @@ static bool fs_set_directory_hidden(const char* path, bool hidden) {
     }
 
     bool result = found && minimafs_write_folder_desc(drive, descriptor);
-    free_mem(descriptor);
+    minimafs_folder_desc_free(descriptor);
     return result;
 }
 
@@ -1011,14 +998,12 @@ static bool remove_recursive(const char* path) {
         return minimafs_delete_file(path);
     }
 
-    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)alloc(
-        MINIMAFS_MAX_ROOT_ENTRIES * sizeof(minimafs_dir_entry_t));
+    uint32_t count;
+    minimafs_dir_entry_t* entries = minimafs_list_dir_all(path, &count);
     if (!entries) {
         serial_write_str("remove_recursive: OOM allocating entries\n");
         return false;
     }
-
-    uint32_t count = minimafs_list_dir(path, entries, MINIMAFS_MAX_ROOT_ENTRIES);
 
     char* child_path = (char*)alloc_unzeroed(MINIMAFS_MAX_PATH);
     if (!child_path) {

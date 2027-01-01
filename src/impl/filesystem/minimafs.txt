@@ -49,9 +49,9 @@ ENTRY:hello.txt,FILE,BLOCK:8,COUNT:1,HIDDEN:0
 
 One block (4 KB) holds about 60 entries. A larger folder goes on in more
 blocks: a line NEXT:57 names the next one, and each block after the first has
-a line PART:1, PART:2, ... A folder holds up to 1024 entries, a name up to 63
+a line PART:1, PART:2, ... A folder holds up to 32768 entries, a name up to 63
 characters. Kernels from before this only see the first block of such a
-folder, and must not change it.
+folder, and must not change it. Those that know PART read up to 1024 entries.
 
 `.run` applications are regular MinimaFS files, not directories. Their data
 is a `MINIRUN1` archive containing `main.elf` and any resource files. Use

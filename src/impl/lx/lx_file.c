@@ -323,7 +323,7 @@ void lx_path_to_linux(const char* kpath, char* out) {
     int d = drive_prefix(kpath, &rest);
     if (d < 0) snprintf(out, LX_PATH, "%s", kpath);
     else if (d == 0) snprintf(out, LX_PATH, "%s", *rest ? rest : "/");
-    else snprintf(out, LX_PATH, "/mnt/%d%s", d, rest);
+    else snprintf(out, LX_PATH, "/mnt/%d%s", d, strcmp(rest, "/") == 0 ? "" : rest);
 }
 
 // The working directory as the program knows it: what is under 0:/linux is at
@@ -1057,9 +1057,8 @@ static int64_t sys_getdents(lx_file_t* f, uint64_t buf, uint64_t size) {
         uint32_t n = 0;
         minimafs_dir_entry_t* list = NULL;
         if (f->node->kpath) {
-            list = (minimafs_dir_entry_t*)alloc_unzeroed(MINIMAFS_MAX_ROOT_ENTRIES * sizeof(*list));
+            list = minimafs_list_dir_all(f->node->kpath, &n);
             if (!list) return -LX_ENOMEM;
-            n = minimafs_list_dir(f->node->kpath, list, MINIMAFS_MAX_ROOT_ENTRIES);
         } else {
             n = lx_virt_list(f->node->lpath, &list);
         }

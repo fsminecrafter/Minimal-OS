@@ -43,6 +43,30 @@ or MBR type `0x7F`.
 To make a disk boot by itself, use `install` (see
 [Installing](installing.md)).
 
+A folder holds up to 32,768 files, a name has up to 63 bytes, and a file up to 4 GB.
+
+## A drive made on another computer
+
+Files that are too many or too large for the ISO, such as a game, can go on a drive of
+their own. This makes its image, with Python 3, on Windows, Linux or macOS:
+
+```bash
+python3 tools/mkdisk/mkdisk.py path/to/folder game.img --free 2G
+```
+
+`--free` is the room left for new files. `--put name=folder` puts a folder under that name on
+the drive, and can be given more than once. The tool says which files do not fit the limits
+above, and then writes nothing.
+
+- **QEMU:** `-drive file=game.img,format=raw,if=none,id=game -device ahci,id=sata -device
+  ide-hd,drive=game,bus=sata.0`. Only SATA and NVMe disks are seen.
+- **VirtualBox:** `VBoxManage convertfromraw game.img game.vdi`, then add it to a SATA controller.
+- **A real PC:** write the image to an empty disk or partition. This erases what was there. USB
+  drives cannot be read.
+
+An installed Minimal-OS mounts the drive when it starts. A live one leaves disks alone; there
+it is `mount sata0 1`.
+
 ## Embedded Install Packages
 
 The root Makefile packages these directories as `MPKG0001` archives:

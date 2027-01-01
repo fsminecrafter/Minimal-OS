@@ -53,8 +53,6 @@
 // program's memory (at most `max` bytes, NUL included).
 bool proc_user_strlen(const char* s, size_t max, size_t* out_len);
 
-static minimafs_dir_entry_t g_listdir_entries[MINIMAFS_MAX_ROOT_ENTRIES];
-static volatile int     g_listdir_entries_lock;
 
 // Programs resolve relative paths against their own working directory
 // (SYS_CHDIR, inherited through SYS_SPAWN), or the terminal's when they
@@ -706,11 +704,8 @@ static uint64_t sys_window_impl(const syscall_window_request_t* user_request) {
 /*
  * SYS_LISTDIR helper: converts kernel-internal minimafs_dir_entry_t
  * entries into the stable syscall_dirent_t ABI (see syscall.h) and
- * writes them into the caller-supplied buffer. Caps at both the
- * caller's requested max_entries and MINIMAFS_MAX_ROOT_ENTRIES (the
- * most minimafs_list_dir() can ever produce for one directory), so a
- * caller passing an unreasonably large max_entries can't turn this
- * into an unbounded allocation.
+ * writes them into the caller-supplied buffer. The allocation is as large
+ * as the folder, whatever max_entries the caller names.
  */
 static uint64_t sys_listdir_impl(const char* path, syscall_dirent_t* out,
                                  uint32_t max_entries) {
@@ -720,17 +715,14 @@ static uint64_t sys_listdir_impl(const char* path, syscall_dirent_t* out,
     path = syscall_resolve_path(path, resolved);
     if (!path) return SYS_ERR_INVAL;
 
-    uint32_t cap = max_entries;
-    if (cap > MINIMAFS_MAX_ROOT_ENTRIES) cap = MINIMAFS_MAX_ROOT_ENTRIES;
-
-    while (__sync_lock_test_and_set(&g_listdir_entries_lock, 1)) { }
-    minimafs_dir_entry_t* entries = (minimafs_dir_entry_t*)g_listdir_entries;
-
-    uint32_t count = minimafs_list_dir(path, entries, cap);
+    uint32_t count;
+    minimafs_dir_entry_t* entries = minimafs_list_dir_all(path, &count);
+    if (!entries) return SYS_ERR_NOMEM;
+    if (count > max_entries) count = max_entries;
     // Only the entries that exist are written: callers may pass a larger
     // capacity than their buffer needs.
     if (count && !user_range_ok(out, (size_t)count * sizeof(*out), true)) {
-        __sync_lock_release(&g_listdir_entries_lock);
+        free_mem(entries);
         return SYS_ERR_INVAL;
     }
     for (uint32_t i = 0; i < count; i++) {
@@ -740,7 +732,7 @@ static uint64_t sys_listdir_impl(const char* path, syscall_dirent_t* out,
         out[i].hidden = entries[i].hidden ? 1 : 0;
     }
 
-    __sync_lock_release(&g_listdir_entries_lock);
+    free_mem(entries);
     return count;
 }
 
@@ -1591,7 +1583,7 @@ static void syscall_dispatch_inner(syscall_regs_t* regs) {
         }
         case SYS_AUDIO_STREAM: {
             extern uint64_t audio_stream_syscall(syscall_audio_stream_t* r, uint64_t pid) __attribute__((weak));
-            uint64_t pid = current_process ? current_process->pid : 0;
+            uint64_t pid = proc_window_pid();       // the program, whichever thread asks
             if (!audio_stream_syscall) { regs->rax = SYS_ERR_INVAL; return; }
             if (!isCurrentProcessUser()) {
                 regs->rax = audio_stream_syscall((syscall_audio_stream_t*)regs->rdi, pid);

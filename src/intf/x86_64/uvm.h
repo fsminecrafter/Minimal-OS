@@ -44,6 +44,7 @@ struct process;
 // uvm_map flags (SYS_VM_MAP_* in syscall.h).
 #define UVM_MAP_FIXED    (1u << 0)   // exactly at `addr`, or fail
 #define UVM_MAP_POPULATE (1u << 1)   // give every page its frame now
+#define UVM_MAP_REPLACE  (1u << 2)   // with FIXED: in place of what is mapped there
 
 // Sets up an empty space for a new user process (its page tables exist).
 bool uvm_create(struct process* proc);
@@ -59,6 +60,11 @@ void uvm_release_all(struct process* proc);
 // unmapped page on both sides. Returns the address or a SYS_ERR_* value.
 uint64_t uvm_map(struct process* proc, uint64_t addr, uint64_t len,
                  uint32_t prot, uint32_t flags);
+// The same for a file of a Linux program (lx.h), from `off` (page aligned) on:
+// a private copy, read a few pages at a time as they are used.
+struct lx_node;
+uint64_t uvm_map_file(struct process* proc, uint64_t addr, uint64_t len, uint32_t prot,
+                      uint32_t flags, struct lx_node* file, uint64_t off);
 // Removes whole pages of [addr, addr+len); pages that are not mapped are
 // skipped. Returns SYS_SUCCESS or SYS_ERR_INVAL.
 uint64_t uvm_unmap(struct process* proc, uint64_t addr, uint64_t len);
@@ -81,6 +87,24 @@ bool uvm_is_executable(struct process* proc, uint64_t addr);
 // mapped. False when it is not, or when memory runs out.
 bool uvm_copy_in(struct process* proc, uint64_t addr, const void* src, size_t len);
 bool uvm_copy_out(struct process* proc, uint64_t addr, void* dst, size_t len);
+
+// The same for addresses a program passed: the range must also be readable
+// (uvm_user_read) or writable (uvm_user_write). Never faults, whatever other
+// threads do to the range meanwhile.
+bool uvm_user_read(struct process* proc, uint64_t addr, void* dst, size_t len);
+bool uvm_user_write(struct process* proc, uint64_t addr, const void* src, size_t len);
+// An aligned 32-bit word, read in one go (futex).
+bool uvm_user_load32(struct process* proc, uint64_t addr, uint32_t* out);
+
+// The area `from` lies in, or the next one above it. False when there is none.
+// `file` comes with a reference.
+typedef struct {
+    uint64_t start, end;
+    uint32_t prot;
+    struct lx_node* file;
+    uint64_t file_off;
+} uvm_area_info_t;
+bool uvm_area_info(struct process* proc, uint64_t from, uvm_area_info_t* out);
 
 // ---- Shared memory
 //

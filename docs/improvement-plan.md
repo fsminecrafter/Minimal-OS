@@ -15,7 +15,7 @@ Its step names (OS-6, E0, H3...) are used here and not explained again.
 
 If only ten things get done, take these, in this order:
 
-1. Find the rare kernel crash after `smp_priority` (H3).
+1. ~~Find the rare kernel crash after `smp_priority` (H3).~~ Done.
 2. Finish and publish release 0.4.53, which is a draft without files.
 3. Sign Deliver packages, and move Deliver from KTLS to TLS 1.3.
 4. Turn on SMEP, SMAP and the stack protector in the kernel.
@@ -92,11 +92,26 @@ room again. 700 KB took 20 seconds in QEMU before, 4 MB take 0.1 seconds now.
 Open: WebP and saving JPEG, zip files over 4 GB, and Mxplorer still has its own copy of
 the picture decoder.
 
+## Done after that: Linux programs, Java and the H3 crash
+
+- Programs made for Linux run without changes: [linux-programs.md](linux-programs.md).
+- `java` and `javac` work in the Terminal, and Code builds and runs Java. Build option
+  `JAVA=1`.
+- The crash after `smp_priority` (H3): a timer interrupt between two instructions of the
+  very first switch to a thread made the kernel go on at address 0. `context_switch.asm`
+  now reads the address before it turns interrupts on. `os0test` starts 1,500 threads to
+  check it.
+- Memory of programs with threads: when one thread gave memory back while another got some
+  at the same place, the new memory could be taken away again (`prune_tables` in `uvm.c`).
+- Every new thread lost 16 KB of kernel memory.
+
+Next on the way to games made for Linux: windows for Linux and Java programs, and OpenGL
+on top of FarcadeGL.
+
 ## 1. Minimal-OS core
 
 | When | Item | Why | Where | Size | Done when |
 | --- | --- | --- | --- | --- | --- |
-| Now | Find the `smp_priority` crash (H3) | The kernel jumps to address 3 in about 1 of 5 runs of the test; any threaded program may hit it | `src/impl/kernel` scheduler, `os0test` | M | 200 runs in a row pass on 1 and 2 CPUs |
 | Now | Publish 0.4.53 | The newest public download is 0.4.50; everything since exists only as source | GitHub release | S | The release has an ISO that boots |
 | Now | Authenticated Deliver | KTLS sends its key in the clear, and packages are not signed: whoever controls the network can install programs | `src/impl/net/tls.c`, `programs/dlr`, Deliver server | L | A changed package or a false server is refused; KTLS is gone |
 | Now | SMEP, SMAP, stack protector | None is on. They turn many kernel bugs from "takes over the PC" into "crashes" | `src/impl/x86_64`, `Makefile` | M | The kernel boots with all three and `ci-os0` passes; user memory is only touched through copy helpers |

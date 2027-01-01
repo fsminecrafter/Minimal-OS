@@ -26,6 +26,7 @@ typedef struct waitq_waiter {
 typedef enum {
     WAITQ_WOKEN = 0,            // woken by waitq_wake() (or spuriously)
     WAITQ_TIMEOUT,              // the deadline passed
+    WAITQ_POKED,                // woken by waitq_poke()
     WAITQ_NOT_SLEPT,            // should_sleep() said no; did not sleep
 } waitq_result_t;
 
@@ -42,6 +43,9 @@ waitq_result_t waitq_wait(const void* space, uint64_t key,
 
 // Wakes up to `max` processes sleeping on (space, key). Returns how many.
 uint32_t waitq_wake(const void* space, uint64_t key, uint32_t max);
+
+// Wakes `proc` if it sleeps on (space, key), whatever it waits for there.
+bool waitq_poke(process_t* proc, const void* space, uint64_t key);
 
 // Takes a process that is being freed off any wait queue (scheduler reap).
 void waitq_forget(process_t* proc);

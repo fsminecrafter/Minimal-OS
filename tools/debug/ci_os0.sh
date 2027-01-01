@@ -22,11 +22,12 @@
 #                picks "Minimal-OS (RamFS, noavx)", the entry above the RamFS one;
 #                GRUB_UP=4 picks "Minimal-OS (RamFS, threads1cpu)" (threads pinned).
 #  * TEST_TIMEOUT  seconds to wait for the verdict (default 600).
+#  * SERIAL_LOG  where the serial log goes (default ci_os0_serial.log in the repository root).
 #  * QEMU_BIN    the QEMU binary.
 set -euo pipefail
 
 WORKDIR=$(cd "$(dirname "$0")/../.." && pwd)
-SERIAL_OUT="$WORKDIR/ci_os0_serial.log"
+SERIAL_OUT="${SERIAL_LOG:-$WORKDIR/ci_os0_serial.log}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 QEMU_EXTRA="${QEMU_EXTRA:-}"
 GRUB_UP="${GRUB_UP:-0}"

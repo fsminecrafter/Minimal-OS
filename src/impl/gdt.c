@@ -4,6 +4,7 @@
 #include "string.h"
 #include "serial.h"
 #include "panic.h"
+#include "x86_64/lx.h"
 
 #define ACC_PRESENT   (1 << 7)
 #define ACC_CODEDATA  (1 << 4)
@@ -115,6 +116,7 @@ void gdt_init(void) {
 
     gdt_flush(&g_gdt_ptr);
     ltr(GDT_TSS_SELECTOR(0));
+    lx_cpu_init(0);
 
     serial_write_str("GDT: initialized, ");
     serial_write_dec(MAX_CPUS);
@@ -124,6 +126,7 @@ void gdt_init(void) {
 void gdt_load_this_cpu(uint32_t cpu_id) {
     gdt_flush(&g_gdt_ptr);
     ltr(GDT_TSS_SELECTOR(cpu_id));
+    lx_cpu_init(cpu_id);
 }
 
 tss_entry_t* gdt_get_tss(uint32_t cpu_id) {

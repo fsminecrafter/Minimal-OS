@@ -227,13 +227,15 @@ static bool command_is_elf(const char* path) {
 }
 
 // The program a typed word stands for: one in 0:/programs (without ".run"),
-// one in 0:/gcc/bin (gcc, g++, ld, ...), or a path to a compiled program
+// one in 0:/gcc/bin (gcc, g++, ld, ...) or 0:/java/bin, or a path to a compiled program
 // ("./hello", "0:/work/a.out").
 static bool command_resolve_program(const char* name, char* path, size_t path_size) {
     if (!name || !*name) return false;
     if (strchr(name, '/') || strchr(name, ':'))
         return path_size >= MINIMAFS_MAX_PATH && fs_resolve_path(name, path) && command_is_elf(path);
     if (snprintf(path, path_size, "0:/gcc/bin/%s", name) < (int)path_size && command_is_elf(path))
+        return true;
+    if (snprintf(path, path_size, "0:/java/bin/%s", name) < (int)path_size && command_is_elf(path))
         return true;
     if (strchr(name, '.')) return false;
     if (snprintf(path, path_size, "0:/programs/%s.run", name) >= (int)path_size) return false;

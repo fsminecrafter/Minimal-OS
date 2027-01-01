@@ -7,6 +7,7 @@
 #include "x86_64/syscall.h"
 #include "x86_64/tlb.h"
 #include "x86_64/smp.h"
+#include "x86_64/lx.h"
 #include "string.h"
 #include "serial.h"
 
@@ -39,6 +40,8 @@ typedef struct uvm_area {
     uint32_t prot;
     uvm_shm_t* shm;                 // shared object behind the area, or NULL
     uint32_t max_prot;              // shared areas: what uvm_protect() may grant
+    struct lx_node* file;           // a file mapped here (Linux programs), or NULL
+    uint64_t file_off;              // where in the file `start` is
     struct uvm_area* next;          // sorted by address, never overlapping
 } uvm_area_t;
 
@@ -55,6 +58,7 @@ struct uvm_shm {
 
 typedef struct uvm_space {
     uvm_area_t* areas;
+    uvm_area_t* hint;               // found last by area_at(); reset when an area goes
     uint64_t* pml4;
     volatile int lock;
     // CPUs that may have this space's page tables loaded (bit per CPU);
@@ -176,8 +180,11 @@ static uint64_t* walk(uvm_space_t* s, uint64_t addr, bool create) {
 
 // The area containing `addr`, or NULL.
 static uvm_area_t* area_at(uvm_space_t* s, uint64_t addr) {
-    for (uvm_area_t* a = s->areas; a && a->start <= addr; a = a->next)
-        if (addr < a->end) return a;
+    // A program touches the same few areas over and over, and a Java program
+    // has hundreds of them.
+    uvm_area_t* a = s->hint && s->hint->start <= addr ? s->hint : s->areas;
+    for (; a && a->start <= addr; a = a->next)
+        if (addr < a->end) { s->hint = a; return a; }
     return NULL;
 }
 
@@ -206,6 +213,78 @@ static uint8_t* frame_for(uvm_space_t* s, uint64_t addr, uint32_t prot) {
     *pte = (uint64_t)(uintptr_t)frame | leaf_flags(prot);
     s->committed_pages++;
     return (uint8_t*)frame;
+}
+
+// ---- Pages that come from a file
+//
+// An area of a Linux program may map a file (always a private copy). A page
+// of it is read when it is first used, together with the ones after it. The
+// disk is read without the space lock; afterwards the area is looked up
+// again, since another thread may have changed it meanwhile.
+#define FILE_CLUSTER 16
+
+static bool file_page_missing(uvm_space_t* s, const uvm_area_t* a, uint64_t page) {
+    if (!a->file) return false;
+    uint64_t* pte = walk(s, page, false);
+    return !pte || !pte_has_frame(*pte);
+}
+
+// Called with the space lock held (*irq), which is released and taken again.
+static bool file_page_in(uvm_space_t* s, uvm_area_t* a, uint64_t page, uint64_t* irq) {
+    struct lx_node* file = a->file;
+    uint64_t off = a->file_off + (page - a->start);
+    uint32_t want = (a->end - page) / PAGE < FILE_CLUSTER ? (uint32_t)((a->end - page) / PAGE) : FILE_CLUSTER;
+    lx_node_get(file);
+    space_unlock(s, *irq);
+
+    void* frames[FILE_CLUSTER];
+    uint32_t got = 0;
+    while (got < want) {
+        uint8_t* f = (uint8_t*)pmm_try_alloc_page();
+        if (!f) break;
+        uint32_t n = lx_node_read(file, off + got * PAGE, f, PAGE);
+        if (n < PAGE) memset(f + n, 0, PAGE - n);
+        frames[got++] = f;
+        if (n < PAGE) break;                    // the end of the file
+    }
+
+    *irq = space_lock(s);
+    bool ok = got > 0;
+    for (uint32_t i = 0; i < got; i++) {
+        uint64_t at = page + i * PAGE;
+        uvm_area_t* now = area_at(s, at);
+        uint64_t* pte = now && now->file == file && now->file_off + (at - now->start) == off + i * PAGE
+                        ? walk(s, at, true) : NULL;
+        if (pte && !pte_has_frame(*pte)) {
+            *pte = (uint64_t)(uintptr_t)frames[i] | leaf_flags(now->prot);
+            s->committed_pages++;
+        } else {
+            pmm_free_page_unscrubbed(frames[i]);
+        }
+    }
+    lx_node_put(file);              // the area holds another reference, or it changed
+    return ok;
+}
+
+// The frame behind `page`, got now when it has none, with the space lock
+// taken into *irq (also when the answer is NULL). `need` is what the area
+// has to allow; *oom tells running out of memory from a bad address.
+#define NEED_ANY 0x100u             // any access at all
+static uint8_t* frame_locked(uvm_space_t* s, uint64_t page, uint32_t need, uint64_t* irq, bool* oom) {
+    if (oom) *oom = false;
+    *irq = space_lock(s);
+    for (int tries = 0; tries < 64; tries++) {
+        uvm_area_t* a = area_at(s, page);
+        if (!a || (need == NEED_ANY ? a->prot == UVM_PROT_NONE : (a->prot & need) != need)) return NULL;
+        if (!file_page_missing(s, a, page)) {
+            uint8_t* f = frame_for(s, page, a->prot);
+            if (!f && oom) *oom = true;
+            return f;
+        }
+        if (!file_page_in(s, a, page, irq)) break;
+    }
+    if (oom) *oom = true;
+    return NULL;
 }
 
 // Calls fn for every entry of [start, end) that holds a frame, skipping
@@ -276,6 +355,11 @@ static void prune_flush(prunectx_t* pc) {
     pc->n = 0;
 }
 
+static bool table_is_empty(const uint64_t* table) {
+    for (int i = 0; i < 512; i++) if (table[i]) return false;
+    return true;
+}
+
 static void prune_tables(prunectx_t* pc, uint64_t* table, int shift, uint64_t table_base,
                          uint64_t start, uint64_t end) {
     uint64_t span = 1ULL << shift;              // what one entry of `table` covers
@@ -288,8 +372,11 @@ static void prune_tables(prunectx_t* pc, uint64_t* table, int shift, uint64_t ta
         if (!(entry & PTE_P)) continue;
         uint64_t* child = (uint64_t*)(uintptr_t)(entry & PTE_ADDR);
         if (lo >= start && hi <= end) {
-            // Everything below is unmapped: page tables only, no frames.
+            // The range was unmapped a piece at a time, without the lock in
+            // between, so another thread may have mapped and filled part of
+            // it again: a table that is not empty stays.
             if (shift > 21) prune_tables(pc, child, shift - 9, lo, lo, hi);
+            if (!table_is_empty(child)) continue;
             table[i] = 0;
             pc->pages[pc->n++] = child;
             if (pc->n == PRUNE_BATCH) prune_flush(pc);
@@ -357,6 +444,7 @@ void uvm_destroy(process_t* proc) {
     for (uvm_area_t* a = s->areas; a;) {
         uvm_area_t* next = a->next;
         if (a->shm) uvm_shm_put(a->shm);
+        if (a->file) lx_node_put_noio(a->file);
         free_mem(a);
         a = next;
     }
@@ -392,9 +480,39 @@ static bool overlaps(uvm_space_t* s, uint64_t start, uint64_t end) {
     return false;
 }
 
+// Joins `a` with the areas right behind it that are no different from it, as
+// long as they start at or before `end`. A program that grows its memory with
+// one small uvm_protect() after another would collect thousands otherwise.
+static void merge_from(uvm_space_t* s, uvm_area_t* a, uint64_t end) {
+    while (a && a->next && a->next->start <= end) {
+        uvm_area_t* n = a->next;
+        if (n->start != a->end || n->prot != a->prot || n->shm || a->shm || n->file != a->file ||
+            (a->file && n->file_off != a->file_off + (a->end - a->start))) {
+            a = n;
+            continue;
+        }
+        a->end = n->end;
+        a->next = n->next;
+        s->hint = NULL;
+        if (n->file) lx_node_put(n->file);      // never the last one: `a` has another
+        free_mem(n);
+    }
+}
+
+// Areas that left a space: their files are let go without the space lock.
+static void free_dead(uvm_area_t* dead) {
+    while (dead) {
+        uvm_area_t* next = dead->next;
+        if (dead->file) lx_node_put(dead->file);
+        free_mem(dead);
+        dead = next;
+    }
+}
+
 // Removes [start, end) from the area list. `spare` is used when an area
-// has to be split in two; returns it, or NULL once used.
-static uvm_area_t* carve(uvm_space_t* s, uint64_t start, uint64_t end, uvm_area_t* spare) {
+// has to be split in two; returns it, or NULL once used. Areas that go whole
+// are put on *dead (free_dead) when it is given.
+static uvm_area_t* carve(uvm_space_t* s, uint64_t start, uint64_t end, uvm_area_t* spare, uvm_area_t** dead) {
     uvm_area_t** link = &s->areas;
     while (*link && (*link)->start < end) {
         uvm_area_t* a = *link;
@@ -404,10 +522,12 @@ static uvm_area_t* carve(uvm_space_t* s, uint64_t start, uint64_t end, uvm_area_
         s->mapped_pages -= (cut_end - cut_start) / PAGE;
         if (cut_start == a->start && cut_end == a->end) {
             *link = a->next;
-            free_mem(a);
+            s->hint = NULL;
+            if (dead) { a->next = *dead; *dead = a; }
+            else free_mem(a);
             continue;
         }
-        if (cut_start == a->start) { a->start = cut_end; break; }
+        if (cut_start == a->start) { a->file_off += cut_end - a->start; a->start = cut_end; break; }
         if (cut_end == a->end) { a->end = cut_start; link = &a->next; continue; }
         // A hole in the middle: the tail becomes an area of its own.
         spare->start = cut_end;
@@ -415,6 +535,9 @@ static uvm_area_t* carve(uvm_space_t* s, uint64_t start, uint64_t end, uvm_area_
         spare->prot = a->prot;
         spare->shm = NULL;          // shared areas are never cut in the middle
         spare->max_prot = 0;
+        spare->file = a->file;
+        spare->file_off = a->file_off + (cut_end - a->start);
+        if (spare->file) lx_node_get(spare->file);
         spare->next = a->next;
         a->end = cut_start;
         a->next = spare;
@@ -435,21 +558,91 @@ static void split_at(uvm_space_t* s, uint64_t at, uvm_area_t** spare) {
     n->prot = a->prot;
     n->shm = NULL;                  // shared areas are never split
     n->max_prot = 0;
+    n->file = a->file;
+    n->file_off = a->file_off + (at - a->start);
+    if (n->file) lx_node_get(n->file);
     n->next = a->next;
     a->end = at;
     a->next = n;
 }
 
 uint64_t uvm_map(process_t* proc, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags) {
+    return uvm_map_file(proc, addr, len, prot, flags, NULL, 0);
+}
+
+// UVM_MAP_REPLACE: takes whatever is mapped in the range out and puts `n`
+// there at once, without access, so that no other mapping can slip in; then
+// frees the old frames a piece at a time and only then opens the new area.
+static uint64_t map_replacing(uvm_space_t* s, uvm_area_t* n, uint64_t addr, uint64_t len, uint32_t prot,
+                              struct lx_node* file, uint64_t off) {
+    uint64_t end = addr + len;
+    uvm_area_t* spare = (uvm_area_t*)alloc(sizeof(*spare));
+    uvm_area_t* dead = NULL;
+    if (!spare) { free_mem(n); return SYS_ERR_NOMEM; }
+
+    uint64_t irq = space_lock(s);
+    for (uvm_area_t* a = s->areas; a && a->start < end; a = a->next) {
+        if (a->end <= addr || !a->shm) continue;
+        space_unlock(s, irq);
+        free_mem(spare);
+        free_mem(n);
+        return SYS_ERR_INVAL;
+    }
+    spare = carve(s, addr, end, spare, &dead);
+    n->start = addr;
+    n->end = end;
+    n->prot = UVM_PROT_NONE;
+    n->shm = NULL;
+    n->max_prot = 0;
+    n->file = NULL;
+    n->file_off = 0;
+    insert_area(s, n);
+    space_unlock(s, irq);
+
+    for (uint64_t at = addr; at < end;) {
+        uint64_t piece_end = (at & ~(UVM_CHUNK - 1)) + UVM_CHUNK;
+        if (piece_end > end) piece_end = end;
+        irq = space_lock(s);
+        flushctx_t fc;
+        fc_init(&fc, s);
+        for_each_frame(s, at, piece_end, release_frame, &fc, 0);
+        fc_flush(&fc);
+        space_unlock(s, irq);
+        if (piece_end < end) let_interrupts_in();
+        at = piece_end;
+    }
+
+    irq = space_lock(s);
+    uvm_area_t* before = NULL;
+    for (uvm_area_t* a = s->areas; a && a->start <= addr; before = a, a = a->next) {
+        // Gone or changed only when the program uses the range from another
+        // thread while it is being replaced; that thread's word counts then.
+        if (a != n || a->end != end || a->prot != UVM_PROT_NONE || a->file) continue;
+        a->prot = prot;
+        a->file = file;
+        a->file_off = off;
+        if (file) lx_node_get(file);
+        merge_from(s, before && before->end == addr ? before : a, end);
+        break;
+    }
+    space_unlock(s, irq);
+    if (spare) free_mem(spare);
+    free_dead(dead);
+    return addr;
+}
+
+uint64_t uvm_map_file(process_t* proc, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags,
+                      struct lx_node* file, uint64_t off) {
     uvm_space_t* s = space_of(proc);
     if (!s || !len || len > UVM_MAX - UVM_MIN) return SYS_ERR_INVAL;
     if (prot & ~(UVM_PROT_READ | UVM_PROT_WRITE | UVM_PROT_EXEC)) return SYS_ERR_INVAL;
-    if (flags & ~(UVM_MAP_FIXED | UVM_MAP_POPULATE)) return SYS_ERR_INVAL;
+    if (flags & ~(UVM_MAP_FIXED | UVM_MAP_POPULATE | UVM_MAP_REPLACE)) return SYS_ERR_INVAL;
     len = round_up(len);
     if ((flags & UVM_MAP_FIXED) && !range_valid(addr, len)) return SYS_ERR_INVAL;
 
     uvm_area_t* n = (uvm_area_t*)alloc(sizeof(*n));
     if (!n) return SYS_ERR_NOMEM;
+    if (flags & UVM_MAP_REPLACE) return map_replacing(s, n, addr, len, prot, file, off);
 
     uint64_t irq = space_lock(s);
     uint64_t start;
@@ -472,10 +665,13 @@ uint64_t uvm_map(process_t* proc, uint64_t addr, uint64_t len, uint32_t prot, ui
     n->prot = prot;
     n->shm = NULL;
     n->max_prot = 0;
+    n->file = file;
+    n->file_off = off;
+    if (file) lx_node_get(file);
     insert_area(s, n);
     space_unlock(s, irq);
 
-    if (flags & UVM_MAP_POPULATE) {
+    if ((flags & UVM_MAP_POPULATE) && !file) {
         for (uint64_t page = start; page < start + len; page += PAGE) {
             irq = space_lock(s);
             bool ok = frame_for(s, page, prot) != NULL;
@@ -495,6 +691,7 @@ uint64_t uvm_unmap(process_t* proc, uint64_t addr, uint64_t len) {
     if (!s || !range_valid(addr, len)) return SYS_ERR_INVAL;
     uint64_t end = addr + round_up(len);
     bool failed = false;            // a shared area was only partly in range
+    uvm_area_t* dead = NULL;
     uvm_area_t* spare = (uvm_area_t*)alloc(sizeof(*spare));
     if (!spare) return SYS_ERR_NOMEM;
 
@@ -519,7 +716,7 @@ uint64_t uvm_unmap(process_t* proc, uint64_t addr, uint64_t len) {
             uint64_t a_start = next->start, a_end = next->end;
             bool whole = a_start >= addr && a_end <= end;
             if (whole) {
-                carve(s, a_start, a_end, NULL);
+                carve(s, a_start, a_end, NULL, NULL);
                 flushctx_t fc;
                 fc_init(&fc, s);
                 for_each_frame(s, a_start, a_end, release_frame_shared, &fc, 0);
@@ -538,7 +735,7 @@ uint64_t uvm_unmap(process_t* proc, uint64_t addr, uint64_t len) {
         // Stop short of a shared area that begins inside the piece.
         for (uvm_area_t* a = next->next; a && a->start < piece_end; a = a->next)
             if (a->shm) { piece_end = a->start; break; }
-        spare = carve(s, at, piece_end, spare);
+        spare = carve(s, at, piece_end, spare, &dead);
         flushctx_t fc;
         fc_init(&fc, s);
         for_each_frame(s, at, piece_end, release_frame, &fc, 0);
@@ -564,6 +761,7 @@ uint64_t uvm_unmap(process_t* proc, uint64_t addr, uint64_t len) {
     prune_flush(&pc);
     space_unlock(s, irq);
     if (spare) free_mem(spare);
+    free_dead(dead);
     return failed ? SYS_ERR_INVAL : SYS_SUCCESS;
 }
 
@@ -615,6 +813,13 @@ uint64_t uvm_protect(process_t* proc, uint64_t addr, uint64_t len, uint32_t prot
         let_interrupts_in();
         at = piece_end;
     }
+    if (result == SYS_SUCCESS) {
+        irq = space_lock(s);
+        uvm_area_t* from = s->areas;
+        for (uvm_area_t* a = s->areas; a && a->start < addr; a = a->next) from = a;
+        merge_from(s, from, end);
+        space_unlock(s, irq);
+    }
     if (spare1) free_mem(spare1);
     if (spare2) free_mem(spare2);
     return result;
@@ -663,9 +868,8 @@ bool uvm_range_ok(process_t* proc, const void* ptr, size_t len, bool write) {
     uint32_t need = UVM_PROT_READ | (write ? UVM_PROT_WRITE : 0u);
 
     for (uint64_t page = start; page < end; page += PAGE) {
-        uint64_t irq = space_lock(s);
-        uvm_area_t* a = area_at(s, page);
-        bool ok = a && (a->prot & need) == need && frame_for(s, page, a->prot);
+        uint64_t irq;
+        bool ok = frame_locked(s, page, need, &irq, NULL) != NULL;
         space_unlock(s, irq);
         // Only for ranges of 2 MiB and more: a caller with a small buffer may
         // hold a lock of its own.
@@ -685,7 +889,7 @@ bool uvm_is_executable(process_t* proc, uint64_t addr) {
     return ok;
 }
 
-static bool copy(process_t* proc, uint64_t addr, void* buffer, size_t len, bool in) {
+static bool copy(process_t* proc, uint64_t addr, void* buffer, size_t len, bool in, uint32_t need) {
     uvm_space_t* s = space_of(proc);
     if (!s || addr < UVM_MIN || addr >= UVM_MAX || len > UVM_MAX - addr) return false;
     uint8_t* bytes = (uint8_t*)buffer;
@@ -695,14 +899,15 @@ static bool copy(process_t* proc, uint64_t addr, void* buffer, size_t len, bool 
         size_t chunk = PAGE - offset;
         if (chunk > len) chunk = len;
 
-        uint64_t irq = space_lock(s);
-        uvm_area_t* a = area_at(s, page);
-        uint8_t* frame = a ? frame_for(s, page, a->prot) : NULL;
+        // Copied under the lock: another thread cannot unmap the page and
+        // have its frame reused meanwhile.
+        uint64_t irq;
+        uint8_t* frame = frame_locked(s, page, need, &irq, NULL);
+        // Frames are identity mapped in every address space.
+        if (frame && in) memcpy(frame + offset, bytes, chunk);
+        else if (frame)  memcpy(bytes, frame + offset, chunk);
         space_unlock(s, irq);
         if (!frame) return false;
-        // Frames are identity mapped in every address space.
-        if (in) memcpy(frame + offset, bytes, chunk);
-        else    memcpy(bytes, frame + offset, chunk);
 
         addr += chunk;
         bytes += chunk;
@@ -712,11 +917,47 @@ static bool copy(process_t* proc, uint64_t addr, void* buffer, size_t len, bool 
 }
 
 bool uvm_copy_in(process_t* proc, uint64_t addr, const void* src, size_t len) {
-    return copy(proc, addr, (void*)(uintptr_t)src, len, true);
+    return copy(proc, addr, (void*)(uintptr_t)src, len, true, 0);
 }
 
 bool uvm_copy_out(process_t* proc, uint64_t addr, void* dst, size_t len) {
-    return copy(proc, addr, dst, len, false);
+    return copy(proc, addr, dst, len, false, 0);
+}
+
+bool uvm_user_write(process_t* proc, uint64_t addr, const void* src, size_t len) {
+    return copy(proc, addr, (void*)(uintptr_t)src, len, true, UVM_PROT_READ | UVM_PROT_WRITE);
+}
+
+bool uvm_user_read(process_t* proc, uint64_t addr, void* dst, size_t len) {
+    return copy(proc, addr, dst, len, false, UVM_PROT_READ);
+}
+
+bool uvm_user_load32(process_t* proc, uint64_t addr, uint32_t* out) {
+    uvm_space_t* s = space_of(proc);
+    if (!s || (addr & 3) || addr < UVM_MIN || addr >= UVM_MAX) return false;
+    uint64_t irq;
+    uint8_t* frame = frame_locked(s, addr & ~(PAGE - 1), UVM_PROT_READ, &irq, NULL);
+    if (frame) *out = __atomic_load_n((uint32_t*)(frame + (addr & (PAGE - 1))), __ATOMIC_SEQ_CST);
+    space_unlock(s, irq);
+    return frame != NULL;
+}
+
+bool uvm_area_info(process_t* proc, uint64_t from, uvm_area_info_t* out) {
+    uvm_space_t* s = space_of(proc);
+    if (!s) return false;
+    uint64_t irq = space_lock(s);
+    uvm_area_t* a = s->areas;
+    while (a && a->end <= from) a = a->next;
+    if (a) {
+        out->start = a->start;
+        out->end = a->end;
+        out->prot = a->prot;
+        out->file = a->file;
+        out->file_off = a->file_off;
+        if (a->file) lx_node_get(a->file);
+    }
+    space_unlock(s, irq);
+    return a != NULL;
 }
 
 // -------------------------------------------------------------- page faults
@@ -741,15 +982,15 @@ bool uvm_handle_fault(uint64_t fault_address, uint64_t error_code) {
                   : (error_code & 16) ? UVM_PROT_EXEC : 0u;
     bool present = (error_code & 1) != 0;
 
-    uint64_t irq = space_lock(s);
-    uvm_area_t* a = area_at(s, page);
     bool ok = false;
     bool out_of_memory = false;
-    if (a && a->prot != UVM_PROT_NONE && (a->prot & need) == need) {
-        if (!present) {
-            ok = frame_for(s, page, a->prot) != NULL;
-            out_of_memory = !ok;
-        } else {
+    uint64_t irq;
+    if (!present) {
+        ok = frame_locked(s, page, need ? need : NEED_ANY, &irq, &out_of_memory) != NULL;
+    } else {
+        irq = space_lock(s);
+        uvm_area_t* a = area_at(s, page);
+        if (a && a->prot != UVM_PROT_NONE && (a->prot & need) == need) {
             // The page is there and the area allows the access, so this CPU
             // used an entry that is out of date: another thread changed the
             // protection (made it more permissive) after this CPU cached it,

@@ -28,6 +28,7 @@
 #include "x86_64/globaldatatable.h"
 #include "x86_64/exec_trace.h"
 #include "serial.h"
+#include "x86_64/lx.h"
 
 #include "audio.h"
 #include "keyboard/usbkeyboard.h"
@@ -117,6 +118,7 @@ void kernel_main(uint64_t mb2_info_addr) {
     memlayout_apply_cache_policy(mb_info);
     pat_init();
     kernel_boot_no_disk = multiboot2_has_cmdline_token(mb_info, "no-disk");
+    lx_boot_trace = multiboot2_has_cmdline_token(mb_info, "lxtrace");
     kernel_boot_debug = multiboot2_has_cmdline_token(mb_info, "--debug");
     kernel_boot_serial_echo = multiboot2_has_cmdline_token(mb_info, "serial-echo");
     kernel_boot_fgpuold = multiboot2_has_cmdline_token(mb_info, "fgpuold");

@@ -51,6 +51,7 @@ says how to use them.
 | `TOOLS=1` | The default: the compiler is on the ISO |
 | `TOOLS=0` | Leaves it out: a smaller ISO, and nothing to build first |
 | `SDK=1` | Adds the SDK in `0:/sdk` (headers, guides, examples) and `msdk` |
+| `JAVA=1` | Adds Java 25, downloaded ready-made: about 80 MB more on the ISO and 211 MB on the drive. Works with `TOOLS=0` too. See [linux-programs.md](linux-programs.md) |
 | `TOOLS_ADD="work/a.c=/path/a.c"` | Puts files or folders of your own on the drive |
 | `TOOLCHAIN_CACHE=` | Where the finished compiler is kept: `~/.cache/minimal-os/toolchain` |
 

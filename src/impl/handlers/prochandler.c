@@ -3,6 +3,7 @@
 // src/impl/handlers/prochandler.c
 #include "x86_64/scheduler.h"
 #include "x86_64/proc.h"
+#include "x86_64/lx.h"
 #include "x86_64/gpu.h"
 #include "graphics.h"
 #include "serial.h"
@@ -138,6 +139,14 @@ bool requestProcessCleanup(uint64_t pid) {
     if (!proc || proc->privilege != PROC_PRIVILEGE_USER ||
         proc->state == PROCESS_ZOMBIE || proc->state == PROCESS_TERMINATED) {
         return false;
+    }
+
+    // A Linux program gets SIGINT, and a little longer: Java runs its
+    // shutdown hooks.
+    if (!proc->mem_owner && lx_ask_to_end(proc)) {
+        proc->cleanup_deadline_ms = time_get_uptime_ms() + 3000;
+        proc->cleanup_requested = true;
+        return true;
     }
 
     if (!proc->cleanup_entry) {

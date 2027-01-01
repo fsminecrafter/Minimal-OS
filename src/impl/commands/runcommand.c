@@ -15,6 +15,7 @@
 #include "x86_64/scheduler.h"
 #include "x86_64/loader/argblock.h"
 #include "x86_64/uvm.h"
+#include "x86_64/lx.h"
 #include "x86_64/spawn.h"
 
 // The main stack: 8 MiB unless the launcher asks for another size. Its
@@ -263,12 +264,19 @@ process_t* run_launch_ex(const run_launch_t* launch) {
         // nothing else can be mapped into, and the argument block. Stack
         // pages get their memory when they are first used.
         uint64_t stack_base = UVM_STACK_TOP - stack_size;
+        bool is_linux = lx_is_linux_program(&elf->header, elf->segments, elf->read, elf->ctx);
+        lx_start_t lx = { run_path, argc, argv, launch->env, launch->env_len,
+                          stack_base, UVM_STACK_TOP };
+        proc->user_stack_address = stack_base;
+        proc->user_stack_size = stack_size;
         bool ok = proc->uvm &&
-            elf_stream_load(elf, proc, UVM_IMAGE_BASE, &entry_point) &&
             uvm_map(proc, stack_base, stack_size, UVM_PROT_READ | UVM_PROT_WRITE,
                     UVM_MAP_FIXED) == stack_base &&
             uvm_map(proc, stack_base - RUN_STACK_GUARD, RUN_STACK_GUARD, UVM_PROT_NONE,
-                    UVM_MAP_FIXED) == stack_base - RUN_STACK_GUARD &&
+                    UVM_MAP_FIXED) == stack_base - RUN_STACK_GUARD;
+        if (ok && is_linux) ok = source.offset == 0 && lx_setup(proc, &lx);
+        else ok = ok &&
+            elf_stream_load(elf, proc, UVM_IMAGE_BASE, &entry_point) &&
             uvm_map(proc, UVM_ARGS_BASE, reserved, UVM_PROT_READ | UVM_PROT_WRITE,
                     UVM_MAP_FIXED) == UVM_ARGS_BASE &&
             uvm_copy_in(proc, UVM_ARGS_BASE, block, reserved);
@@ -282,8 +290,6 @@ process_t* run_launch_ex(const run_launch_t* launch) {
         } else {
             proc->user_image_address = UVM_IMAGE_BASE;
             proc->user_image_size = elf->image_size;
-            proc->user_stack_address = stack_base;
-            proc->user_stack_size = stack_size;
             started_pid = proc->pid;
             if (launch->out_pid) *launch->out_pid = started_pid;
             // Before it runs: a program that ends at once is still reported.

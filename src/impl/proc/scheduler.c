@@ -1,4 +1,5 @@
 #include "x86_64/uvm.h"
+#include "x86_64/lx.h"
 #include "x86_64/audio_streams.h"
 #include "x86_64/fgpu.h"
 // src/impl/proc/scheduler.c
@@ -893,6 +894,7 @@ static void schedule_irqs_off(void) {
             if (parent && wake_count < sizeof(wake_parents) / sizeof(wake_parents[0]))
                 wake_parents[wake_count++] = parent;
 
+            lx_reap(to_free);
             free_mem(to_free);
 
             curr = (prev) ? prev->next : proc_list_head;
@@ -1481,6 +1483,7 @@ void process_exit_with_status(uint8_t exit_code, bool crashed,
         // Threads on other CPUs were told to stop; none may still run in
         // the address space that is about to be unmapped.
         proc_wait_threads_off_cpu(current_process);
+        lx_release(current_process);
         uvm_release_all(current_process);
     }
     current_process->state = PROCESS_TERMINATED;

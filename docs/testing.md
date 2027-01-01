@@ -99,6 +99,16 @@ QEMU_EXTRA="-cpu max -smp 4" bash tools/debug/ci_os0.sh      # same on 4 cores
 QEMU_EXTRA="-cpu max" GRUB_UP=1 bash tools/debug/ci_os0.sh   # noavx flag
 ```
 
+## Linux programs in QEMU
+
+```sh
+make ci-linux                    # tests/linux/lxtest.c, 1 and 4 CPUs
+make ci-linux CI_LINUX=--java    # also compiles and runs tests/linux/JTest.java
+```
+
+See [linux-programs.md](linux-programs.md#tests). Downloads Java and the Linux C library
+on first use (about 145 MB).
+
 ### Binned rasterizer tests and benchmark
 
 `fgpu_bin_tests` (`tests/host/fgpu_bin_tests.c`) renders random scenes through the binned

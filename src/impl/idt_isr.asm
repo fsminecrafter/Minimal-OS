@@ -59,39 +59,52 @@ ISR_NOERR 31
 ; Every register the C handler may change is saved: a page fault that the
 ; handler resolves (uvm_handle_fault) returns to the faulting instruction.
 isr_common_stub:
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
+    ; All registers, in the order of syscall_regs_t: a Linux program's signal
+    ; handler (src/impl/lx) sees them and may change them.
+    push r15
+    push r14
+    push r13
+    push r12
     push r11
+    push r10
+    push r9
+    push r8
     push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
 
     ; Save the SIMD state first: it needs rax/rcx/rdx, which are free (pushed
     ; above). The frame is addressed through rbp, which SIMD_SAVE sets to the
-    ; rsp of this point, so [rbp] still holds the interrupted rbp.
+    ; rsp of this point.
     SIMD_SAVE
-    mov rdi, [rbp + 80]        ; arg1 = vector
-    mov rsi, [rbp + 88]        ; arg2 = error_code
-    mov rdx, [rbp + 96]        ; arg3 = saved RIP
-    mov rcx, [rbp + 104]       ; arg4 = saved CS (privilege level)
+    mov rdi, [rbp + 120]       ; arg1 = vector
+    mov rsi, [rbp + 128]       ; arg2 = error_code
+    lea rdx, [rbp + 136]       ; arg3 = the CPU's frame: RIP, CS, RFLAGS, RSP, SS
+    mov rcx, rbp               ; arg4 = syscall_regs_t*
+    mov r8, rsp                ; arg5 = the saved SIMD state
     cld
     call isr_generic_handler
     SIMD_RESTORE
 
-    pop rbp
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
     pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
 
     add rsp, 16             ; drop vector + error_code
     iretq

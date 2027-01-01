@@ -5,6 +5,8 @@
 #include "x86_64/proc.h"
 #include "x86_64/scheduler.h"
 #include "x86_64/isr_crash.h"
+#include "x86_64/syscall.h"
+#include "x86_64/lx.h"
 
 #include "time.h"
 
@@ -67,13 +69,12 @@ static const char* exception_name(uint64_t vector) {
  * with zero diagnostic output. Now they produce a readable message;
  * exceptions from CPL3 terminate only the faulting user process.
  */
-void isr_generic_handler(uint64_t vector, uint64_t error_code,
-                         uint64_t saved_rip, uint64_t saved_cs) {
+void isr_generic_handler(uint64_t vector, uint64_t error_code, uint64_t* iret,
+                         syscall_regs_t* regs, void* simd) {
+    uint64_t saved_rip = iret[0], saved_cs = iret[1];
     // panic() stops the other cores with an NMI: just halt here.
     if (vector == 2 && panic_in_progress()) {
-        // isr_common_stub's frame pointer slot holds the interrupted rbp.
-        uint64_t* stub_frame = (uint64_t*)__builtin_frame_address(0);
-        panic_record_cpu(saved_rip, saved_cs, *(uint64_t*)stub_frame[0]);
+        panic_record_cpu(saved_rip, saved_cs, regs->rbp);
         for (;;) asm volatile("cli; hlt");
     }
     if (vector == 14) {
@@ -82,6 +83,8 @@ void isr_generic_handler(uint64_t vector, uint64_t error_code,
         // The first use of a page of program memory: it gets its frame
         // and the instruction runs again.
         if (uvm_handle_fault(cr2, error_code)) return;
+        // A Linux program may have a handler for it.
+        if ((saved_cs & 3) == 3 && lx_fault(vector, error_code, cr2, regs, iret, simd)) return;
         serial_write_str("\n!!! PAGE FAULT !!!\n  CR2 (faulting addr): 0x");
         serial_write_hex(cr2);
         serial_write_str("\n  Error code: 0x");
@@ -93,6 +96,7 @@ void isr_generic_handler(uint64_t vector, uint64_t error_code,
         serial_write_str((error_code & 4) ? ", user-mode" : ", kernel-mode");
         serial_write_str(")\n");
     } else {
+        if ((saved_cs & 3) == 3 && lx_fault(vector, error_code, 0, regs, iret, simd)) return;
         serial_write_str("\n!!! UNHANDLED CPU EXCEPTION !!!\n  Vector: ");
         serial_write_dec(vector);
         serial_write_str(" (");

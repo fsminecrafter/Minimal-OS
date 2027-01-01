@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "x86_64/spawn.h"
 #include "x86_64/uvm.h"
+#include "x86_64/lx.h"
 #include "x86_64/proc.h"
 #include "x86_64/scheduler.h"
 #include "x86_64/spinlock.h"
@@ -285,6 +286,19 @@ uint64_t proc_chdir(const char* path) {
     return SYS_SUCCESS;
 }
 
+bool proc_set_cwd(process_t* proc, const char* path) {
+    process_t* owner = proc_mem_owner(proc);
+    char* copy = (char*)alloc_unzeroed(strlen(path) + 1);
+    if (!owner || !copy) { if (copy) free_mem(copy); return false; }
+    strcpy(copy, path);
+    uint64_t flags = spinlock_acquire(&g_cwd_lock);
+    char* old = owner->cwd;
+    owner->cwd = copy;
+    spinlock_release(&g_cwd_lock, flags);
+    if (old) free_mem(old);
+    return true;
+}
+
 uint64_t proc_getcwd(char* out, uint64_t capacity) {
     if (!out || capacity == 0) return SYS_ERR_INVAL;
     bool user = current_process && current_process->privilege == PROC_PRIVILEGE_USER;
@@ -528,10 +542,22 @@ static uint64_t stdin_read(process_t* owner, void* out, uint64_t size) {
         sink_unlock(s);
         if (got) return got;
         if (s->closed || pid_is_dead(s->reader)) return 0;
+        if (lx_interrupted()) return SYS_ERR_AGAIN;
         // The timeout is for a writer that ends without closing it.
         waitq_wait(&g_stdin_space, (uint64_t)(uintptr_t)s, stdin_should_sleep, s,
                    time_get_uptime_ms() + 250);
     }
+}
+
+bool proc_stdin_ready(process_t* proc) {
+    process_t* owner = proc_mem_owner(proc);
+    return !owner || !owner->in_sink || !stdin_should_sleep(owner->in_sink) ||
+           pid_is_dead(owner->in_sink->reader);
+}
+
+bool proc_stdio_redirected(process_t* proc, int fd) {
+    process_t* owner = proc_mem_owner(proc);
+    return owner && (fd == 2 ? owner->err_sink : owner->out_sink) != NULL;
 }
 
 // The standard input that `parent` gave its child `pid`, with a reference.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Compiles the Linux libraries that are ours and puts them in a folder:
 #   linuxlibs/build.sh FOLDER        libGL.so.1 (OpenGL) and libglfw.so.3 (windows)
-# They go to 0:/linux/lib/x86_64-linux-gnu; tools/java/build.sh does it. Any gcc for
+# They go to 0:/linux/lib/x86_64-linux-gnu; `make JAVA=1` does it. Any gcc for
 # x86-64 Linux does: of the C library they use only functions that have been there for long.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

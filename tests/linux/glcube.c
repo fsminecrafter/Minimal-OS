@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
         glfwMakeContextCurrent(window);
         glfwSwapBuffers(window);                // still there after that thread ended
         good = good && result && !glfwGetError(NULL);
-        printf("glcube: %d frames in %.2f s, corner %d %d %d, middle %d %d %d, %s\n", count, d, k[0], k[1], k[2], c[0], c[1], c[2], good ? "PASS" : "FAIL");
+        printf("glcube: %d frames in %.2f s, corner %d %d %d, middle %d %d %d, %s\n", count, d, k[0], k[1], k[2], c[0], c[1], c[2], good ? "GLCUBE PASS" : "GLCUBE FAIL");
     }
     glfwDestroyWindow(window);
     glfwTerminate();

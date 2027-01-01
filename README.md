@@ -232,7 +232,8 @@ Last synced 2026 - 11-05, 09:00
 
 ##### V 0.4.54
 
-- [X] Java, and command line programs made for Linux
+- [X] Java, and programs made for Linux
+- [X] Windows and OpenGL for Linux and Java programs
 - [ ] Farcade Engine
 - [ ] Better Video and image viewer
 - [ ] Better Code, Taskmanager UI

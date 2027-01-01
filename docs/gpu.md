@@ -101,6 +101,23 @@ CPU backend whatever the adapter:
   `max_storage_buffers`, `max_surface_size`, `max_buffer_bytes`). Capability
   bits: `FGPU_CAP_SCISSOR`, `FGPU_CAP_MIPMAPS`, `FGPU_CAP_TEXTURE_UNITS16`.
 
+ABI version 5 adds what OpenGL needs, for `libGL.so.1`
+([linux-programs.md](linux-programs.md#windows-and-opengl)). The CPU backend draws all of
+it; `fgpu_abi.h` ("OpenGL state") has the details:
+
+- `FGPU_OP_DRAW_PRIMITIVES`: points, lines, strips, fans and quads, with 8-, 16- or 32-bit
+  indices, instances, and up to 16 attributes of any OpenGL type from separate buffers
+  (`FGPU_OP_SET_STREAMS`). Clipping and rows follow OpenGL's rules.
+- `FGPU_OP_SET_RASTER_STATE`: blend factors and equations, color mask, depth function and
+  range, polygon offset, alpha test, two-sided stencil.
+- Surfaces that keep alpha (`FGPU_SURFACE_ALPHA`) or have a stencil (`FGPU_SURFACE_STENCIL`),
+  depth surfaces as textures, `FGPU_OP_CLEAR_MASKED`, `FGPU_OP_COPY_RECT`, and
+  `WRITE_RECT` / `READ_RECT` for parts of a surface.
+- Version-2 shader programs: 8192 instructions, 96 temporaries, 16 varyings, 1024 uniforms,
+  loops, derivatives, integer operations, `TEXL`/`TEXB`/`TEXF`/`TEXS`, a depth output and point
+  sizes.
+- `FGPU_CAP_GL_STATE` says it is there.
+
 **Objects and contexts.** Objects belong to a program, not a thread: all
 threads of a program share its surfaces, buffers and shaders, and a thread
 that ends frees nothing. They live in one table per type (grown on
@@ -219,6 +236,9 @@ everything they depend on, and renders the pass at a flush:
 4. Fragments of consecutive triangles with the same state are shaded in
    batches of 8 lanes (the shader interface is unchanged); shaders that can
    `discard` flush per triangle so a later triangle sees the final depth.
+   A shader that the JIT compiled for AVX2 takes another way (`shade_block`): blocks of
+   4x2 pixels go through edges, depth, varyings, shader and blending at once, with the
+   same arithmetic, so the image is the same bit for bit.
 
 **Memory.** Records and bins come from the heap (`fgpu_raster_set_allocator`; the
 kernel passes `alloc_unzeroed`/`free_mem`) in 64 KB chunks that the main thread
@@ -426,8 +446,9 @@ argument, and writes the default outputs for lanes that were not asked for.
 **Helper-call ABI.** The only call is texture sampling: `jit_tex_helper`
 (C, in the same file), at a fixed address, called with `rdi` = textures,
 `esi` = unit, `rdx`/`rcx` = rows of u and v, `r8` = result rows, `r9d` =
-lanes. It calls the interpreter's own `fgpu_texture_sample` per lane, so
-the results are identical. Before the call the code stores every live
+lanes. It calls the interpreter's own `fgpu_texture_sample` per lane, or for
+eight lanes `fgpu_texture_sample_avx2`, which computes the same, so the results
+are identical. Before the call the code stores every live
 value that is in an XMM register to its save slot and reloads it
 afterwards (all vector registers are caller-saved in System V); results
 stay in slots, 4 per sample, until the last use.

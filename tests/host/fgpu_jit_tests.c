@@ -823,7 +823,7 @@ static void test_negative(void) {
         pb_reset();
         pb.nconst = 1;
         pb_op(0, FGPU_SOP_MOV, DST(OUTPUT, 0, 15), SRC(INPUT, 0, XYZW), 0, 0);
-        for (uint32_t i = 0; i < 20; i++) {
+        for (uint32_t i = 0; i < 90; i++) {
             pb.consts[0][0] = 0.1f;
             pb_op(1, FGPU_SOP_ADD, DST(TEMP, 1, 15), SRC(INPUT, 0, XYZW), SRC(CONST, 0, XYZW), 0);
             pb_op(1, FGPU_SOP_MUL, DST(TEMP, 1, 15), SRC(TEMP, 1, XYZW), SRC(TEMP, 3, XYZW), 0);
@@ -835,7 +835,7 @@ static void test_negative(void) {
         for (int p = 0; p < 2; p++) {
             if (!g_have[p]) continue;
             fgpu_jit_code_t* c = fgpu_jit_compile_stage(&pb.prog, true, k_paths[p], 0, &why);
-            CHECK(c == NULL && strstr(why, "texture"), "20 dependent texture samples: clean failure");
+            CHECK(c == NULL && strstr(why, "texture"), "90 dependent texture samples: clean failure");
             fgpu_jit_free(c);
         }
         // Through the program interface: the failed stage keeps the interpreter, results stay right.

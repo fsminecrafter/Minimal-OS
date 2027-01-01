@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     const int W = 320, H = 240;
     uint32_t* color = calloc((size_t)W * H, 4);
     float* depth = calloc((size_t)W * H, 4);
-    fgpu_target_t t = { color, W, depth, W, W, H };
+    fgpu_target_t t = { color, W, depth, W, W, H, false, NULL, 0 };
 
     fgpu_raster_clear(&t, FGPU_CLEAR_COLOR | FGPU_CLEAR_DEPTH, 0x102030, 1.0f);
     CHECK(color[0] == 0xFF102030 && depth[W * H - 1] == 1.0f, "clear (opaque)");

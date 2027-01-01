@@ -211,7 +211,7 @@ static float* g_depth;
 
 // One frame: clear, then the scene's draws.
 static uint32_t frame(const scene_t* s, int use_shader, fgpu_pass_t* pass) {
-    fgpu_target_t t = { g_color, W, g_depth, W, W, H };
+    fgpu_target_t t = { g_color, W, g_depth, W, W, H, false, NULL, 0 };
     fgpu_pipeline_t p;
     setup_pipe(&p, s->state, use_shader);
     fgpu_layout_t layout;

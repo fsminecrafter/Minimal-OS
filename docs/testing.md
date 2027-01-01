@@ -23,6 +23,7 @@ The target builds and runs:
 | `fgsl_tests` | FGSL shader compilation and execution path |
 | `fgpu_ir_tests` | FGPU intermediate representation |
 | `fgpu_jit_tests` | Shader JIT (SSE4.1 and AVX2 machine code) against the interpreter, bit for bit: per-opcode edge cases, real FGSL shaders, a differential fuzzer, safety and negative tests. A path the host CPU lacks is skipped with a message |
+| `tests/host/gl/run.sh` | OpenGL (`linuxlibs/gl`) on FarcadeGL: 39 scenes against Mesa's pictures, with the shader JIT and with the interpreter. `SAN=1` adds the address and undefined behaviour sanitizers |
 | `nv_hw_tests` | NVIDIA firmware, VBIOS, and resource-manager data parsing |
 | `hid_mouse_tests` | HID mouse report decoding |
 | `media_tests` | Host-testable media interfaces |
@@ -102,8 +103,8 @@ QEMU_EXTRA="-cpu max" GRUB_UP=1 bash tools/debug/ci_os0.sh   # noavx flag
 ## Linux programs in QEMU
 
 ```sh
-make ci-linux                    # tests/linux/lxtest.c, 1 and 4 CPUs
-make ci-linux CI_LINUX=--java    # also compiles and runs tests/linux/JTest.java
+make ci-linux                    # tests/linux/lxtest.c and glcube.c (OpenGL), 1 and 4 CPUs
+make ci-linux CI_LINUX=--java    # also compiles and runs tests/linux/JTest.java and GlTest.java (LWJGL)
 ```
 
 See [linux-programs.md](linux-programs.md#tests). Downloads Java and the Linux C library

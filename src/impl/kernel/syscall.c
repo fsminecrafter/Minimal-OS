@@ -676,7 +676,7 @@ static uint64_t sys_window_impl(const syscall_window_request_t* user_request) {
             syscall_window_shared_t shared_copy;
             memset(&shared_copy, 0, sizeof(shared_copy));
             request->shared = &shared_copy;
-            uint64_t result = window_manager_syscall(&request_copy, getCurrentPID(),
+            uint64_t result = window_manager_syscall(&request_copy, proc_window_pid(),
                 current_process && current_process->is_window_manager);
             if (result == SYS_SUCCESS &&
                 !syscall_user_copy_out(user_shared, &shared_copy, sizeof(shared_copy)))
@@ -699,7 +699,7 @@ static uint64_t sys_window_impl(const syscall_window_request_t* user_request) {
             break;
     }
 
-    return window_manager_syscall(&request_copy, getCurrentPID(),
+    return window_manager_syscall(&request_copy, proc_window_pid(),
         current_process && current_process->is_window_manager);
 }
 

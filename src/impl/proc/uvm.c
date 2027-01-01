@@ -42,6 +42,7 @@ typedef struct uvm_area {
     uint32_t max_prot;              // shared areas: what uvm_protect() may grant
     struct lx_node* file;           // a file mapped here (Linux programs), or NULL
     uint64_t file_off;              // where in the file `start` is
+    bool busy;                      // map_replacing() is not done with it: never merged
     struct uvm_area* next;          // sorted by address, never overlapping
 } uvm_area_t;
 
@@ -487,6 +488,7 @@ static void merge_from(uvm_space_t* s, uvm_area_t* a, uint64_t end) {
     while (a && a->next && a->next->start <= end) {
         uvm_area_t* n = a->next;
         if (n->start != a->end || n->prot != a->prot || n->shm || a->shm || n->file != a->file ||
+            n->busy || a->busy ||
             (a->file && n->file_off != a->file_off + (a->end - a->start))) {
             a = n;
             continue;
@@ -536,6 +538,7 @@ static uvm_area_t* carve(uvm_space_t* s, uint64_t start, uint64_t end, uvm_area_
         spare->shm = NULL;          // shared areas are never cut in the middle
         spare->max_prot = 0;
         spare->file = a->file;
+        spare->busy = false;
         spare->file_off = a->file_off + (cut_end - a->start);
         if (spare->file) lx_node_get(spare->file);
         spare->next = a->next;
@@ -559,6 +562,7 @@ static void split_at(uvm_space_t* s, uint64_t at, uvm_area_t** spare) {
     n->shm = NULL;                  // shared areas are never split
     n->max_prot = 0;
     n->file = a->file;
+    n->busy = false;
     n->file_off = a->file_off + (at - a->start);
     if (n->file) lx_node_get(n->file);
     n->next = a->next;
@@ -596,6 +600,9 @@ static uint64_t map_replacing(uvm_space_t* s, uvm_area_t* n, uint64_t addr, uint
     n->max_prot = 0;
     n->file = NULL;
     n->file_off = 0;
+    // Another thread that changes the memory next to it would otherwise join
+    // the two, and the new area would stay without access for good.
+    n->busy = true;
     insert_area(s, n);
     space_unlock(s, irq);
 
@@ -617,7 +624,9 @@ static uint64_t map_replacing(uvm_space_t* s, uvm_area_t* n, uint64_t addr, uint
     for (uvm_area_t* a = s->areas; a && a->start <= addr; before = a, a = a->next) {
         // Gone or changed only when the program uses the range from another
         // thread while it is being replaced; that thread's word counts then.
-        if (a != n || a->end != end || a->prot != UVM_PROT_NONE || a->file) continue;
+        if (a != n) continue;
+        a->busy = false;
+        if (a->end != end || a->prot != UVM_PROT_NONE || a->file) break;
         a->prot = prot;
         a->file = file;
         a->file_off = off;
@@ -667,6 +676,7 @@ uint64_t uvm_map_file(process_t* proc, uint64_t addr, uint64_t len, uint32_t pro
     n->max_prot = 0;
     n->file = file;
     n->file_off = off;
+    n->busy = false;
     if (file) lx_node_get(file);
     insert_area(s, n);
     space_unlock(s, irq);
@@ -1098,6 +1108,7 @@ uint64_t uvm_map_shm(process_t* proc, uvm_shm_t* shm, uint64_t addr, uint32_t pr
             n->prot = prot;
             n->max_prot = prot;
             n->shm = uvm_shm_get(shm);
+            n->busy = false;
             insert_area(s, n);
             n = NULL;
         }

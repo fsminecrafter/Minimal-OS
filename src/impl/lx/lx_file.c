@@ -859,10 +859,27 @@ static int64_t sys_stat(int dirfd, uint64_t path, uint64_t out, bool empty_ok, b
 
 /* ================================================================== opening */
 
+// Games bring their own GLFW, the library that opens their window, and it only
+// knows Linux's displays. When the loader opens one, it gets ours, which has the
+// same functions. (The loader's opens say "close on exec"; a program that copies
+// or unpacks the file does not, and gets what is there.)
+static void own_glfw(lx_target_t* t, uint32_t flags) {
+    static const char ours[] = "0:/linux/lib/x86_64-linux-gnu/libglfw.so.3";
+    if ((flags & (LX_O_ACCMODE | LX_O_CLOEXEC | LX_O_CREAT)) != LX_O_CLOEXEC || t->virt) return;
+    const char* name = t->kpath;
+    for (const char* p = t->kpath; *p; p++) if (*p == '/') name = p + 1;
+    if (strncmp(name, "libglfw", 7) != 0) return;
+    bool library = false;
+    for (const char* p = name; *p; p++) library |= strncmp(p, ".so", 3) == 0 && (!p[3] || p[3] == '.');
+    if (!library || !strcmp(t->kpath, ours) || !minimafs_exists(t->kpath) || !minimafs_exists(ours)) return;
+    strcpy(t->kpath, ours);
+}
+
 static int64_t sys_open(int dirfd, uint64_t path, uint32_t flags) {
     lx_target_t* t;
     int err = resolve(dirfd, path, false, &t);
     if (err) return err;
+    own_glfw(t, flags);
     lx_node_t* n = NULL;
     bool write = (flags & LX_O_ACCMODE) != 0;
     if (t->virt) {

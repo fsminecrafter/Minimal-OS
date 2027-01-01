@@ -274,7 +274,7 @@ static void test_pipeline(void) {
     enum { W = 160, H = 120 };
     static uint32_t c1[W * H], c2[W * H];
     static float d1[W * H], d2[W * H];
-    fgpu_target_t t1 = { c1, W, d1, W, W, H }, t2 = { c2, W, d2, W, W, H };
+    fgpu_target_t t1 = { c1, W, d1, W, W, H, false, NULL, 0 }, t2 = { c2, W, d2, W, W, H, false, NULL, 0 };
 
     // A colored, rotated cube drawn by the built-in COLOR program and by an
     // equivalent shader must give identical pixels.
@@ -443,7 +443,7 @@ static void test_parallel(void) {
         uint32_t drawn[2];
         for (int run = 0; run < 2; run++) {
             fgpu_raster_set_parallel(run ? &par : NULL);
-            fgpu_target_t t = run ? (fgpu_target_t){ c2, W, d2, W, W, H } : (fgpu_target_t){ c1, W, d1, W, W, H };
+            fgpu_target_t t = run ? (fgpu_target_t){ c2, W, d2, W, W, H, false, NULL, 0 } : (fgpu_target_t){ c1, W, d1, W, W, H, false, NULL, 0 };
             fgpu_raster_clear(&t, FGPU_CLEAR_COLOR | FGPU_CLEAR_DEPTH, 0x203040, 1.0f);
             drawn[run] = fgpu_raster_draw(&t, &p, verts, (uint32_t)n, NULL, (uint32_t)n);
         }

@@ -4,10 +4,17 @@
 #if __STDC_HOSTED__
 #include <stdlib.h>
 #endif
+#if !__STDC_HOSTED__ && !defined(FGPU_ENABLE_JIT)
+#define FGPU_ENABLE_JIT 1       // as in fgpu_shader.c
+#endif
+#ifdef FGPU_ENABLE_JIT
+#include "x86_64/fgpu_jit_x64.h"
+#include "x86_64/fgpu_simd.h"
+#endif
 
 #define NEAR_EPS 1e-5f
 #define FIXED_VARS 10           // built-in programs: world[3], normal[3], color[4]
-#define VAR_MAX (FGPU_SHADER_MAX_VARYINGS * 4)
+#define VAR_MAX (FGPU_GL_MAX_VARYINGS * 4)
 
 // Triangles per round: shaded and clipped first, then rasterized.
 #define CHUNK_TRIS 256
@@ -253,7 +260,9 @@ static void shade_vertices(const fgpu_pipeline_t* p, const fgpu_layout_t* layout
 // on 2x2 pixel quads (fgpu_shader_batch_t::quad) so the level of detail can come from
 // differences between neighbouring pixels. Everything else keeps the one-pixel-per-lane path.
 static bool shader_uses_mips(const fgpu_pipeline_t* p) {
-    if (!p->shader || !p->shader->h.texture_mask) return false;
+    if (!p->shader) return false;
+    if (p->shader->h.flags & FGPU_SHADER_FLAG_QUADS) return true;
+    if (!p->shader->h.texture_mask) return false;
     for (uint32_t u = 0; u < FGPU_TEXTURE_UNITS; u++)
         if (((p->shader->h.texture_mask >> u) & 1u) && fgpu_texture_has_mips(&p->textures[u])) return true;
     return false;
@@ -594,7 +603,7 @@ static void clear_part(void* ctx, uint32_t part, uint32_t worker) {
     const fgpu_target_t* t = j->t;
     uint32_t y0 = part * j->band_h, y1 = y0 + j->band_h;
     if (y1 > t->height) y1 = t->height;
-    uint32_t opaque = j->color | 0xFF000000u;
+    uint32_t opaque = t->alpha ? j->color : j->color | 0xFF000000u;
     for (uint32_t y = y0; y < y1; y++) {
         if ((j->flags & FGPU_CLEAR_COLOR) && t->color) {
             uint32_t* row = t->color + (size_t)y * t->color_pitch;
@@ -621,7 +630,7 @@ static void rect_clear_part(void* ctx, uint32_t part, uint32_t worker) {
     const fgpu_target_t* t = j->t;
     int32_t y0 = j->y0 + (int32_t)(part * j->band_h), y1 = y0 + (int32_t)j->band_h;
     if (y1 > j->y1) y1 = j->y1;
-    uint32_t opaque = j->color | 0xFF000000u;
+    uint32_t opaque = t->alpha ? j->color : j->color | 0xFF000000u;
     for (int32_t y = y0; y < y1; y++) {
         if ((j->flags & FGPU_CLEAR_COLOR) && t->color) {
             uint32_t* row = t->color + (size_t)y * t->color_pitch;
@@ -838,18 +847,27 @@ static void mem_put(void* p) {
 typedef struct {
     fgpu_pipeline_t pipe;       // constants = NULL: see `constants`
     fgpu_layout_t layout;
-    float constants[FGPU_SHADER_MAX_UNIFORMS][4];
     int32_t cx0, cy0, cx1, cy1; // viewport clipped to the target
     uint32_t mode;              // 0 shader, 1 color/gouraud, 2 phong
     uint32_t nv;                // floats per vertex kept after the vertex stage
     uint32_t quad;              // the fragment stage runs on 2x2 quads (shader_uses_mips)
+    uint32_t prims;             // fgpu_pass_draw_primitives: pipe.rs and `src` are used
+    uint32_t nconst;            // vec4s in constants
+    fgpu_sources_t src;
+    float constants[][4];
 } bstate_t;
+
+static inline size_t bstate_size(const bstate_t* s) { return sizeof(bstate_t) + (size_t)s->nconst * 16; }
 
 typedef struct {
     uint32_t state;
     uint32_t vertex_count, tris, item_base;
     const float* vertices;
     const uint32_t* indices;
+    // Primitives: tris counts primitives of all instances.
+    fgpu_primitives_t prim;
+    uint32_t per_instance;
+    uint64_t index_avail;
 } bdraw_t;
 
 typedef struct {
@@ -862,6 +880,7 @@ typedef struct {
     uint8_t m[3];               // E >= m[i] is inside (0 for owning edges, 1 else)
     uint8_t small, front;
     uint8_t pad[2];
+    float point[3];             // points: left, top, 1 / size
     float var[];                // 3 * nv, premultiplied by 1/w, order a, b, c
 } tri_rec_t;
 
@@ -878,11 +897,13 @@ typedef struct {
     uint32_t idx[FGPU_LANES];
     float z[FGPU_LANES];
     uint32_t cov;               // quad mode: lanes that are covered pixels (the others are helpers)
+    uint32_t back;              // lanes of back faces (stencil state)
 } fbatch_t;
 
 typedef struct {
     uint32_t col[TILE * TILE];
     float dep[TILE * TILE];
+    uint8_t sten[TILE * TILE];
     float bmin[NBLK], bmax[NBLK];
     uint64_t stale;
     // Quad mode: pixels the current triangle covers, one bit per pixel of each
@@ -989,7 +1010,7 @@ fgpu_pass_t* fgpu_pass_create(void) {
     fgpu_pass_t* p = mem_get(sizeof(*p));
     if (!p) return NULL;
     __builtin_memset(p, 0, sizeof(*p));
-    p->cand = mem_get(sizeof(bstate_t));
+    p->cand = mem_get(sizeof(bstate_t) + FGPU_GL_MAX_UNIFORMS * 16);
     if (!p->cand) { mem_put(p); return NULL; }
     p->epoch = 1;
     return p;
@@ -1162,13 +1183,19 @@ static int classify(const tri_rec_t* r, int32_t px0, int32_t py0, int32_t px1, i
 // Turns the polygon (screen vertices, guard-band clipped) into triangle
 // records and bin entries. Returns false when the pool ran dry.
 static void setup_tri(flush_t* F, worker_t* w, uint32_t item, uint32_t state_idx, const bstate_t* s,
-                      const svtx_t* a, const svtx_t* b, const svtx_t* c) {
+                      const svtx_t* a, const svtx_t* b, const svtx_t* c, const float* point) {
     int32_t ax = to_fixed(a->x), ay = to_fixed(a->y);
     int32_t bx = to_fixed(b->x), by = to_fixed(b->y);
     int32_t cx = to_fixed(c->x), cy = to_fixed(c->y);
     int64_t area = (int64_t)(bx - ax) * (cy - ay) - (int64_t)(by - ay) * (cx - ax);
     if (area == 0) return;
     bool front = area < 0;
+    if (s->prims) {
+        if (s->pipe.rs.flags & FGPU_RASTER_ROW0_BOTTOM) front = !front;
+        if (s->pipe.rs.flags & FGPU_RASTER_FRONT_CW) front = !front;
+        if (point) front = true;
+    }
+    if (!(point && point[2] >= 0.0f))       // not for points and lines
     if ((s->pipe.state & FGPU_STATE_CULL_BACK) && !front) return;
     if ((s->pipe.state & FGPU_STATE_CULL_FRONT) && front) return;
     if (area < 0) {
@@ -1200,6 +1227,22 @@ static void setup_tri(flush_t* F, worker_t* w, uint32_t item, uint32_t state_idx
         r->var[k] = a->var[k];
         r->var[nv + k] = b->var[k];
         r->var[2 * nv + k] = c->var[k];
+    }
+    if (point) { r->point[0] = point[0]; r->point[1] = point[1]; r->point[2] = point[2]; }
+    else r->point[2] = 0.0f;
+    if (s->prims && (s->pipe.rs.flags & FGPU_RASTER_OFFSET) && !point) {
+        // offset = slope * factor + units * smallest depth step
+        float dx1 = b->x - a->x, dy1 = b->y - a->y, dz1 = b->z - a->z;
+        float dx2 = c->x - a->x, dy2 = c->y - a->y, dz2 = c->z - a->z;
+        float det = dx1 * dy2 - dx2 * dy1, m = 0.0f;
+        if (det != 0.0f) {
+            float zx = (dz1 * dy2 - dz2 * dy1) / det, zy = (dx1 * dz2 - dx2 * dz1) / det;
+            if (zx < 0.0f) zx = -zx;
+            if (zy < 0.0f) zy = -zy;
+            m = zx > zy ? zx : zy;
+        }
+        float o = m * s->pipe.rs.offset_factor + s->pipe.rs.offset_units * (1.0f / 8388608.0f);
+        for (int k = 0; k < 3; k++) r->z[k] += o;
     }
     r->small = (x1 - x0 <= 2 && y1 - y0 <= 2);
     r->front = front;
@@ -1270,10 +1313,13 @@ static const bdraw_t* find_draw(const fgpu_pass_t* pass, uint32_t item) {
     return &pass->draws[lo];
 }
 
+static uint32_t geom_item_prims(flush_t* F, worker_t* w, uint32_t item, const bdraw_t* d, const bstate_t* s);
+
 static uint32_t geom_item(flush_t* F, worker_t* w, uint32_t item) {
     fgpu_pass_t* pass = F->pass;
     const bdraw_t* d = find_draw(pass, item);
     const bstate_t* s = pass->states[d->state];
+    if (s->prims) return geom_item_prims(F, w, item, d, s);
     uint32_t first = (item - d->item_base) * ITEM_TRIS;
     uint32_t n = d->tris - first < ITEM_TRIS ? d->tris - first : ITEM_TRIS;
     uint32_t stride = s->layout.stride, nv = s->nv;
@@ -1332,7 +1378,324 @@ static uint32_t geom_item(flush_t* F, worker_t* w, uint32_t item) {
             for (uint32_t k = 0; k < cnt; k++) sv[k] = g[k];
         }
         for (uint32_t k = 1; k + 1 < cnt && !w->failed; k++)
-            setup_tri(F, w, item, d->state, s, &sv[0], &sv[k], &sv[k + 1]);
+            setup_tri(F, w, item, d->state, s, &sv[0], &sv[k], &sv[k + 1], NULL);
+    }
+    return drawn;
+}
+
+/* ---- points, lines, strips, vertex streams (FGPU_OP_DRAW_PRIMITIVES) ---- */
+
+// Vertices per primitive after splitting: strips, fans and quads are triangles.
+static uint32_t prim_verts(uint32_t p) {
+    return p == FGPU_PRIM_POINTS ? 1 : (p <= FGPU_PRIM_LINE_STRIP ? 2 : 3);
+}
+
+static uint32_t prim_count(uint32_t p, uint32_t n) {
+    switch (p) {
+        case FGPU_PRIM_POINTS:         return n;
+        case FGPU_PRIM_LINES:          return n / 2;
+        case FGPU_PRIM_LINE_LOOP:      return n >= 2 ? n : 0;
+        case FGPU_PRIM_LINE_STRIP:     return n >= 2 ? n - 1 : 0;
+        case FGPU_PRIM_TRIANGLES:      return n / 3;
+        case FGPU_PRIM_TRIANGLE_STRIP:
+        case FGPU_PRIM_TRIANGLE_FAN:   return n >= 3 ? n - 2 : 0;
+        case FGPU_PRIM_QUADS:          return n / 4 * 2;
+        case FGPU_PRIM_QUAD_STRIP:     return n >= 4 ? (n - 2) / 2 * 2 : 0;
+        default:                       return 0;
+    }
+}
+
+// The vertex numbers of primitive i; the last one is the provoking vertex.
+static void prim_vertices(uint32_t p, uint32_t n, uint32_t i, uint32_t v[3]) {
+    switch (p) {
+        case FGPU_PRIM_POINTS:     v[0] = i; break;
+        case FGPU_PRIM_LINES:      v[0] = i * 2; v[1] = i * 2 + 1; break;
+        case FGPU_PRIM_LINE_LOOP:  v[0] = i; v[1] = i + 1 < n ? i + 1 : 0; break;
+        case FGPU_PRIM_LINE_STRIP: v[0] = i; v[1] = i + 1; break;
+        case FGPU_PRIM_TRIANGLE_STRIP:
+            v[0] = i + (i & 1); v[1] = i + 1 - (i & 1); v[2] = i + 2;
+            break;
+        case FGPU_PRIM_TRIANGLE_FAN: v[0] = 0; v[1] = i + 1; v[2] = i + 2; break;
+        case FGPU_PRIM_QUADS: {
+            uint32_t q = i / 2 * 4;
+            if (i & 1) { v[0] = q + 1; v[1] = q + 2; v[2] = q + 3; }
+            else { v[0] = q; v[1] = q + 1; v[2] = q + 3; }
+            break;
+        }
+        case FGPU_PRIM_QUAD_STRIP: {
+            uint32_t q = i & ~1u;       // quad q, q+1, q+3, q+2
+            if (i & 1) { v[0] = q + 2; v[1] = q; v[2] = q + 3; }
+            else { v[0] = q; v[1] = q + 1; v[2] = q + 3; }
+            break;
+        }
+        default: v[0] = i * 3; v[1] = i * 3 + 1; v[2] = i * 3 + 2; break;
+    }
+}
+
+static float half_float(uint32_t h) {
+    uint32_t e = (h >> 10) & 31, m = h & 1023, sign = (h & 0x8000u) << 16;
+    uint32_t u;
+    if (e == 31) u = sign | 0x7F800000u | (m << 13);
+    else if (e) u = sign | ((e + 112) << 23) | (m << 13);
+    else {
+        float f = (float)m * (1.0f / 16777216.0f);
+        return sign ? -f : f;
+    }
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
+static const uint8_t k_type_bytes[FGPU_TYPE_COUNT] = { 0, 4, 1, 1, 2, 2, 4, 4, 2, 8, 4, 4 };
+
+static inline uint32_t element_bytes(uint32_t type, uint32_t n) {
+    return type >= FGPU_TYPE_I2_10_10_10 ? 4u : k_type_bytes[type] * n;
+}
+
+// Attribute of one vertex (the index within the stream); missing components are 0, 0, 0, 1.
+static void fetch_attrib(const fgpu_attrib_source_t* a, uint64_t index, float out[4]) {
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    if (!a->data) {
+        for (int k = 0; k < 4; k++) out[k] = a->value[k];
+        return;
+    }
+    uint32_t type = a->format & 0xFF, n = (a->format >> 8) & 0xFF;
+    uint64_t at = a->offset + index * a->stride;
+    uint32_t bytes = element_bytes(type, n);
+    if (at > a->size || bytes > a->size - at) return;
+    const uint8_t* p = a->data + at;
+    bool norm = (a->format & FGPU_STREAM_NORMALIZED) != 0;
+    if (type == FGPU_TYPE_FLOAT) {
+        __builtin_memcpy(out, p, n * 4);
+    } else if (type >= FGPU_TYPE_I2_10_10_10) {
+        uint32_t u;
+        __builtin_memcpy(&u, p, 4);
+        for (uint32_t k = 0; k < 4; k++) {
+            uint32_t bits = k == 3 ? 2 : 10, x = (u >> (10 * k)) & ((1u << bits) - 1);
+            if (type == FGPU_TYPE_I2_10_10_10) {
+                float f = (float)((int32_t)(x << (32 - bits)) >> (32 - bits));
+                float m = (float)((1u << (bits - 1)) - 1);
+                out[k] = norm ? (f / m < -1.0f ? -1.0f : f / m) : f;
+            } else {
+                out[k] = norm ? (float)x / (float)((1u << bits) - 1) : (float)x;
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < n; k++) {
+            float f = 0.0f, scale = 1.0f;
+            switch (type) {
+                case FGPU_TYPE_U8:  f = p[k]; scale = 1.0f / 255.0f; break;
+                case FGPU_TYPE_I8:  f = (int8_t)p[k]; scale = 1.0f / 127.0f; break;
+                case FGPU_TYPE_U16: { uint16_t x; __builtin_memcpy(&x, p + 2 * k, 2); f = x; scale = 1.0f / 65535.0f; break; }
+                case FGPU_TYPE_I16: { int16_t x; __builtin_memcpy(&x, p + 2 * k, 2); f = x; scale = 1.0f / 32767.0f; break; }
+                case FGPU_TYPE_U32: { uint32_t x; __builtin_memcpy(&x, p + 4 * k, 4); f = (float)x; scale = 1.0f / 4294967295.0f; break; }
+                case FGPU_TYPE_I32: { int32_t x; __builtin_memcpy(&x, p + 4 * k, 4); f = (float)x; scale = 1.0f / 2147483647.0f; break; }
+                case FGPU_TYPE_HALF: { uint16_t x; __builtin_memcpy(&x, p + 2 * k, 2); f = half_float(x); break; }
+                case FGPU_TYPE_DOUBLE: { double x; __builtin_memcpy(&x, p + 8 * k, 8); f = (float)x; break; }
+                default: break;
+            }
+            if (norm) { f *= scale; if (f < -1.0f) f = -1.0f; }
+            out[k] = f;
+        }
+    }
+    if ((a->format & FGPU_STREAM_BGRA) && n == 4) { float t = out[0]; out[0] = out[2]; out[2] = t; }
+}
+
+static void shade_streams(fgpu_pass_t* pass, worker_t* w, const bstate_t* s, const uint32_t* vertex,
+                          const uint32_t* instance, uint32_t base_instance, uint32_t n, vtx_t* out, float* psize) {
+    fgpu_shader_batch_t* b = worker_batch(pass, w, s, false);
+    const fgpu_program_t* sh = s->pipe.shader;
+    for (uint32_t i = 0; i < FGPU_GL_MAX_ATTRIBS; i++) {
+        if (!((sh->h.attrib_mask >> i) & 1u)) continue;
+        const fgpu_attrib_source_t* a = &s->src.a[i];
+        for (uint32_t l = 0; l < n; l++) {
+            float v[4];
+            fetch_attrib(a, a->divisor ? (uint64_t)instance[l] / a->divisor + base_instance : vertex[l], v);
+            for (int c = 0; c < 4; c++) b->input[i][c][l] = v[c];
+        }
+    }
+    for (uint32_t l = 0; l < n; l++) {
+        b->special[0][0][l] = (float)(int32_t)vertex[l];
+        b->special[0][1][l] = (float)instance[l];
+        b->special[0][2][l] = b->special[0][3][l] = 0.0f;
+    }
+    fgpu_shader_run_batch_buffers(sh, false, b, (1u << n) - 1, (const float (*)[4])s->constants,
+                                  s->pipe.textures, s->pipe.storage_buffers);
+    uint32_t nv = sh->h.varying_count;
+    bool ps = (sh->h.flags & FGPU_SHADER_FLAG_POINT_SIZE) != 0;
+    for (uint32_t l = 0; l < n; l++) {
+        for (int c = 0; c < 4; c++) out[l].clip[c] = b->output[0][c][l];
+        for (uint32_t v = 0; v < nv; v++)
+            for (int c = 0; c < 4; c++) out[l].var[v * 4 + c] = b->output[1 + v][c][l];
+        psize[l] = ps ? b->output[1 + nv][0][l] : s->pipe.rs.point_size;
+    }
+}
+
+static void to_screen_gl(const fgpu_pipeline_t* p, const vtx_t* v, uint32_t nvar, svtx_t* s) {
+    to_screen(p, v, nvar, s);
+    if (p->rs.flags & FGPU_RASTER_ROW0_BOTTOM) s->y = 2.0f * (float)p->vp_y + (float)p->vp_h - s->y;
+    s->z = p->rs.depth_near + s->z * (p->rs.depth_far - p->rs.depth_near);
+}
+
+// Keeps the part with z <= w. `loop`: a polygon, else a line from in[0] to in[1].
+static int clip_far(const vtx_t* in, int n, uint32_t nvar, vtx_t* out, bool loop) {
+    int m = 0;
+    if (!loop) {
+        float d0 = in[0].clip[3] - in[0].clip[2], d1 = in[1].clip[3] - in[1].clip[2];
+        if (d0 < 0.0f && d1 < 0.0f) return 0;
+        out[0] = in[0];
+        out[1] = in[1];
+        if (d0 < 0.0f) lerp_vtx(&in[0], &in[1], d0 / (d0 - d1), nvar, &out[0]);
+        if (d1 < 0.0f) lerp_vtx(&in[0], &in[1], d0 / (d0 - d1), nvar, &out[1]);
+        return 2;
+    }
+    for (int i = 0; i < n; i++) {
+        const vtx_t* a = &in[i];
+        const vtx_t* b = &in[(i + 1) % n];
+        float da = a->clip[3] - a->clip[2], db = b->clip[3] - b->clip[2];
+        if (da >= 0.0f) copy_vtx(a, nvar, &out[m++]);
+        if ((da >= 0.0f) != (db >= 0.0f)) lerp_vtx(a, b, da / (da - db), nvar, &out[m++]);
+    }
+    return m;
+}
+
+static inline bool in_front(const vtx_t* v) {
+    return v->clip[2] + v->clip[3] >= 0.0f && v->clip[3] > NEAR_EPS;
+}
+
+static void setup_polygon(flush_t* F, worker_t* w, uint32_t item, uint32_t state, const bstate_t* s,
+                          svtx_t* sv, uint32_t n, const float* point) {
+    uint32_t nv = s->nv;
+    bool wide = false;
+    for (uint32_t k = 0; k < n; k++)
+        if (!(sv[k].x <= GUARD_PX && sv[k].x >= -GUARD_PX && sv[k].y <= GUARD_PX && sv[k].y >= -GUARD_PX)) wide = true;
+    svtx_t g[10], tmp[10];
+    const svtx_t* v = sv;
+    if (wide) { n = clip_guard(sv, n, nv, g, tmp); v = g; }
+    for (uint32_t k = 1; k + 1 < n && !w->failed; k++)
+        setup_tri(F, w, item, state, s, &v[0], &v[k], &v[k + 1], point);
+}
+
+// A line as the two triangles of a band `width` pixels wide along its steeper axis' other axis.
+static void setup_line(flush_t* F, worker_t* w, uint32_t item, uint32_t state, const bstate_t* s,
+                       const svtx_t* a, const svtx_t* b) {
+    float dx = b->x - a->x, dy = b->y - a->y;
+    bool steep = (dy < 0 ? -dy : dy) > (dx < 0 ? -dx : dx);
+    float h = s->pipe.rs.line_width * 0.5f;
+    if (!(h >= 0.5f)) h = 0.5f;
+    if (h > 64.0f) h = 64.0f;
+    svtx_t q[4] = { *a, *b, *b, *a };
+    if (steep) { q[0].x -= h; q[1].x -= h; q[2].x += h; q[3].x += h; }
+    else { q[0].y -= h; q[1].y -= h; q[2].y += h; q[3].y += h; }
+    static const float none[3] = { 0.0f, 0.0f, 0.0f };
+    setup_polygon(F, w, item, state, s, q, 4, none);
+}
+
+static void setup_clipped_line(flush_t* F, worker_t* w, uint32_t item, uint32_t state, const bstate_t* s,
+                               const vtx_t* a, const vtx_t* b) {
+    vtx_t l[2] = { *a, *b }, c[2];
+    bool ia = in_front(a), ib = in_front(b);
+    if (!ia && !ib) return;
+    if (!ia || !ib) {
+        float da = a->clip[2] + a->clip[3], db = b->clip[2] + b->clip[3];
+        float t = da / (da - db);
+        if (!(t >= 0.0f)) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        vtx_t* o = ia ? &l[1] : &l[0];
+        lerp_vtx(a, b, t, s->nv, o);
+        if (!(o->clip[3] > NEAR_EPS)) o->clip[3] = NEAR_EPS * 2.0f;
+    }
+    if (!clip_far(l, 2, s->nv, c, false)) return;
+    svtx_t sa, sb;
+    to_screen_gl(&s->pipe, &c[0], s->nv, &sa);
+    to_screen_gl(&s->pipe, &c[1], s->nv, &sb);
+    // Keep the band's corners finite: the guard clip takes care of the rest.
+    setup_line(F, w, item, state, s, &sa, &sb);
+}
+
+static uint32_t geom_item_prims(flush_t* F, worker_t* w, uint32_t item, const bdraw_t* d, const bstate_t* s) {
+    uint32_t first = (item - d->item_base) * ITEM_TRIS;
+    uint32_t n = d->tris - first < ITEM_TRIS ? d->tris - first : ITEM_TRIS;
+    uint32_t nv = s->nv, per = prim_verts(d->prim.primitive);
+    uint32_t vertex[ITEM_TRIS * 3], instance[ITEM_TRIS * 3];
+    bool valid[ITEM_TRIS];
+    uint32_t nsrc = 0;
+    const uint8_t* ix = (const uint8_t*)d->indices;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t inst = (first + i) / d->per_instance, v[3] = { 0, 0, 0 };
+        prim_vertices(d->prim.primitive, d->prim.count, (first + i) % d->per_instance, v);
+        bool ok = true;
+        for (uint32_t k = 0; k < per; k++) {
+            if (ix) {
+                uint64_t at = (uint64_t)v[k] * d->prim.index_bytes;
+                if (at + d->prim.index_bytes > d->index_avail) { ok = false; break; }
+                uint32_t x = 0;
+                __builtin_memcpy(&x, ix + at, d->prim.index_bytes);
+                v[k] = x + (uint32_t)d->prim.base_vertex;
+            } else {
+                v[k] += d->prim.first;
+            }
+        }
+        valid[i] = ok;
+        if (!ok) continue;
+        for (uint32_t k = 0; k < per; k++) { vertex[nsrc] = v[k]; instance[nsrc++] = inst; }
+    }
+    vtx_t* tv = w->tv;
+    float psize[ITEM_TRIS * 3];
+    for (uint32_t v0 = 0; v0 < nsrc; v0 += FGPU_LANES)
+        shade_streams(F->pass, w, s, &vertex[v0], &instance[v0], d->prim.base_instance,
+                      nsrc - v0 < FGPU_LANES ? nsrc - v0 : FGPU_LANES, &tv[v0], &psize[v0]);
+
+    uint32_t flat = s->pipe.shader->h.flags >> 16;
+    uint32_t vi = 0, drawn = 0;
+    for (uint32_t i = 0; i < n && !w->failed; i++) {
+        if (!valid[i]) continue;
+        vtx_t* t = &tv[vi];
+        float size = psize[vi];
+        vi += per;
+        for (uint32_t k = 0; k < nv / 4; k++)
+            if ((flat >> k) & 1u)
+                for (uint32_t j = 0; j + 1 < per; j++)
+                    for (int c = 0; c < 4; c++) t[j].var[k * 4 + c] = t[per - 1].var[k * 4 + c];
+        if (per == 1) {
+            if (!in_front(t) || t->clip[2] > t->clip[3]) continue;
+            svtx_t c;
+            to_screen_gl(&s->pipe, t, nv, &c);
+            if (!(size >= 1.0f)) size = 1.0f;
+            if (size > 1024.0f) size = 1024.0f;
+            float h = size * 0.5f;
+            svtx_t q[4] = { c, c, c, c };
+            q[0].x -= h; q[3].x -= h; q[1].x += h; q[2].x += h;
+            q[0].y -= h; q[1].y -= h; q[2].y += h; q[3].y += h;
+            float point[3] = { c.x - h, c.y - h, 1.0f / size };
+            setup_polygon(F, w, item, d->state, s, q, 4, point);
+            drawn++;
+            continue;
+        }
+        if (per == 2) {
+            setup_clipped_line(F, w, item, d->state, s, &t[0], &t[1]);
+            drawn++;
+            continue;
+        }
+        if (s->pipe.rs.flags & FGPU_RASTER_LINES) {
+            for (int k = 0; k < 3; k++) setup_clipped_line(F, w, item, d->state, s, &t[k], &t[(k + 1) % 3]);
+            drawn++;
+            continue;
+        }
+        vtx_t poly[4], poly2[6];
+        const vtx_t* pv = t;
+        int np = 3;
+        if (!(in_front(&t[0]) && in_front(&t[1]) && in_front(&t[2]))) { np = clip_near(t, 3, nv, poly); pv = poly; }
+        if (np < 3) continue;
+        bool beyond = false;
+        for (int k = 0; k < np; k++) if (!(pv[k].clip[2] <= pv[k].clip[3])) beyond = true;
+        if (beyond) { np = clip_far(pv, np, nv, poly2, true); pv = poly2; }
+        if (np < 3) continue;
+        drawn++;
+        svtx_t sv[6];
+        for (int k = 0; k < np; k++) to_screen_gl(&s->pipe, &pv[k], nv, &sv[k]);
+        setup_polygon(F, w, item, d->state, s, sv, (uint32_t)np, NULL);
     }
     return drawn;
 }
@@ -1371,6 +1734,9 @@ typedef struct {
     uint32_t state_idx;
     const bstate_t* s;
     bool depth_test, depth_write, blending, late, color_on, quad;
+    // ABI 5 draws: everything after the shader goes through output_merge() when `merge` is set.
+    bool merge, lequal, depth_out, has_depth, from_bottom;
+    bool wide;                  // shade_block() draws this state
     uint32_t mode;
     fgpu_shader_batch_t* fsb;
     fbatch_t fb;
@@ -1403,6 +1769,150 @@ static void hiz_recompute(tile_t* T, uint32_t b) {
     T->stale &= ~(1ull << b);
 }
 
+static inline bool compare(uint32_t func, float a, float b) {
+    switch (func) {
+        case FGPU_COMPARE_NEVER:    return false;
+        case FGPU_COMPARE_LESS:     return a < b;
+        case FGPU_COMPARE_EQUAL:    return a == b;
+        case FGPU_COMPARE_LEQUAL:   return a <= b;
+        case FGPU_COMPARE_GREATER:  return a > b;
+        case FGPU_COMPARE_NOTEQUAL: return a != b;
+        case FGPU_COMPARE_GEQUAL:   return a >= b;
+        default:                    return true;
+    }
+}
+
+static inline uint8_t stencil_op(uint32_t op, uint8_t v, uint32_t ref) {
+    switch (op) {
+        case FGPU_STENCIL_ZERO:      return 0;
+        case FGPU_STENCIL_REPLACE:   return (uint8_t)ref;
+        case FGPU_STENCIL_INCR:      return v == 255 ? 255 : (uint8_t)(v + 1);
+        case FGPU_STENCIL_DECR:      return v == 0 ? 0 : (uint8_t)(v - 1);
+        case FGPU_STENCIL_INVERT:    return (uint8_t)~v;
+        case FGPU_STENCIL_INCR_WRAP: return (uint8_t)(v + 1);
+        case FGPU_STENCIL_DECR_WRAP: return (uint8_t)(v - 1);
+        default:                     return v;
+    }
+}
+
+typedef float f4 __attribute__((vector_size(16)));
+typedef int32_t i4 __attribute__((vector_size(16)));
+static inline f4 f4_all(float x) { return (f4){ x, x, x, x }; }
+static inline f4 f4_min(f4 a, f4 b) { return __builtin_ia32_minps(a, b); }
+static inline f4 f4_max(f4 a, f4 b) { return __builtin_ia32_maxps(a, b); }
+
+// Blend factor for rgb in lanes 0-2 and alpha in lane 3 (the lane-3 value of a color is its alpha,
+// so one table serves both).
+static inline f4 blend_factor(uint32_t f, f4 s, f4 d, f4 k) {
+    const f4 one = f4_all(1.0f);
+    switch (f) {
+        case FGPU_BLEND_ZERO:                     return f4_all(0.0f);
+        case FGPU_BLEND_SRC_COLOR:                return s;
+        case FGPU_BLEND_ONE_MINUS_SRC_COLOR:      return one - s;
+        case FGPU_BLEND_DST_COLOR:                return d;
+        case FGPU_BLEND_ONE_MINUS_DST_COLOR:      return one - d;
+        case FGPU_BLEND_SRC_ALPHA:                return f4_all(s[3]);
+        case FGPU_BLEND_ONE_MINUS_SRC_ALPHA:      return f4_all(1.0f - s[3]);
+        case FGPU_BLEND_DST_ALPHA:                return f4_all(d[3]);
+        case FGPU_BLEND_ONE_MINUS_DST_ALPHA:      return f4_all(1.0f - d[3]);
+        case FGPU_BLEND_CONST_COLOR:              return k;
+        case FGPU_BLEND_ONE_MINUS_CONST_COLOR:    return one - k;
+        case FGPU_BLEND_CONST_ALPHA:              return f4_all(k[3]);
+        case FGPU_BLEND_ONE_MINUS_CONST_ALPHA:    return f4_all(1.0f - k[3]);
+        case FGPU_BLEND_SRC_ALPHA_SATURATE: {
+            float m = s[3] < 1.0f - d[3] ? s[3] : 1.0f - d[3];
+            return (f4){ m, m, m, 1.0f };
+        }
+        default:                                  return one;
+    }
+}
+
+static inline f4 blend_eq(uint32_t eq, f4 s, f4 d, f4 fs, f4 fd) {
+    switch (eq) {
+        case FGPU_BLEND_SUBTRACT:         return s * fs - d * fd;
+        case FGPU_BLEND_REVERSE_SUBTRACT: return d * fd - s * fs;
+        case FGPU_BLEND_MIN:              return f4_min(s, d);
+        case FGPU_BLEND_MAX:              return f4_max(s, d);
+        default:                          return s * fs + d * fd;
+    }
+}
+
+static inline uint32_t blend_gl(const fgpu_raster_state_t* rs, bool blending, bool alpha, f4 s, uint32_t dst) {
+    const f4 zero = f4_all(0.0f), one = f4_all(1.0f);
+    s = f4_min(f4_max(s, zero), one);
+    if (blending) {
+        f4 d = (f4){ (float)((dst >> 16) & 255u), (float)((dst >> 8) & 255u), (float)(dst & 255u), (float)(dst >> 24) } *
+               (1.0f / 255.0f);
+        if (!alpha) d[3] = 1.0f;
+        f4 k = { rs->blend_color[0], rs->blend_color[1], rs->blend_color[2], rs->blend_color[3] };
+        uint32_t c = rs->blend_rgb, a = rs->blend_alpha;
+        f4 rgb = blend_eq(c >> 16, s, d, blend_factor(c & 255, s, d, k), blend_factor((c >> 8) & 255, s, d, k));
+        if (a != c) {
+            f4 al = blend_eq(a >> 16, s, d, blend_factor(a & 255, s, d, k), blend_factor((a >> 8) & 255, s, d, k));
+            rgb[3] = al[3];
+        }
+        s = f4_min(f4_max(rgb, zero), one);
+    }
+    i4 v = __builtin_ia32_cvttps2dq(s * 255.0f + 0.5f);
+    uint32_t px = ((uint32_t)v[3] << 24) | ((uint32_t)v[0] << 16) | ((uint32_t)v[1] << 8) | (uint32_t)v[2];
+    if (!alpha) px |= 0xFF000000u;
+    if ((rs->color_mask & 15u) != 15u) {
+        uint32_t m = ((rs->color_mask & 1) ? 0x00FF0000u : 0) | ((rs->color_mask & 2) ? 0x0000FF00u : 0) |
+                     ((rs->color_mask & 4) ? 0x000000FFu : 0) | ((rs->color_mask & 8) ? 0xFF000000u : 0);
+        px = (px & m) | (dst & ~m);
+    }
+    return px;
+}
+
+// Stencil, depth and color of one shaded pixel, in OpenGL's order.
+static inline void output_merge(tctx_t* c, uint32_t idx, float z, f4 color, bool back) {
+    tile_t* T = c->T;
+    const fgpu_raster_state_t* rs = &c->s->pipe.rs;
+    const fgpu_stencil_t* st = NULL;
+    uint8_t* sp = &T->sten[idx];
+    uint32_t op = FGPU_STENCIL_KEEP;
+    if ((rs->flags & FGPU_RASTER_STENCIL) && c->t->stencil) {
+        st = &rs->stencil[back];
+        uint32_t ref = st->ref & 255;
+        bool ok = compare(st->func, (float)(ref & st->read_mask & 255), (float)(*sp & st->read_mask));
+        op = ok ? st->zpass : st->sfail;
+        if (ok && c->has_depth && (c->s->pipe.state & FGPU_STATE_DEPTH_TEST) &&
+            !compare(rs->depth_func, z, T->dep[idx])) { op = st->zfail; ok = false; }
+        if (op != FGPU_STENCIL_KEEP)
+            *sp = (uint8_t)((*sp & ~st->write_mask) | (stencil_op(op, *sp, ref) & st->write_mask));
+        if (!ok) return;
+    } else if (c->has_depth && (c->s->pipe.state & FGPU_STATE_DEPTH_TEST) &&
+               !compare(rs->depth_func, z, T->dep[idx])) {
+        return;
+    }
+    if (c->depth_write) { T->dep[idx] = z; hiz_note(T, idx, z); }
+    if (c->color_on) T->col[idx] = blend_gl(rs, c->blending, c->t->alpha, color, T->col[idx]);
+}
+
+static void flush_merge(tctx_t* c, uint32_t kept) {
+    fbatch_t* fb = &c->fb;
+    const fgpu_raster_state_t* rs = &c->s->pipe.rs;
+    if (c->quad) kept &= fb->cov;
+    for (uint32_t l = 0; l < fb->n; l++) {
+        if (!(kept & (1u << l))) continue;
+        float (*o)[FGPU_LANES] = c->fsb->output[0];
+        f4 color = { o[0][l], o[1][l], o[2][l], o[3][l] };
+        if ((rs->flags & FGPU_RASTER_ALPHA_TEST) && !compare(rs->alpha_func, color[3], rs->alpha_ref)) continue;
+        uint32_t idx = fb->idx[l];
+        if (c->merge) {
+            float z = c->depth_out ? f_clamp01(c->fsb->output[1][0][l]) : fb->z[l];
+            output_merge(c, idx, z, color, (fb->back >> l) & 1u);
+            continue;
+        }
+        // The depth test ran before the shader.
+        if (c->late && c->depth_write) { c->T->dep[idx] = fb->z[l]; hiz_note(c->T, idx, fb->z[l]); }
+        if (c->color_on) c->T->col[idx] = blend_gl(rs, c->blending, c->t->alpha, color, c->T->col[idx]);
+    }
+    fb->n = 0;
+    fb->cov = 0;
+    fb->back = 0;
+}
+
 static void flush_frags(tctx_t* c) {
     fbatch_t* fb = &c->fb;
     if (!fb->n) return;
@@ -1410,6 +1920,7 @@ static void flush_frags(tctx_t* c) {
     uint32_t kept = fgpu_shader_run_batch_buffers(s->pipe.shader, true, c->fsb, (1u << fb->n) - 1,
                                           (const float (*)[4])s->constants, s->pipe.textures,
                                           s->pipe.storage_buffers);
+    if (s->prims) { flush_merge(c, kept); return; }
     for (uint32_t l = 0; l < fb->n; l++) {
         if (!(kept & (1u << l))) continue;
         if (c->quad && !(fb->cov & (1u << l))) continue;
@@ -1441,10 +1952,45 @@ static void set_state(tctx_t* c, uint32_t idx) {
     c->color_on = c->t->color != NULL;
     c->mode = s->mode;
     c->quad = s->mode == 0 && s->quad;
+    c->merge = c->lequal = c->depth_out = c->from_bottom = false;
+    c->has_depth = has_depth;
+    if (s->prims) {
+        const fgpu_raster_state_t* rs = &s->pipe.rs;
+        c->depth_write = c->depth_write && c->depth_test;       // OpenGL: no test, no write
+        c->late = c->late || (rs->flags & FGPU_RASTER_ALPHA_TEST);
+        c->depth_out = (s->pipe.shader->h.flags & FGPU_SHADER_FLAG_DEPTH) != 0;
+        c->from_bottom = (rs->flags & FGPU_RASTER_ROW0_BOTTOM) != 0;
+        bool early = rs->depth_func == FGPU_COMPARE_LESS || rs->depth_func == FGPU_COMPARE_LEQUAL;
+        c->lequal = rs->depth_func == FGPU_COMPARE_LEQUAL;
+        c->merge = c->depth_out || ((rs->flags & FGPU_RASTER_STENCIL) && c->t->stencil) || (c->depth_test && !early);
+        if (c->merge) {
+            // Nothing is decided before the shader, except what the depth test surely drops.
+            c->late = false;
+            if (c->depth_out || !early || (rs->flags & FGPU_RASTER_STENCIL)) c->depth_test = false;
+        }
+    }
+    c->wide = false;
+#ifdef FGPU_ENABLE_JIT
+    c->wide = s->mode == 0 && s->pipe.shader->jit && (fgpu_jit_cpu_support() & FGPU_JIT_CPU_AVX2) &&
+              (fgpu_jit_get_mode() == FGPU_JIT_AUTO || fgpu_jit_get_mode() == FGPU_JIT_AVX2);
+#endif
     if (s->mode == 0) {
         c->fsb = worker_batch(c->F->pass, c->W, s, true);
         c->fsb->quad = c->quad ? 1u : 0u;
     }
+}
+
+// Version-2 programs: the y coordinate from the bottom of the image, the sign of DDY, the point
+// coordinate and which side a lane shows.
+static inline void gl_specials(tctx_t* c, const tri_rec_t* r, uint32_t lane, int32_t x, int32_t y) {
+    fgpu_shader_batch_t* sb = c->fsb;
+    if (!c->from_bottom) sb->special[0][1][lane] = (float)((int32_t)c->t->height - 1 - y) + 0.5f;
+    if (!r->front) c->fb.back |= 1u << lane;
+    sb->special[2][0][lane] = ((float)x + 0.5f - r->point[0]) * r->point[2];
+    sb->special[2][1][lane] = ((float)y + 0.5f - r->point[1]) * r->point[2];
+    if (c->from_bottom) sb->special[2][1][lane] = 1.0f - sb->special[2][1][lane];       // counts down
+    sb->special[2][2][lane] = c->from_bottom ? 1.0f : -1.0f;
+    sb->special[2][3][lane] = 0.0f;
 }
 
 // The fragment stage for one covered pixel (e0..e2: exact edge values).
@@ -1455,12 +2001,12 @@ static inline void frag(tctx_t* c, const tri_rec_t* r, int32_t lx, int32_t ly,
     float z = l0 * r->z[0] + l1 * r->z[1] + l2 * r->z[2];
     uint32_t idx = (uint32_t)ly * TILE + (uint32_t)lx;
     tile_t* T = c->T;
-    if (c->depth_test && !depth_ok && z >= T->dep[idx]) return;
-    if (c->depth_write && !c->late) {
+    if (c->depth_test && !depth_ok && (c->lequal ? z > T->dep[idx] : z >= T->dep[idx])) return;
+    if (c->depth_write && !c->late && !c->merge) {
         T->dep[idx] = z;
         if (note) hiz_note(T, idx, z);
     }
-    if (!c->color_on && !c->late) return;
+    if (!c->color_on && !c->late && !c->merge) return;
 
     float iw = l0 * r->inv_w[0] + l1 * r->inv_w[1] + l2 * r->inv_w[2];
     float wpix = iw != 0.0f ? 1.0f / iw : 0.0f;
@@ -1484,6 +2030,7 @@ static inline void frag(tctx_t* c, const tri_rec_t* r, int32_t lx, int32_t ly,
         sb->special[0][2][lane] = z;
         sb->special[0][3][lane] = iw;
         for (int k = 0; k < 4; k++) sb->special[1][k][lane] = r->front ? 1.0f : 0.0f;
+        if (c->s->prims) gl_specials(c, r, lane, c->tx0 + lx, c->ty0 + ly);
         fb->idx[lane] = idx;
         fb->z[lane] = z;
         if (fb->n == FGPU_LANES) flush_frags(c);
@@ -1552,6 +2099,7 @@ static void quad_flush(tctx_t* c, const tri_rec_t* r) {
                 sb->special[0][2][lane] = z;
                 sb->special[0][3][lane] = iw;
                 for (int q = 0; q < 4; q++) sb->special[1][q][lane] = r->front ? 1.0f : 0.0f;
+                if (c->s->prims) gl_specials(c, r, lane, c->tx0 + lx, c->ty0 + ly);
                 fb->idx[lane] = (uint32_t)ly * TILE + (uint32_t)lx;
                 fb->z[lane] = z;
             }
@@ -1562,12 +2110,244 @@ static void quad_flush(tctx_t* c, const tri_rec_t* r) {
     }
 }
 
+#ifdef FGPU_ENABLE_JIT
+/* ---- eight pixels at once ----
+ *
+ * The fragment stage of a program that is compiled for AVX2: a block of 4 x 2 pixels goes
+ * through edges, depth, shader and blending together. The same operations in the same order
+ * as frag(), quad_flush() and flush_merge(), so the image is the same bit for bit. The
+ * lanes are two 2x2 quads next to each other, which serves quad mode too. */
+
+FGPU_AVX2_BEGIN
+
+// The lanes' pixel offsets in the block.
+static const int32_t k_lane_x[8] = { 0, 1, 0, 1, 2, 3, 2, 3 }, k_lane_y[8] = { 0, 0, 1, 1, 0, 0, 1, 1 };
+
+// Two rows of four <-> eight lanes.
+static inline __m256i rows_load(const void* p, size_t pitch) {
+    __m128i a = _mm_loadu_si128((const __m128i*)p), b = _mm_loadu_si128((const __m128i*)((const uint32_t*)p + pitch));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(a, b)), _mm_unpackhi_epi64(a, b), 1);
+}
+static inline void rows_store(void* p, size_t pitch, __m256i v) {
+    __m128i a = _mm256_castsi256_si128(v), b = _mm256_extracti128_si256(v, 1);
+    _mm_storeu_si128((__m128i*)p, _mm_unpacklo_epi64(a, b));
+    _mm_storeu_si128((__m128i*)((uint32_t*)p + pitch), _mm_unpackhi_epi64(a, b));
+}
+static inline __m256i lane_mask(uint32_t m) {
+    const __m256i bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int32_t)m), bit), bit);
+}
+
+// (float)x of edge values: below 2^51, so the way over double is exact and rounds once.
+static inline __m128 edge_to_float(__m256i x) {
+    const __m256i magic = _mm256_set1_epi64x(0x4338000000000000ll);
+    return _mm256_cvtpd_ps(_mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(x, magic)), _mm256_castsi256_pd(magic)));
+}
+
+static inline __m256 factor8(uint32_t f, const __m256 s[4], const __m256 d[4], const float* k, int ch) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    switch (f) {
+        case FGPU_BLEND_ZERO:                     return _mm256_setzero_ps();
+        case FGPU_BLEND_SRC_COLOR:                return s[ch];
+        case FGPU_BLEND_ONE_MINUS_SRC_COLOR:      return _mm256_sub_ps(one, s[ch]);
+        case FGPU_BLEND_DST_COLOR:                return d[ch];
+        case FGPU_BLEND_ONE_MINUS_DST_COLOR:      return _mm256_sub_ps(one, d[ch]);
+        case FGPU_BLEND_SRC_ALPHA:                return s[3];
+        case FGPU_BLEND_ONE_MINUS_SRC_ALPHA:      return _mm256_sub_ps(one, s[3]);
+        case FGPU_BLEND_DST_ALPHA:                return d[3];
+        case FGPU_BLEND_ONE_MINUS_DST_ALPHA:      return _mm256_sub_ps(one, d[3]);
+        case FGPU_BLEND_CONST_COLOR:              return _mm256_set1_ps(k[ch]);
+        case FGPU_BLEND_ONE_MINUS_CONST_COLOR:    return _mm256_set1_ps(1.0f - k[ch]);
+        case FGPU_BLEND_CONST_ALPHA:              return _mm256_set1_ps(k[3]);
+        case FGPU_BLEND_ONE_MINUS_CONST_ALPHA:    return _mm256_set1_ps(1.0f - k[3]);
+        case FGPU_BLEND_SRC_ALPHA_SATURATE:       return ch == 3 ? one : _mm256_min_ps(s[3], _mm256_sub_ps(one, d[3]));
+        default:                                  return one;
+    }
+}
+
+// blend_gl() for eight pixels.
+static inline __m256i blend8(const fgpu_raster_state_t* rs, bool blending, bool alpha, const float (*o)[FGPU_LANES], __m256i dst) {
+    const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f);
+    const __m256i m = _mm256_set1_epi32(255);
+    __m256 s[4], r[4];
+    for (int i = 0; i < 4; i++) r[i] = s[i] = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(o[i]), zero), one);
+    if (blending) {
+        const __m256 k = _mm256_set1_ps(1.0f / 255.0f);
+        __m256 d[4];
+        d[0] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(dst, 16), m)), k);
+        d[1] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(dst, 8), m)), k);
+        d[2] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(dst, m)), k);
+        d[3] = alpha ? _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(dst, 24)), k) : one;
+        for (int i = 0; i < 4; i++) {
+            uint32_t b = i == 3 ? rs->blend_alpha : rs->blend_rgb, eq = b >> 16;
+            __m256 v;
+            if (eq == FGPU_BLEND_MIN) v = _mm256_min_ps(s[i], d[i]);
+            else if (eq == FGPU_BLEND_MAX) v = _mm256_max_ps(s[i], d[i]);
+            else {
+                __m256 x = _mm256_mul_ps(s[i], factor8(b & 255, s, d, rs->blend_color, i));
+                __m256 y = _mm256_mul_ps(d[i], factor8((b >> 8) & 255, s, d, rs->blend_color, i));
+                v = eq == FGPU_BLEND_SUBTRACT ? _mm256_sub_ps(x, y) : eq == FGPU_BLEND_REVERSE_SUBTRACT ? _mm256_sub_ps(y, x) : _mm256_add_ps(x, y);
+            }
+            r[i] = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+        }
+    }
+    __m256i c[4];
+    for (int i = 0; i < 4; i++) c[i] = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(r[i], _mm256_set1_ps(255.0f)), _mm256_set1_ps(0.5f)));
+    __m256i px = _mm256_or_si256(_mm256_or_si256(_mm256_slli_epi32(c[3], 24), _mm256_slli_epi32(c[0], 16)), _mm256_or_si256(_mm256_slli_epi32(c[1], 8), c[2]));
+    if (!alpha) px = _mm256_or_si256(px, _mm256_set1_epi32((int32_t)0xFF000000u));
+    if ((rs->color_mask & 15u) != 15u) {
+        uint32_t w = ((rs->color_mask & 1) ? 0x00FF0000u : 0) | ((rs->color_mask & 2) ? 0x0000FF00u : 0) |
+                     ((rs->color_mask & 4) ? 0x000000FFu : 0) | ((rs->color_mask & 8) ? 0xFF000000u : 0);
+        px = _mm256_blendv_epi8(dst, px, _mm256_set1_epi32((int32_t)w));
+    }
+    return px;
+}
+
+static inline void depth_write8(tile_t* T, uint32_t idx, __m256 z, uint32_t mask, bool note) {
+    __m256 old = _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE));
+    rows_store(&T->dep[idx], TILE, _mm256_castps_si256(_mm256_blendv_ps(old, z, _mm256_castsi256_ps(lane_mask(mask)))));
+    if (!note) return;
+    float v[8];
+    _mm256_storeu_ps(v, z);
+    for (uint32_t m = mask; m; m &= m - 1) hiz_note(T, idx, v[__builtin_ctz(m)]);       // one 8x8 block
+}
+
+// The block at (lx, ly) of the tile (multiples of 4 and 2); e: the edge values at its first
+// pixel. `inside`: every pixel of `mask` is in the triangle.
+static void shade_block(tctx_t* c, const tri_rec_t* r, int32_t lx, int32_t ly, const int64_t e[3],
+                        uint32_t mask, bool inside, bool depth_ok, bool note) {
+    const __m256 k = _mm256_set1_ps(W_K), inv = _mm256_set1_ps(r->inv_area);
+    __m256 l[3];
+    __m256i out_lo = _mm256_setzero_si256(), out_hi = out_lo;
+    for (int i = 0; i < 3; i++) {
+        int64_t dx = (int64_t)r->A[i] * 256, dy = (int64_t)r->B[i] * 256;
+        __m256i lo = _mm256_add_epi64(_mm256_set1_epi64x(e[i]), _mm256_setr_epi64x(0, dx, dy, dx + dy));
+        __m256i hi = _mm256_add_epi64(lo, _mm256_set1_epi64x(2 * dx));
+        if (!inside) {
+            __m256i m = _mm256_set1_epi64x(r->m[i]);
+            out_lo = _mm256_or_si256(out_lo, _mm256_sub_epi64(lo, m));
+            out_hi = _mm256_or_si256(out_hi, _mm256_sub_epi64(hi, m));
+        }
+        __m256 w = _mm256_insertf128_ps(_mm256_castps128_ps256(edge_to_float(lo)), edge_to_float(hi), 1);
+        l[i] = _mm256_mul_ps(_mm256_mul_ps(w, k), inv);
+    }
+    if (!inside) {
+        mask &= ~((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(out_lo)) | (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(out_hi)) << 4);
+        if (!mask) return;
+    }
+#define PLANE(a, b, d) _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(l[0], _mm256_set1_ps(a)), _mm256_mul_ps(l[1], _mm256_set1_ps(b))), _mm256_mul_ps(l[2], _mm256_set1_ps(d)))
+    tile_t* T = c->T;
+    uint32_t idx = (uint32_t)ly * TILE + (uint32_t)lx;
+    __m256 z = PLANE(r->z[0], r->z[1], r->z[2]);
+    if (c->depth_test && !depth_ok) {
+        __m256 d = _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE));
+        mask &= ~(uint32_t)_mm256_movemask_ps(c->lequal ? _mm256_cmp_ps(z, d, _CMP_GT_OQ) : _mm256_cmp_ps(z, d, _CMP_GE_OQ));
+        if (!mask) return;
+    }
+    if (c->depth_write && !c->late && !c->merge) depth_write8(T, idx, z, mask, note);
+    if (!c->color_on && !c->late && !c->merge) return;
+
+    fgpu_shader_batch_t* sb = c->fsb;
+    const bstate_t* s = c->s;
+    __m256 iw = PLANE(r->inv_w[0], r->inv_w[1], r->inv_w[2]);
+    __m256 wpix = _mm256_and_ps(_mm256_div_ps(_mm256_set1_ps(1.0f), iw), _mm256_cmp_ps(iw, _mm256_setzero_ps(), _CMP_NEQ_UQ));
+    uint32_t nv = s->nv;
+    const float *va = r->var, *vb = va + nv, *vc = vb + nv;
+    for (uint32_t v = 0; v < nv; v++)
+        _mm256_storeu_ps(sb->input[v >> 2][v & 3], _mm256_mul_ps(PLANE(va[v], vb[v], vc[v]), wpix));
+#undef PLANE
+    const __m256 half = _mm256_set1_ps(0.5f);
+    __m256i xi = _mm256_add_epi32(_mm256_set1_epi32(c->tx0 + lx), _mm256_loadu_si256((const __m256i*)k_lane_x));
+    __m256i yi = _mm256_add_epi32(_mm256_set1_epi32(c->ty0 + ly), _mm256_loadu_si256((const __m256i*)k_lane_y));
+    __m256 x = _mm256_add_ps(_mm256_cvtepi32_ps(xi), half), y = _mm256_add_ps(_mm256_cvtepi32_ps(yi), half);
+    _mm256_storeu_ps(sb->special[0][0], x);
+    _mm256_storeu_ps(sb->special[0][1], y);
+    _mm256_storeu_ps(sb->special[0][2], z);
+    _mm256_storeu_ps(sb->special[0][3], iw);
+    __m256 front = _mm256_set1_ps(r->front ? 1.0f : 0.0f);
+    for (int i = 0; i < 4; i++) _mm256_storeu_ps(sb->special[1][i], front);
+    if (s->prims) {             // gl_specials()
+        __m256 size = _mm256_set1_ps(r->point[2]);
+        __m256 py = _mm256_mul_ps(_mm256_sub_ps(y, _mm256_set1_ps(r->point[1])), size);
+        if (c->from_bottom) py = _mm256_sub_ps(_mm256_set1_ps(1.0f), py);
+        else _mm256_storeu_ps(sb->special[0][1], _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_set1_epi32((int32_t)c->t->height - 1), yi)), half));
+        _mm256_storeu_ps(sb->special[2][0], _mm256_mul_ps(_mm256_sub_ps(x, _mm256_set1_ps(r->point[0])), size));
+        _mm256_storeu_ps(sb->special[2][1], py);
+        _mm256_storeu_ps(sb->special[2][2], _mm256_set1_ps(c->from_bottom ? 1.0f : -1.0f));
+        _mm256_storeu_ps(sb->special[2][3], _mm256_setzero_ps());
+    }
+
+    uint32_t run = mask;
+    if (c->quad) {              // whole quads, for their differences
+        if (run & 0x0F) run |= 0x0F;
+        if (run & 0xF0) run |= 0xF0;
+    }
+    uint32_t kept = mask & fgpu_shader_run_batch_buffers(s->pipe.shader, true, sb, run, (const float (*)[4])s->constants,
+                                                         s->pipe.textures, s->pipe.storage_buffers);
+    if (!kept) return;
+    if (c->merge) {
+        fbatch_t* fb = &c->fb;
+        _mm256_storeu_ps(fb->z, z);
+        for (uint32_t i = 0; i < 8; i++) fb->idx[i] = idx + (uint32_t)k_lane_y[i] * TILE + (uint32_t)k_lane_x[i];
+        fb->n = 8;
+        fb->cov = kept;
+        fb->back = r->front ? 0 : 0xFF;
+        flush_merge(c, kept);
+        return;
+    }
+    const fgpu_raster_state_t* rs = &s->pipe.rs;
+    if (s->prims && (rs->flags & FGPU_RASTER_ALPHA_TEST))
+        for (uint32_t m = kept; m; m &= m - 1) {
+            uint32_t i = (uint32_t)__builtin_ctz(m);
+            if (!compare(rs->alpha_func, sb->output[0][3][i], rs->alpha_ref)) kept &= ~(1u << i);
+        }
+    if (!kept) return;
+    if (c->late && c->depth_write) depth_write8(T, idx, z, kept, true);
+    if (!c->color_on) return;
+    if (!s->prims) {
+        for (uint32_t m = kept; m; m &= m - 1) {
+            uint32_t i = (uint32_t)__builtin_ctz(m);
+            float out[4] = { sb->output[0][0][i], sb->output[0][1][i], sb->output[0][2][i], sb->output[0][3][i] };
+            uint32_t* px = &T->col[idx + (uint32_t)k_lane_y[i] * TILE + (uint32_t)k_lane_x[i]];
+            *px = c->blending ? blend(out, *px) : pack_color(out);
+        }
+        return;
+    }
+    __m256i dst = rows_load(&T->col[idx], TILE);
+    __m256i px = blend8(rs, c->blending, c->t->alpha, (const float (*)[FGPU_LANES])sb->output[0], dst);
+    rows_store(&T->col[idx], TILE, _mm256_blendv_epi8(dst, px, lane_mask(kept)));
+}
+
+// The pixels x0..x1, y0..y1 (inclusive, of one tile) in blocks.
+static void shade_rect(tctx_t* c, const tri_rec_t* r, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                       bool inside, bool depth_ok, bool note) {
+    for (int32_t ly = (y0 - c->ty0) & ~1; ly <= y1 - c->ty0; ly += 2) {
+        uint32_t rows = (c->ty0 + ly >= y0 ? 0x33u : 0) | (c->ty0 + ly + 1 <= y1 ? 0xCCu : 0);
+        int64_t Y = (int64_t)(c->ty0 + ly) * 256 + 128;
+        for (int32_t lx = (x0 - c->tx0) & ~3; lx <= x1 - c->tx0; lx += 4) {
+            int32_t x = c->tx0 + lx;
+            uint32_t m = rows;
+            if (x < x0 || x + 3 > x1)
+                for (int i = 0; i < 4; i++) if (x + i < x0 || x + i > x1) m &= ~((i < 2 ? 0x05u : 0x50u) << (i & 1));
+            int64_t X = (int64_t)x * 256 + 128, e[3];
+            for (int i = 0; i < 3; i++) e[i] = r->A[i] * X + r->B[i] * Y + r->C[i];
+            shade_block(c, r, lx, ly, e, m, inside, depth_ok, note);
+        }
+    }
+}
+
+FGPU_AVX2_END
+#endif
+
 // Pixels of a small triangle (rect up to DIRECT_PIXELS): edge functions at
 // each sample, no blocks and no hierarchical Z.
 static void tri_direct(tctx_t* c, const tri_rec_t* r) {
     int32_t x0 = imax(r->x0, c->tx0), x1 = imin(r->x1, c->tx0 + TILE);
     int32_t y0 = imax(r->y0, c->ty0), y1 = imin(r->y1, c->ty0 + TILE);
     if (x0 >= x1 || y0 >= y1) return;
+#ifdef FGPU_ENABLE_JIT
+    if (c->wide) { shade_rect(c, r, x0, y0, x1 - 1, y1 - 1, false, false, true); return; }
+#endif
     int64_t X0 = (int64_t)x0 * 256 + 128;
     int64_t dA0 = (int64_t)r->A[0] * 256, dA1 = (int64_t)r->A[1] * 256, dA2 = (int64_t)r->A[2] * 256;
     int64_t m0 = r->m[0], m1 = r->m[1], m2 = r->m[2];
@@ -1646,9 +2426,16 @@ static void tri_big(tctx_t* c, const tri_rec_t* r) {
             int64_t m0 = r->m[0], m1 = r->m[1], m2 = r->m[2];
             // A block this triangle overwrites completely gets exact bounds afterwards,
             // so its per-pixel writes need not update them.
-            bool exact_after = cls == 2 && c->depth_write && !c->late && px1 - px0 == BLK - 1 &&
+            bool exact_after = cls == 2 && c->depth_write && !c->late && !c->merge && px1 - px0 == BLK - 1 &&
                                py1 - py0 == BLK - 1 && (depth_ok || !c->depth_test);
             bool note = !exact_after;
+#ifdef FGPU_ENABLE_JIT
+            if (c->wide) {
+                shade_rect(c, r, px0, py0, px1, py1, cls == 2, depth_ok, note);
+                if (exact_after) hiz_recompute(T, b);
+                continue;
+            }
+#endif
             for (int32_t y = py0; y <= py1; y++) {
                 int64_t dy = (int64_t)(y - py0) * 256;
                 int64_t w0 = eb[0][0] + (int64_t)r->B[0] * dy;
@@ -1673,7 +2460,7 @@ static void tri_big(tctx_t* c, const tri_rec_t* r) {
 static void tri_draw(tctx_t* c, const tri_rec_t* r) {
     if (r->state != c->state_idx) set_state(c, r->state);
     if ((r->x1 - r->x0) * (r->y1 - r->y0) <= DIRECT_PIXELS) tri_direct(c, r); else tri_big(c, r);
-    if (c->quad) quad_flush(c, r);
+    if (c->quad && !c->wide) quad_flush(c, r);
     if (c->late) flush_frags(c);
 }
 
@@ -1690,7 +2477,7 @@ static void tile_run(flush_t* F, worker_t* W, uint32_t tile) {
     bool clr_c = (F->clear_flags & FGPU_CLEAR_COLOR) && t->color;
     bool clr_d = (F->clear_flags & FGPU_CLEAR_DEPTH) && t->depth;
     if (!any && !clr_c && !clr_d) return;
-    uint32_t opaque = F->clear_color | 0xFF000000u;
+    uint32_t opaque = t->alpha ? F->clear_color : F->clear_color | 0xFF000000u;
 
     if (!any) {      // only a clear: write straight to the target
         for (int32_t y = 0; y < h; y++) {
@@ -1716,6 +2503,9 @@ static void tile_run(flush_t* F, worker_t* W, uint32_t tile) {
                 __builtin_memcpy(&T->col[y * TILE], t->color + (size_t)(oy + y) * t->color_pitch + ox, (size_t)w * 4);
         }
     }
+    if (t->stencil)
+        for (int32_t y = 0; y < h; y++)
+            __builtin_memcpy(&T->sten[y * TILE], t->stencil + (size_t)(oy + y) * t->stencil_pitch + ox, (size_t)w);
     if (t->depth) {
         if (clr_d) {
             for (int i = 0; i < TILE * TILE; i++) T->dep[i] = F->clear_depth;
@@ -1758,6 +2548,9 @@ static void tile_run(flush_t* F, worker_t* W, uint32_t tile) {
     }
     flush_frags(&c);
 
+    if (t->stencil)
+        for (int32_t y = 0; y < h; y++)
+            __builtin_memcpy(t->stencil + (size_t)(oy + y) * t->stencil_pitch + ox, &T->sten[y * TILE], (size_t)w);
     if (t->color)
         for (int32_t y = 0; y < h; y++)
             __builtin_memcpy(t->color + (size_t)(oy + y) * t->color_pitch + ox, &T->col[y * TILE], (size_t)w * 4);
@@ -1786,6 +2579,7 @@ static void tile_loop(void* ctx, uint32_t part, uint32_t worker) {
 static void replay_item(fgpu_pass_t* pass, uint32_t item) {
     const bdraw_t* d = find_draw(pass, item);
     const bstate_t* s = pass->states[d->state];
+    if (s->prims) { g_stats.fallbacks++; return; }  // out of memory: the old path cannot draw these
     uint32_t first = (item - d->item_base) * ITEM_TRIS;
     uint32_t n = d->tris - first < ITEM_TRIS ? d->tris - first : ITEM_TRIS;
     fgpu_pipeline_t p = s->pipe;
@@ -1962,7 +2756,7 @@ static void pass_flush_impl(fgpu_pass_t* pass) {
 
 static bool same_target(const fgpu_target_t* a, const fgpu_target_t* b) {
     return a->color == b->color && a->color_pitch == b->color_pitch && a->depth == b->depth &&
-           a->depth_pitch == b->depth_pitch && a->width == b->width && a->height == b->height;
+           a->depth_pitch == b->depth_pitch && a->alpha == b->alpha && a->stencil == b->stencil && a->width == b->width && a->height == b->height;
 }
 
 static void* grow(void* old, uint32_t count, uint32_t* cap, size_t elem) {
@@ -2008,6 +2802,130 @@ void fgpu_pass_clear_rect(fgpu_pass_t* pass, const fgpu_target_t* t, uint32_t fl
     run_parts(rect_clear_part, &j, ((uint32_t)(y1 - y0) + j.band_h - 1) / j.band_h);
 }
 
+// The state built in pass->cand: an equal recent one, or a copy. -1: no memory.
+static int32_t remember_state(fgpu_pass_t* pass) {
+    const bstate_t* c = pass->cand;
+    size_t size = bstate_size(c);
+    for (uint32_t k = 0; k < STATE_LOOKBACK && k < pass->nstates; k++) {
+        uint32_t i = pass->nstates - 1 - k;
+        if (bstate_size(pass->states[i]) == size && !__builtin_memcmp(pass->states[i], c, size)) return (int32_t)i;
+    }
+    if (pass->nstates == pass->cap_states) {
+        void* n = grow(pass->states, pass->nstates, &pass->cap_states, sizeof(void*));
+        if (!n) return -1;
+        pass->states = n;
+    }
+    bstate_t* ns = mem_get(size);
+    if (!ns) return -1;
+    __builtin_memcpy(ns, c, size);
+    pass->states[pass->nstates] = ns;
+    return (int32_t)pass->nstates++;
+}
+
+// The part of the target the viewport and the scissor leave.
+static void clip_bounds(const fgpu_target_t* t, const fgpu_pipeline_t* p, bstate_t* c) {
+    int64_t cx0 = p->vp_x < 0 ? 0 : p->vp_x, cy0 = p->vp_y < 0 ? 0 : p->vp_y;
+    int64_t cx1 = (int64_t)p->vp_x + p->vp_w, cy1 = (int64_t)p->vp_y + p->vp_h;
+    if (cx1 > (int64_t)t->width) cx1 = t->width;
+    if (cy1 > (int64_t)t->height) cy1 = t->height;
+    if (p->scissor) {
+        // The scissor only shrinks the area the rasterizer visits: no per-pixel cost.
+        if (cx0 < p->sc_x) cx0 = p->sc_x;
+        if (cy0 < p->sc_y) cy0 = p->sc_y;
+        if (cx1 > (int64_t)p->sc_x + p->sc_w) cx1 = (int64_t)p->sc_x + p->sc_w;
+        if (cy1 > (int64_t)p->sc_y + p->sc_h) cy1 = (int64_t)p->sc_y + p->sc_h;
+    }
+    if (cx0 > cx1) cx0 = cx1;
+    if (cy0 > cy1) cy0 = cy1;
+    c->cx0 = (int32_t)cx0; c->cy0 = (int32_t)cy0; c->cx1 = (int32_t)cx1; c->cy1 = (int32_t)cy1;
+}
+
+void fgpu_pass_draw_primitives(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu_pipeline_t* p,
+                               const fgpu_sources_t* sources, const fgpu_primitives_t* prim,
+                               const void* indices, uint64_t index_avail) {
+    if (!pass || !t || !p || !p->shader || !p->constants || p->vp_w <= 0 || p->vp_h <= 0) return;
+    uint32_t per = prim_count(prim->primitive, prim->count);
+    uint64_t total = (uint64_t)per * (prim->instances ? prim->instances : 1);
+    if (!per || total / ITEM_TRIS >= MAX_ITEMS) return;
+    if (pass->have_target && !same_target(&pass->t, t)) pass_flush_impl(pass);
+    uint32_t tris = (uint32_t)total, nitems = (tris + ITEM_TRIS - 1) / ITEM_TRIS;
+    if (pass->ndraws >= MAX_DRAWS || pass->items + nitems > MAX_ITEMS) pass_flush_impl(pass);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bstate_t* c = pass->cand;
+        __builtin_memset(c, 0, sizeof(*c));
+        c->pipe = *p;
+        c->pipe.constants = NULL;
+        c->nconst = fgpu_program_uniforms(p->shader);
+        if (c->nconst) __builtin_memcpy(c->constants, p->constants, (size_t)c->nconst * 16);
+        clip_bounds(t, p, c);
+        c->nv = nv_of(p);
+        c->quad = shader_uses_mips(p) ? 1u : 0u;
+        c->prims = 1;
+        c->src = *sources;
+        if (c->cx0 >= c->cx1 || c->cy0 >= c->cy1) return;
+        int32_t found = remember_state(pass);
+        bool ok = found >= 0;
+        if (ok && pass->ndraws == pass->cap_draws) {
+            void* n = grow(pass->draws, pass->ndraws, &pass->cap_draws, sizeof(bdraw_t));
+            if (!n) ok = false; else pass->draws = n;
+        }
+        if (ok) {
+            bdraw_t* d = &pass->draws[pass->ndraws++];
+            __builtin_memset(d, 0, sizeof(*d));
+            d->state = (uint32_t)found;
+            d->indices = (const uint32_t*)indices;
+            d->index_avail = index_avail;
+            d->prim = *prim;
+            d->per_instance = per;
+            d->tris = tris;
+            d->item_base = pass->items;
+            pass->items += nitems;
+            if (c->nv > pass->nv_max) pass->nv_max = c->nv;
+            pass->t = *t;
+            pass->have_target = true;
+            return;
+        }
+        pass_flush_impl(pass);      // out of memory: render what is pending, then once more
+    }
+}
+
+void fgpu_pass_clear_masked(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu_clear_t* c,
+                            int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!t || !t->height || !t->width) return;
+    int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int64_t x1 = (int64_t)x + (w < 0 ? 0 : w), y1 = (int64_t)y + (h < 0 ? 0 : h);
+    if (x1 > (int64_t)t->width) x1 = t->width;
+    if (y1 > (int64_t)t->height) y1 = t->height;
+    if (x0 >= x1 || y0 >= y1) return;
+    uint32_t flags = c->flags;
+    uint32_t keep = ((c->color_mask & 1) ? 0 : 0x00FF0000u) | ((c->color_mask & 2) ? 0 : 0x0000FF00u) |
+                    ((c->color_mask & 4) ? 0 : 0x000000FFu) | ((c->color_mask & 8) ? 0 : 0xFF000000u);
+    if (!t->alpha) keep &= 0x00FFFFFFu;
+    bool masked = (flags & FGPU_CLEAR_COLOR) && keep && t->color;
+    bool stencil = (flags & FGPU_CLEAR_STENCIL) && t->stencil && (c->stencil_mask & 255);
+    if ((masked || stencil) && pass && (pass->ndraws || pass->clear_flags)) pass_flush_impl(pass);
+    if (stencil) {
+        uint8_t m = (uint8_t)c->stencil_mask, v = (uint8_t)c->stencil & m;
+        for (int64_t r = y0; r < y1; r++) {
+            uint8_t* row = t->stencil + (size_t)r * t->stencil_pitch;
+            if (m == 255) __builtin_memset(row + x0, v, (size_t)(x1 - x0));
+            else for (int64_t i = x0; i < x1; i++) row[i] = (uint8_t)((row[i] & ~m) | v);
+        }
+    }
+    if (masked) {
+        uint32_t v = c->color | (t->alpha ? 0 : 0xFF000000u);
+        if (keep != 0xFFFFFFFFu)
+            for (int64_t r = y0; r < y1; r++) {
+                uint32_t* row = t->color + (size_t)r * t->color_pitch;
+                for (int64_t i = x0; i < x1; i++) row[i] = (row[i] & keep) | (v & ~keep);
+            }
+        flags &= ~FGPU_CLEAR_COLOR;
+    }
+    flags &= FGPU_CLEAR_COLOR | FGPU_CLEAR_DEPTH;
+    if (flags && !pass) fgpu_raster_clear_rect(t, flags, c->color, c->depth, x, y, w, h);
+    else if (flags) fgpu_pass_clear_rect(pass, t, flags, c->color, c->depth, x, y, w, h);
+}
+
 void fgpu_pass_draw_layout(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu_pipeline_t* p,
                            const fgpu_layout_t* layout, const float* vertices, uint32_t vertex_count,
                            const uint32_t* indices, uint32_t count, uint32_t flags) {
@@ -2042,45 +2960,17 @@ void fgpu_pass_draw_layout(fgpu_pass_t* pass, const fgpu_target_t* t, const fgpu
         __builtin_memset(c, 0, sizeof(*c));
         c->pipe = *p;
         c->pipe.constants = NULL;
-        if (p->shader) __builtin_memcpy(c->constants, p->constants, sizeof(c->constants));
+        c->nconst = p->shader ? fgpu_program_uniforms(p->shader) : 0;
+        if (c->nconst) __builtin_memcpy(c->constants, p->constants, (size_t)c->nconst * 16);
         c->layout.stride = layout->stride;
         c->layout.count = layout->count;
         for (uint32_t i = 0; i < layout->count; i++) c->layout.attrib[i] = layout->attrib[i];
-        int64_t cx0 = p->vp_x < 0 ? 0 : p->vp_x, cy0 = p->vp_y < 0 ? 0 : p->vp_y;
-        int64_t cx1 = (int64_t)p->vp_x + p->vp_w, cy1 = (int64_t)p->vp_y + p->vp_h;
-        if (cx1 > (int64_t)t->width) cx1 = t->width;
-        if (cy1 > (int64_t)t->height) cy1 = t->height;
-        if (p->scissor) {
-            // The scissor only shrinks the area the rasterizer visits: no per-pixel cost.
-            if (cx0 < p->sc_x) cx0 = p->sc_x;
-            if (cy0 < p->sc_y) cy0 = p->sc_y;
-            if (cx1 > (int64_t)p->sc_x + p->sc_w) cx1 = (int64_t)p->sc_x + p->sc_w;
-            if (cy1 > (int64_t)p->sc_y + p->sc_h) cy1 = (int64_t)p->sc_y + p->sc_h;
-        }
-        if (cx0 > cx1) cx0 = cx1;
-        if (cy0 > cy1) cy0 = cy1;
-        c->cx0 = (int32_t)cx0; c->cy0 = (int32_t)cy0; c->cx1 = (int32_t)cx1; c->cy1 = (int32_t)cy1;
+        clip_bounds(t, p, c);
         c->mode = mode_of(p);
         c->nv = nv_of(p);
         c->quad = shader_uses_mips(p) ? 1u : 0u;
-        int32_t found = -1;
-        for (uint32_t k = 0; k < STATE_LOOKBACK && k < pass->nstates; k++) {
-            uint32_t i = pass->nstates - 1 - k;
-            if (!__builtin_memcmp(pass->states[i], c, sizeof(*c))) { found = (int32_t)i; break; }
-        }
-        if (found < 0) {
-            if (pass->nstates == pass->cap_states) {
-                void* n = grow(pass->states, pass->nstates, &pass->cap_states, sizeof(void*));
-                if (!n) ok = false; else pass->states = n;
-            }
-            bstate_t* ns = ok ? mem_get(sizeof(bstate_t)) : NULL;
-            if (!ns) ok = false;
-            else {
-                __builtin_memcpy(ns, c, sizeof(*c));
-                pass->states[pass->nstates] = ns;
-                found = (int32_t)pass->nstates++;
-            }
-        }
+        int32_t found = remember_state(pass);
+        if (found < 0) ok = false;
         if (ok && pass->ndraws == pass->cap_draws) {
             void* n = grow(pass->draws, pass->ndraws, &pass->cap_draws, sizeof(bdraw_t));
             if (!n) ok = false; else pass->draws = n;

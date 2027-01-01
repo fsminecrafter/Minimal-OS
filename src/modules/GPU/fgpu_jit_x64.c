@@ -157,10 +157,10 @@ static fgpu_jit_mode_t resolve_mode(fgpu_jit_mode_t m) {
 
 /* -------------------------------------------------------------- emitter */
 
-#define MAX_CONSTS 512u
-#define MAX_FIXUPS 4096u
-#define IR_CAPACITY 4096u
-#define MAX_TEX 16u
+#define MAX_CONSTS 1024u
+#define MAX_FIXUPS 16384u
+#define IR_CAPACITY 16384u
+#define MAX_TEX 64u
 
 typedef struct { uint8_t pp, map, opc; } opd_t;
 
@@ -308,7 +308,7 @@ static void ldk(em_t* e, int d, loc_t k) { ld(e, d, k); }
 
 /* ------------------------------------------------------- code generator */
 
-#define NSLOT 128u
+#define NSLOT (FGPU_GL_MAX_TEMPS * 4u)
 #define HW_FIRST 1
 #define HW_COUNT 8u
 #define R_MASK 0
@@ -324,7 +324,8 @@ static void ldk(em_t* e, int d, loc_t k) { ld(e, d, k); }
 
 #define SLOT_U (NSLOT - 1)
 #define SLOT_V (NSLOT - 2)
-#define SLOT_SAVE (NSLOT - 2 - HW_COUNT)        // HW_COUNT slots: registers live across a call
+#define SLOT_W (NSLOT - 3)                      // one slot below V: the helper finds it there
+#define SLOT_SAVE (NSLOT - 3 - HW_COUNT)        // HW_COUNT slots: registers live across a call
 #define SLOT_TEX_TOP SLOT_SAVE                  // texture results are allocated downwards from here
 
 typedef struct { uint32_t ir_index; uint32_t base; } texinfo_t;
@@ -580,6 +581,7 @@ static void jit_tex_helper(const fgpu_texture_t* textures, uint32_t unit, const 
     bool quads = ((uintptr_t)textures & 1u) != 0;
     textures = (const fgpu_texture_t*)((uintptr_t)textures & ~(uintptr_t)1u);
     const fgpu_texture_t* t = textures ? &textures[unit] : NULL;
+    if (n == FGPU_LANES && fgpu_texture_sample_avx2(t, u, v, quads, out)) return;
     if (quads && fgpu_texture_has_mips(t)) {
         fgpu_texture_sample_batch(t, u, v, n, true, out);       // out is [4][FGPU_LANES] too
         return;
@@ -589,6 +591,20 @@ static void jit_tex_helper(const fgpu_texture_t* textures, uint32_t unit, const 
         fgpu_texture_sample(t, u[l], v[l], px);
         for (int c = 0; c < 4; c++) out[c * 8 + l] = px[c];
     }
+}
+
+// The version-2 fetches (FGPU_IR_FETCH): `what` is the IR aux, `data` the textures or,
+// for UNIFORM_LOAD, the uniforms. The third operand sits one slot (8 floats) below v.
+static void jit_fetch_helper(const void* data, uint32_t what, const float* u, const float* v,
+                             float* out, uint32_t n) {
+    uint32_t op = what >> 24, x = what & 0xFFFFFFu;
+    if (op == FGPU_SOP_UNIFORM_LOAD) {
+        fgpu_uniform_load_batch((const float (*)[4])data, (x & 0xFFFu) | ((x >> 12) << 16), u, n, out);
+        return;
+    }
+    bool quads = ((uintptr_t)data & 1u) != 0;
+    const fgpu_texture_t* textures = (const fgpu_texture_t*)((uintptr_t)data & ~(uintptr_t)1u);
+    fgpu_texture_op_batch(textures ? &textures[x] : NULL, op, u, v, v - 8, n, quads, out);
 }
 
 static void emit_lea(em_t* e, int rexb, int modrm_reg, int32_t disp) {
@@ -608,7 +624,7 @@ static void gen_inst(g_t* g, uint32_t i) {
         case FGPU_IR_INPUT:
         case FGPU_IR_SPECIAL: {
             bool in_file = in->op == FGPU_IR_INPUT;
-            uint32_t limit = in_file ? FGPU_MAX_ATTRIBS * 4u : 2u * 4u;
+            uint32_t limit = in_file ? FGPU_GL_MAX_ATTRIBS * 4u : 3u * 4u;
             if (in->aux >= limit) { efail(e, "input slot out of range"); return; }
             int t = target(g, i, -1);
             int32_t base = in_file ? g->off_input : g->off_special;
@@ -617,7 +633,7 @@ static void gen_inst(g_t* g, uint32_t i) {
             return;
         }
         case FGPU_IR_UNIFORM: {
-            if (in->aux >= FGPU_SHADER_MAX_UNIFORMS * 4u) { efail(e, "uniform out of range"); return; }
+            if (in->aux >= FGPU_GL_MAX_UNIFORMS * 4u) { efail(e, "uniform out of range"); return; }
             int t = target(g, i, -1);
             loc_t m = MEM(RBP, (int32_t)(in->aux * 4u));
             if (e->avx) {
@@ -678,6 +694,18 @@ static void gen_inst(g_t* g, uint32_t i) {
             finish(g, i, t);
             return;
         }
+        case FGPU_IR_DDX: case FGPU_IR_DDY: {
+            // lanes of a quad: 0 1 / 2 3
+            bool dx = in->op == FGPU_IR_DDX;
+            int x = sreg(g, in->src[0], R_S1);
+            mov(e, R_T0, x);
+            emit(e, OP_SHUFPS, R_T0, R_T0, R(R_T0), dx ? 0xF5 : 0xEE, true);
+            mov(e, R_T1, x);
+            emit(e, OP_SHUFPS, R_T1, R_T1, R(R_T1), dx ? 0xA0 : 0x44, true);
+            v3(e, OP_SUBPS, R_D, R_T0, R(R_T1));
+            finish(g, i, R_D);
+            return;
+        }
         case FGPU_IR_SQRT: {
             int x = sreg(g, in->src[0], R_S1);
             int t = target(g, i, -1);
@@ -718,7 +746,9 @@ static void gen_inst(g_t* g, uint32_t i) {
             return;
         }
         case FGPU_IR_TEX: {
-            if (in->aux >= FGPU_TEXTURE_UNITS) { efail(e, "texture unit out of range"); return; }
+            uint32_t fetch = in->aux >> 24;
+            bool from_uniforms = fetch == FGPU_SOP_UNIFORM_LOAD;
+            if (!from_uniforms && (in->aux & 0xFFFFFFu) >= FGPU_TEXTURE_UNITS) { efail(e, "texture unit out of range"); return; }
             if (g->ntex >= MAX_TEX || g->tex_slot_next < 4 + 1) { efail(e, "too many texture samples"); return; }
             uint32_t base = g->tex_slot_next - 4;
             g->tex_slot_next = base;
@@ -728,9 +758,14 @@ static void gen_inst(g_t* g, uint32_t i) {
             st(e, MEM(RBX, slot_off(g, SLOT_U)), ru);
             int rv = sreg(g, in->src[1], R_S2);
             st(e, MEM(RBX, slot_off(g, SLOT_V)), rv);
+            if (fetch) {
+                int rw = sreg(g, in->src[2], R_S3);
+                st(e, MEM(RBX, slot_off(g, SLOT_W)), rw);
+            }
             emit_call_prologue_live(g, i, true);
             if (e->avx) { put8(e, 0xC5); put8(e, 0xF8); put8(e, 0x77); }        // vzeroupper
-            put8(e, 0x4C); put8(e, 0x89); put8(e, 0xE7);                        // mov rdi, r12
+            if (from_uniforms) { put8(e, 0x48); put8(e, 0x89); put8(e, 0xEF); } // mov rdi, rbp
+            else { put8(e, 0x4C); put8(e, 0x89); put8(e, 0xE7); }               // mov rdi, r12
             put8(e, 0xBE); put32(e, in->aux);                                   // mov esi, unit
             emit_lea(e, 0, 2, slot_off(g, SLOT_U));                             // lea rdx, [rbx + u]
             emit_lea(e, 0, 1, slot_off(g, SLOT_V));                             // lea rcx, [rbx + v]
@@ -738,7 +773,7 @@ static void gen_inst(g_t* g, uint32_t i) {
             put32(e, (uint32_t)slot_off(g, base));
             put8(e, 0x41); put8(e, 0xB9); put32(e, g->lanes);                   // mov r9d, W
             put8(e, 0x48); put8(e, 0xB8);                                       // mov rax, helper
-            put64(e, (uint64_t)(uintptr_t)&jit_tex_helper);
+            put64(e, fetch ? (uint64_t)(uintptr_t)&jit_fetch_helper : (uint64_t)(uintptr_t)&jit_tex_helper);
             put8(e, 0xFF); put8(e, 0xD0);                                       // call rax
             emit_call_prologue_live(g, i, false);
             int t = target(g, i, -1);
@@ -757,7 +792,7 @@ static void gen_inst(g_t* g, uint32_t i) {
             return;
         }
         case FGPU_IR_OUTPUT: {
-            if (in->aux >= (1u + FGPU_SHADER_MAX_VARYINGS) * 4u) { efail(e, "output out of range"); return; }
+            if (in->aux >= FGPU_BATCH_OUTPUTS * 4u) { efail(e, "output out of range"); return; }
             int r = sreg(g, in->src[0], R_S1);
             st(e, MEM(RBX, g->off_output + (int32_t)(in->aux * 32u)), r);
             return;
@@ -791,7 +826,7 @@ struct fgpu_jit_code {
     fgpu_jit_info_t info;
 };
 
-#define CODE_LIMIT_DEFAULT (128u * 1024u)
+#define CODE_LIMIT_DEFAULT (512u * 1024u)
 
 fgpu_jit_code_t* fgpu_jit_compile_stage(const fgpu_program_t* p, bool fragment, fgpu_jit_mode_t path,
                                         uint32_t code_limit, const char** why) {
@@ -886,7 +921,7 @@ fgpu_jit_code_t* fgpu_jit_compile_stage(const fgpu_program_t* p, bool fragment, 
     result->mapped = mapped;
     result->fn = (jit_fn_t)(uintptr_t)mem;
     result->width = g->lanes;
-    result->outs = fragment ? 1u : 1u + p->h.varying_count;
+    result->outs = fgpu_program_outputs(p, fragment);
     result->fragment = fragment;
     result->info.path = (uint32_t)path;
     result->info.code_bytes = total;
@@ -910,7 +945,7 @@ void fgpu_jit_free(fgpu_jit_code_t* c) {
 
 /* ------------------------------------------------------------ execution */
 
-static const float g_zero_uniforms[FGPU_SHADER_MAX_UNIFORMS][4];
+static const float g_zero_uniforms[FGPU_GL_MAX_UNIFORMS][4];
 
 uint32_t fgpu_jit_run_code(const fgpu_jit_code_t* c, fgpu_shader_batch_t* b, uint32_t lanes,
                            const float (*uniforms)[4], const fgpu_texture_t* textures) {

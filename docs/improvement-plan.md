@@ -105,8 +105,15 @@ the picture decoder.
   at the same place, the new memory could be taken away again (`prune_tables` in `uvm.c`).
 - Every new thread lost 16 KB of kernel memory.
 
-Next on the way to games made for Linux: windows for Linux and Java programs, and OpenGL
-on top of FarcadeGL.
+## Done after that: windows and OpenGL for Linux and Java programs
+
+- Programs that use GLFW open windows on the desktop, also Java programs with LWJGL.
+- OpenGL 3.3 and older on top of FarcadeGL, with a compiler for GLSL:
+  [linux-programs.md](linux-programs.md#windows-and-opengl). 39 scenes look like Mesa's.
+- FarcadeGL draws textured, blended 2D about three times faster on processors with AVX2.
+
+Next: the first game, Project Zomboid. It needs sound for Linux programs, and its own files.
+After that, drawing with the graphics card.
 
 ## 1. Minimal-OS core
 

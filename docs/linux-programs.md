@@ -30,9 +30,51 @@ open `.java` file. Give a virtual machine 2 GB of memory or more.
 
 | Included | Not included yet |
 | --- | --- |
-| `java`, `javac`, `jar` and the class library | Windows: Swing, AWT and JavaFX |
+| `java`, `javac`, `jar` and the class library | Swing, AWT and JavaFX |
+| Windows and OpenGL with LWJGL 3, as Java games use them | |
 | Threads, virtual threads, files, zip | The network: `Socket`, `HttpClient` |
 | | Starting other programs (`ProcessBuilder`), so also `jshell` |
+
+## Windows and OpenGL
+
+Linux and Java programs open windows on the desktop, and draw in them with OpenGL.
+Two libraries of ours stand in for Linux's:
+
+| Library | What it does |
+| --- | --- |
+| `libglfw.so.3` | [GLFW](https://www.glfw.org) 3.4: windows, keyboard, mouse, clipboard, full screen |
+| `libGL.so.1` | OpenGL 3.3 and the older fixed functions, translated to FarcadeGL. It contains a compiler for GLSL shaders |
+
+`JAVA=1` puts both on the drive. Nothing has to be set up: a program that is linked with
+GLFW and OpenGL gets them, and so does a game that brings its own GLFW, because the system
+gives the loader ours instead. Without mosWM, a program draws on the whole screen.
+
+A Java program with [LWJGL 3](https://www.lwjgl.org) runs as it is:
+
+```text
+java -cp "/game/*" Main
+```
+
+| Works | Does not yet |
+| --- | --- |
+| Vertex and index buffers, vertex arrays, `glBegin`, matrices, lights, fog | Display lists, `glDrawPixels`, `glBitmap` |
+| GLSL 1.10 to 3.30: vertex and fragment shaders | Geometry shaders |
+| 2D textures, mipmaps, drawing into textures, depth textures | Cube, 3D and array textures; drawing into several textures at once |
+| Blending, depth, stencil and alpha tests, scissor | Multisampling (asking for it is allowed, edges stay as they are) |
+| Instancing, points, lines | Line and polygon stipple |
+| Several windows, full screen in the desktop's size, mouse lock | Game controllers, cursor pictures, window icons, Vulkan |
+
+The processor draws everything for now, also on a PC with an NVIDIA card. It uses all its
+cores, and with AVX2 eight pixels at a time, so 2D games and simple 3D are fine and large
+3D scenes are slow.
+
+`tests/linux/glcube.c` and `tests/linux/GlTest.java` are small complete examples. To build
+a C program on Linux for Minimal-OS:
+
+```bash
+linuxlibs/build.sh /tmp/mos
+gcc game.c -Ilinuxlibs/glfw -Ilinuxlibs/gl /tmp/mos/libglfw.so.3 /tmp/mos/libGL.so.1 -lm -o game
+```
 
 ## Running other Linux programs
 
@@ -60,7 +102,7 @@ A Linux program sees these places:
 | Files, folders, pipes, `poll`, `epoll`, `eventfd` | Symbolic links, file owners and permissions |
 | Clocks, timers, sleeping | The network; only pairs of local sockets |
 | | Programs linked for a fixed address (`-no-pie`), 32-bit programs |
-| | Windows, sound and the graphics card |
+| Windows and OpenGL, see above | X11 and Wayland, sound, the graphics card |
 
 A system call that does not exist here gives the program the usual answer for that
 (`ENOSYS`), and the serial log says so once: `linux: no system call 334`. That one is
@@ -80,7 +122,21 @@ make ci-linux CI_LINUX=--java
 
 builds `tests/linux/lxtest.c`, an ordinary Linux program with 187 checks, and runs it in
 QEMU with 1 and with 4 CPUs. It passes on Linux too, which shows that the checks are right.
-With `--java` it also compiles and runs `tests/linux/JTest.java` on Minimal-OS.
+`glcube.c` opens a window there, draws with OpenGL from two threads and reads the picture
+back. With `--java` it also compiles and runs `tests/linux/JTest.java` on Minimal-OS, and
+`GlTest.java` with LWJGL 3.3.6 (4 MB, downloaded once).
+
+Without KVM, QEMU sometimes breaks Java: Java replaces instructions while other processors
+run them, which is fine on a real processor, but QEMU reads an instruction byte by byte and can
+get half of each. `ci-linux` then runs the Java test again and says so. The sign of it in
+Java's report is that the address of the fault fits such a mix of the bytes at `pc`.
+
+```bash
+bash tests/host/gl/run.sh
+```
+
+draws 39 scenes with our OpenGL on your own computer and compares them with pictures that
+Mesa made. `make test-host` does it too.
 
 ## For kernel developers
 
@@ -91,7 +147,14 @@ With `--java` it also compiles and runs `tests/linux/JTest.java` on Minimal-OS.
 | `src/impl/lx/lx_file.c` | Paths, open files, pipes, `poll` and `epoll` |
 | `src/impl/lx/lx_virt.c` | What `/proc`, `/sys` and `/dev` contain |
 | `src/impl/lx/lx_signal.c` | Signals |
+| `linuxlibs/glfw/glfw.c` | `libglfw.so.3`, on top of mosWM's windows |
+| `linuxlibs/gl/` | `libGL.so.1`: `gl_*.c` is OpenGL, `glsl_*.c` the shader compiler. `gen_api.py` makes `gl_api.h` from Khronos's list of functions |
 | `tools/java/build.sh` | Downloads Java and the C library, each checked against a fixed SHA-256 |
 
 Linux programs enter the kernel with the `syscall` instruction, programs made for
-Minimal-OS with `int 0x80`, so neither gets in the way of the other.
+Minimal-OS with `int 0x80`, so neither gets in the way of the other. A Linux program can use
+`int 0x80` as well: our `libglfw` and `libGL` do, which is how they reach mosWM and FarcadeGL.
+A window belongs to the whole program, so any of its threads may use it.
+
+Licences: `linuxlibs/glfw/glfw3.h` is GLFW's own header (zlib licence), and `gl_api.h` is made
+from the Khronos OpenGL registry (Apache 2.0). The rest is ours.

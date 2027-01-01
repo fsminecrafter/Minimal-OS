@@ -371,7 +371,7 @@ static struct { int on; int32_t x, y, w, h; } g_sc;
 // random flush points and recorded-state scribbling.
 static uint32_t render(const scene_t* sc, fb_t* fb, fgpu_raster_mode_t mode, bool deferred, uint32_t seed) {
     fgpu_raster_set_mode(mode);
-    fgpu_target_t t = { fb->color, sc->w, fb->depth, sc->w, sc->w, sc->h };
+    fgpu_target_t t = { fb->color, sc->w, fb->depth, sc->w, sc->w, sc->h, false, NULL, 0 };
     // Start from a defined picture so partial clears are compared too.
     for (uint32_t i = 0; i < sc->w * sc->h; i++) { fb->color[i] = 0xFF123456u; fb->depth[i] = 0.75f; }
     uint32_t tris = 0;
@@ -685,7 +685,7 @@ static void test_watertight(int rounds) {
         CHECK(!flipped, "watertight mesh generator produced a flipped cell");
         if (flipped) { free(px); free(verts); continue; }
         uint32_t* color = calloc((size_t)W * H, 4);
-        fgpu_target_t t = { color, W, NULL, 0, W, H };
+        fgpu_target_t t = { color, W, NULL, 0, W, H, false, NULL, 0 };
         fgpu_pipeline_t p;
         memset(&p, 0, sizeof(p));
         p.vp_w = (int32_t)vp.vpw; p.vp_h = (int32_t)vp.vph;
@@ -801,7 +801,7 @@ static void test_pass_rules(void) {
     const uint32_t W = 96, H = 80;
     uint32_t* color = calloc(W * H, 4);
     float* depth = calloc(W * H, 4);
-    fgpu_target_t t = { color, W, depth, W, W, H };
+    fgpu_target_t t = { color, W, depth, W, W, H, false, NULL, 0 };
     fgpu_pass_t* pass = fgpu_pass_create();
     fgpu_pipeline_t p;
     memset(&p, 0, sizeof(p));
@@ -834,7 +834,7 @@ static void test_pass_rules(void) {
 
     // Switching the target renders the old pass first.
     uint32_t* color2 = calloc(W * H, 4);
-    fgpu_target_t t2 = { color2, W, NULL, 0, W, H };
+    fgpu_target_t t2 = { color2, W, NULL, 0, W, H, false, NULL, 0 };
     p.state = 0;
     fgpu_pass_draw_layout(pass, &t, &p, &layout, tri2, 3, NULL, 3, 0);
     fgpu_pass_draw_layout(pass, &t2, &p, &layout, tri2, 3, NULL, 3, 0);

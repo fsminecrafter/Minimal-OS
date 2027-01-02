@@ -394,7 +394,7 @@ call interface changed: `fgpu_shader_run_batch`, `run_vertex` and
 **Pipeline.** bytecode -> `fgpu_ir_lower_ex(..., FGPU_IR_EXACT)` -> linear
 scan register allocation (`fgpu_ir_allocate`) -> emitter -> code. The IR is
 the branch-free SSA form the NVIDIA backend uses (jumps are if-converted to
-selects, so the code has no branches at all). `FGPU_IR_EXACT` makes the IR
+selects, so the code has no branches; but see "Block by block"). `FGPU_IR_EXACT` makes the IR
 mean what the interpreter computes instead of what GPU hardware would:
 IEEE division instead of multiply-by-reciprocal, a real subtraction, no
 algebraic simplifications that change `-0`/NaN results (`x*1`, `x+0`,
@@ -406,13 +406,32 @@ interpreter's own polynomial sequences, one vector instruction per vector
 operation, with the same constants; `fma` is multiply, round, add (no FMA
 instruction, so results are bit-identical; the code uses AVX2 but not FMA).
 
+**Block by block.** Three kinds of shader do not suit one piece of code without
+jumps: those with a loop that the GLSL compiler could not unroll, those too large
+for it (the game Project Zomboid has sky, water and screen shaders of 2000 to 7000
+instructions), and those whose jumps skip a lot of work (a blur that is usually off:
+without jumps its 49 texture samples are taken anyway). `fgpu_ir_wants_blocks()`
+decides; a stage that does not fit in one piece is tried this way too.
+`fgpu_ir_split()` cuts the stage into blocks at every jump, jump target, `discard`
+and loop end, and after 256 instructions (64, then 16, if a block runs out of spill
+slots). Each block is lowered by `fgpu_ir_lower_block()` into the same IR and gets its
+own registers. Between blocks the shader's temporaries live in the batch's `temp`
+rows, like in the interpreter, but only those components that some block reads before
+it writes them; the spill area is then `scratch`. Every lane has the instruction
+number it resumes at (`wait`), also like in the interpreter. In front of a block that
+lanes can jump over, the code compares that number and skips the block if no lane
+runs it; in the block, idle lanes keep their registers because the values are merged
+when they are stored (or after every instruction, if the block takes differences
+between neighbouring pixels). The end of a loop jumps back, at most
+`FGPU_GL_MAX_LOOPS` times.
+
 **Results are bit-identical** to the interpreter for every opcode,
 including `-0`, denormals, infinities, float-to-int conversions, `min`/`max`
 operand order and comparisons with NaN. The one allowed difference: the
 sign/payload of a NaN that comes out of arithmetic on two NaNs (operand
 order, which FGPU does not define) -- a NaN is compared as a NaN. Also,
 discarded lanes keep unspecified outputs (the interpreter freezes them at
-the `discard`, the JIT runs on), and temporaries are not preserved (the
+the `discard`, the JIT may run on), and temporaries are not preserved (the
 interpreter leaves its last values in `batch->temp`; the JIT uses that area
 as its spill space). Lanes not asked for (`lanes` mask) get the default
 outputs in both.
@@ -422,7 +441,7 @@ hold IR values (virtual registers 0..7 of the allocator; the allocator
 hands out the lowest free number, so the hot values land there), the other
 virtual registers are spill slots, `xmm9`..`xmm15` are scratch. Spill slots,
 the texture helper's arguments and results, and the registers saved around
-a helper call all live in the batch's `temp` rows (128 slots of 32 bytes;
+a helper call all live in the batch's `temp` rows (384 slots of 32 bytes;
 a stage that needs more does not compile). General registers: `rbx` = the
 batch (`+16` bytes for the SSE upper half), `rbp` = uniforms, `r12` =
 textures, saved and restored; `rax, rcx, rdx, rsi, rdi, r8, r9` only for
@@ -460,17 +479,18 @@ stay in slots, 4 per sample, until the last use.
   input/output/special/uniform slot and texture unit index is in range and
   fails the compile otherwise.
 - Memory the code can touch, all at offsets fixed when it is generated:
-  the batch's input, special, output and temp rows (inputs are only read),
+  the batch's rows (inputs are only read),
   the uniforms (read only), and its own constant pool (read only, 32-byte
   aligned). Nothing is computed from shader data: there are no
-  indirect jumps or calls, no jumps at all, no data-dependent addresses.
+  indirect jumps or calls and no data-dependent addresses; the only jumps are the
+  fixed ones between blocks, and the one back in a loop is counted.
   The one call goes to a fixed helper that clamps every texel coordinate.
 - The code buffer is a fixed-size scratch area; the emitter checks every
   byte and the compile fails (the stage stays on the interpreter) on
   overflow, too many constants, too many texture samples or spill slots,
-  or more than 4096 IR operations. Compile time and code size are
-  therefore bounded (at most 128 KiB of code per stage; real shaders are
-  2-10 KiB). The finished code is copied to an exactly sized block.
+  or more than 16384 IR operations in one piece. Compile time and code size are
+  therefore bounded (at most 512 KiB of code per stage in one piece and 4 MiB block by
+  block; most shaders are 2-10 KiB). The finished code is copied to an exactly sized block.
 - Compilation allocates, so it happens when the program is created
   (`op_create_program`, process context), never in a worker. The code is
   cached in `fgpu_program_t.jit` and freed with the program
@@ -502,7 +522,8 @@ nojit)"); `fgpu_jit_set_mode(OFF|AUTO|SSE41|AVX2)` for tests and benchmarks;
 per-opcode tests over all pairs/triples of ~50 special operands with
 modifiers, swizzles and write masks; control flow; texture units; real FGSL
 shaders (including both `fglcube --shader` shaders); a deterministic
-differential fuzzer over random valid programs; safety and negative tests.
+differential fuzzer over random valid programs, with and without loops; safety and
+negative tests. Every program runs in one piece and block by block.
 `make fuzz-fgpu-jit FUZZ_SECONDS=300` runs the fuzzer longer. Kernel:
 `gpu jit` compiles FGSL shaders in the kernel and compares interpreter, SSE4.1
 and AVX2 code on random batches, also on the other cores through `smp_par`

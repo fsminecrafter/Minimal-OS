@@ -261,6 +261,7 @@ def main():
             place + 'libGL.so.1': gl, place + 'libglfw.so.3': glfw, place + 'libasound.so.2': alsa}
     small = image('small', base, 128)
     jobs = [('lxtest-%dcpu' % n, small, n, '1024M', ['run 0:/t/lxtest'] * 3, rb'LXTEST PASS', 60) for n in (1, 4)]
+    jobs.append(('memory-4cpu', small, 4, '1024M', ['run 0:/t/lxtest use-up'] * 3 + ['run 0:/t/lxtest'], rb'LXTEST PASS', 60))
     jobs += [('glcube-%dcpu' % n, small, n, '1024M', ['run 0:/t/glcube -n 30'] * 2,
               rb'(?s)GLCUBE PASS.*GLCUBE PASS', 60) for n in (1, 4)]
     jobs += [('sound-%dcpu' % n, small, n, '1024M', ['run 0:/t/sndtest'], rb'SNDTEST PASS', 60, (440, 1000)) for n in (1, 4)]

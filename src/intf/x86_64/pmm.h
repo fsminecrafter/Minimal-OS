@@ -17,8 +17,8 @@ void* alloc_page_zeroed(void);
 // Returns NULL if the requested run is unavailable.
 void* pmm_try_alloc_pages_zeroed(size_t count);
 
-// One page for program memory, not cleared, or NULL when every pool is
-// empty. It may lie above 4 GiB: use it only through the identity map.
+// One page for program memory, not cleared, or NULL when there is none
+// left but the kernel's reserve. It may lie above 4 GiB: use it only through the identity map.
 void* pmm_try_alloc_page(void);
 
 // Adds RAM above 4 GiB (already identity mapped) to what

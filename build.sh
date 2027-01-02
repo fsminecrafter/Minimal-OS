@@ -18,6 +18,7 @@
 # Environment
 #   JOBS=8        run make with -j8 (default 1)
 #   DOOM_WAD=...  use your own Doom WAD instead of Freedoom (see MOSdesk > Freedoom)
+#   PZ_USER=...   your Steam user name, so that it is not asked
 #   HOLD_MS=3000  how long Enter has to be held to start the build
 #
 # What the entries do
@@ -34,6 +35,10 @@
 #   SDK         the Minimal-OS-SDK in 0:/sdk, with msdk to build .run apps (SDK=1).
 #   Java        OpenJDK 25 in 0:/java, and what Linux programs need, in 0:/linux
 #               (make JAVA=1). Downloaded once, then kept in ~/.cache.
+#   Project Zomboid
+#               from your own Steam account, on a drive of its own: pz.img (make pz).
+#               Steam's steamcmd is downloaded for it and asks for your password;
+#               build.sh never sees or keeps that. Needs Java and the desktop.
 #   CPU, Audio, ...
 #               source files under src/modules/<Name>/, written to config.mk
 #               (the same file config.sh edits; dependencies come from config.sh).
@@ -222,7 +227,7 @@ config_text() {
 }
 
 # ---------------------------------------------------------------- menu state
-declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 [tools]=1 [sdk]=0 [java]=0 )
+declare -A SEL=( [gpu]=0 [desktop]=0 [fe]=0 [mxplorer]=0 [doom]=0 [extras]=0 [tools]=1 [sdk]=0 [java]=0 [pz]=0 )
 TEST_MAP=none               # none, lite or full: the Farcade example world on the ISO
 GPU_IDX=-1                  # chosen row of GPU_DB, -1 = none
 SCREEN=main
@@ -273,6 +278,8 @@ build_items() {
             "For apps with windows, written on Minimal-OS: 0:/sdk, and msdk, which builds .run apps." "${SEL[sdk]}"
         add_item check java "Java 25" "(java, javac)" \
             "Run and compile Java on Minimal-OS. Adds about 200 MB; the first build downloads 146 MB." "${SEL[java]}"
+        add_item check pz "Project Zomboid" "(your Steam account)" \
+            "You need to own it. Asks for your Steam name and password, then downloads several GB." "${SEL[pz]}"
         for cat in "${categories[@]}"; do
             read -r on total <<< "$(count_enabled "$cat")"
             if (( total == 0 )); then note="(no modules yet)"; else note="($on/$total on)"; fi
@@ -407,6 +414,7 @@ plan_text() {
     if (( SEL[gpu] && GPU_IDX >= 0 )) && [[ $(gpu_field "$GPU_IDX" 5) == turing ]]; then
         t="gpu-setup \"$(gpu_field "$GPU_IDX" 3)\", then $t"
     fi
+    (( SEL[pz] )) && t="pz, then $t"
     printf '%s' "$t"
 }
 
@@ -597,6 +605,7 @@ toggle_desktop_item() {
                 for k in desktop fe mxplorer doom extras; do SEL[$k]=0; done
                 TEST_MAP=none
                 (( had > 0 )) && MSG="Desktop off: its apps were switched off too."
+                (( SEL[pz] )) && { SEL[pz]=0; MSG="Desktop off: what needs it was switched off too."; }
             else
                 SEL[desktop]=1
             fi ;;
@@ -672,7 +681,14 @@ activate() {   # activate <key: SPACE|ENTER>
                 sdk)
                     SEL[sdk]=$(( ! SEL[sdk] ))
                     if (( SEL[sdk] && ! SEL[tools] )); then SEL[tools]=1; MSG="The compiler turned on too: the SDK needs it."; fi ;;
-                java) SEL[java]=$(( ! SEL[java] )) ;;
+                java)
+                    SEL[java]=$(( ! SEL[java] ))
+                    if (( ! SEL[java] && SEL[pz] )); then SEL[pz]=0; MSG="Project Zomboid off too: it needs Java."; fi ;;
+                pz)
+                    SEL[pz]=$(( ! SEL[pz] ))
+                    if (( SEL[pz] && ! (SEL[java] && SEL[desktop]) )); then
+                        SEL[java]=1; SEL[desktop]=1; MSG="Java and the desktop turned on too: the game needs them."
+                    fi ;;
                 file:*) toggle_module "${id#file:}" ;;
             esac ;;
     esac
@@ -776,6 +792,22 @@ write_module_config() {
     fi
 }
 
+# The game first: Steam asks for the password, and after that nobody has to wait for the build.
+get_pz() {
+    local user=${PZ_USER:-}
+    step "Project Zomboid"
+    if [[ ! -e pz.img ]]; then
+        say "From your own Steam account. Steam's program steamcmd asks for the password, and for a"
+        say "Steam Guard code if you use that. build.sh does not see or keep them."
+        if (( DRY_RUN )); then user=${user:-NAME}; fi
+        while [[ ! $user =~ ^[A-Za-z0-9_.@][A-Za-z0-9_.@-]*$ ]]; do
+            read -r -p "Steam user name (Enter: build without the game): " user || user=""
+            [[ -n $user ]] || { SEL[pz]=0; say "Going on without the game."; return; }
+        done
+    fi
+    run make pz "PZ_USER=${user:-none}" || die "the game could not be fetched (see above). Run ./build.sh again to go on, or untick Project Zomboid."
+}
+
 do_build() {
     restore_terminal
     trap - EXIT
@@ -807,6 +839,7 @@ do_build() {
     say "  C and C++ compiler   ${onoff[SEL[tools]]}"
     say "  Minimal-OS-SDK       ${onoff[SEL[sdk]]}"
     say "  Java 25              ${onoff[SEL[java]]}"
+    say "  Project Zomboid      ${onoff[SEL[pz]]}"
     local cat on total
     for cat in "${categories[@]}"; do
         read -r on total <<< "$(count_enabled "$cat")"
@@ -815,6 +848,8 @@ do_build() {
 
     step "Checking tools"
     check_tools
+
+    (( SEL[pz] )) && get_pz
 
     step "Fetching sources"
     ensure_checkout Minimal-OS-SDK build.sh
@@ -845,6 +880,10 @@ do_build() {
 
     printf '\n%sDone.%s  ISO: %sdist/x86_64/kernel.iso%s\n' "$GREEN" "$RESET" "$BOLD" "$RESET"
     say "Try it in QEMU with: make run   (or make run-mosdesk)"
+    if (( SEL[pz] )); then
+        say "Project Zomboid is on the drive pz.img: 'make run-pz', or give it to your virtual machine as a SATA disk"
+        say "(docs/linux-programs.md). In the Terminal: cd 1:/ and then java @play"
+    fi
     if [[ $TEST_MAP != none ]]; then
         say "The test map: Farcade Editor > File > Open project, are-valley$([[ $TEST_MAP == lite ]] && echo -lite) in 0:/projects."
         say "Then switch \"CPU preview\" (top right) to FarcadeGL and press Play to fly over it."

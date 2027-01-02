@@ -7,7 +7,8 @@
 //   real FGSL shaders compiled with the userland compiler (including the ones
 //   fglcube uses), a differential fuzzer over random valid programs, safety
 //   (the code writes only where it may) and negative tests (code buffer too
-//   small, too many texture samples, shader too large: clean fallback).
+//   small, too many texture samples, shader too large: clean fallback). Every
+//   program runs twice: in one piece, and block by block with real jumps.
 //
 // NaN results are compared as "both NaN": the sign and payload of a NaN that
 // came out of arithmetic on two NaNs depends on operand order, which FGPU does
@@ -101,6 +102,7 @@ typedef struct {
     uint32_t nvs, nfs, nconst;
     float consts[FGPU_SHADER_MAX_CONSTANTS][4];
     uint32_t temps, varyings;
+    bool v2;                    // an OpenGL program: loops, derivatives, ...
 } pb_t;
 
 static pb_t pb;
@@ -121,7 +123,7 @@ static bool pb_finish(const char** why) {
     fgpu_shader_header_t* h = (fgpu_shader_header_t*)pb.words;
     uint32_t hw = sizeof(*h) / 4;
     h->magic = FGPU_SHADER_MAGIC;
-    h->version = FGPU_SHADER_VERSION;
+    h->version = pb.v2 ? FGPU_SHADER_VERSION_GL : FGPU_SHADER_VERSION;
     h->flags = FGPU_SHADER_FLAG_DISCARD;
     h->vs_offset = hw;
     h->vs_count = pb.nvs;
@@ -276,7 +278,7 @@ static void free_all(compiled_t* k) {
 }
 
 // Both stages, all paths, `rounds` random batches.
-static int compare_program(const fgpu_program_t* prog, const char* name, int rounds, bool lane_masks) {
+static int compare_program_as(const fgpu_program_t* prog, const char* name, int rounds, bool lane_masks) {
     compiled_t k;
     compile_all(&k, prog, name);
     int bad = 0;
@@ -297,12 +299,23 @@ static int compare_program(const fgpu_program_t* prog, const char* name, int rou
     return bad;
 }
 
+// The code in one piece (if it can be) and the code with jumps.
+static int compare_program(const fgpu_program_t* prog, const char* name, int rounds, bool lane_masks) {
+    char with[96];
+    snprintf(with, sizeof with, "%s (blocks)", name);
+    int bad = compare_program_as(prog, name, rounds, lane_masks);
+    fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_ALWAYS);
+    bad += compare_program_as(prog, with, rounds, lane_masks);
+    fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_AUTO);
+    return bad;
+}
+
 /* ------------------------------------------------------ per-opcode tests */
 
 static const char* const k_op_names[FGPU_SOP_COUNT] = {
     "nop", "mov", "add", "sub", "mul", "div", "mad", "min", "max", "dp2", "dp3", "dp4", "cross", "floor",
     "fract", "sqrt", "rsq", "exp2", "log2", "pow", "sin", "cos", "mix", "clamp", "step", "sstep", "slt",
-    "sle", "seq", "sne", "sel", "mod", "sign", "atan2", "tex", "kill", "jmp", "jz",
+    "sle", "seq", "sne", "sel", "mod", "sign", "atan2", "tex", "kill", "jmp", "jz", [FGPU_SOP_LOOP] = "loop",
 };
 
 static uint32_t op_nsrc(uint32_t op) {
@@ -334,7 +347,7 @@ static void build_op_program(uint32_t op, uint32_t mods, uint32_t swz, uint32_t 
 
 // Every pair (triple for three sources) of special values in lane x, other
 // components shifted so swizzles see different values.
-static int test_one_op(uint32_t op, uint32_t mods, uint32_t swz, uint32_t dmask) {
+static int test_one_op_as(uint32_t op, uint32_t mods, uint32_t swz, uint32_t dmask) {
     build_op_program(op, mods, swz, dmask);
     const char* why = "";
     if (!pb_finish(&why)) { printf("FAIL: %s: program rejected: %s\n", k_op_names[op], why); return 1; }
@@ -370,6 +383,14 @@ static int test_one_op(uint32_t op, uint32_t mods, uint32_t swz, uint32_t dmask)
             }
         }
     free_all(&k);
+    return bad;
+}
+
+static int test_one_op(uint32_t op, uint32_t mods, uint32_t swz, uint32_t dmask) {
+    int bad = test_one_op_as(op, mods, swz, dmask);
+    fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_ALWAYS);
+    bad += test_one_op_as(op, mods, swz, dmask);
+    fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_AUTO);
     return bad;
 }
 
@@ -580,15 +601,14 @@ static uint32_t rnd_src(bool fragment, uint32_t nsrc_class) {
     return w;
 }
 
-static void gen_stage(bool fragment, uint32_t count, bool allow_tex) {
+// `body` random instructions; jumps stay inside them.
+static void gen_body(bool fragment, uint32_t body, bool allow_tex) {
     uint32_t outs = fragment ? 1u : 1u + pb.varyings;
-    uint32_t body = count > outs ? count - outs : count;
     uint32_t start = fragment ? pb.nfs : pb.nvs;
     for (uint32_t pc = 0; pc < body; pc++) {
-        uint32_t cur = start + pc;
         uint32_t r = rndn(100), op;
-        if (r < 4 && cur + 2 < start + body) op = FGPU_SOP_JMP;
-        else if (r < 9 && cur + 2 < start + body) op = FGPU_SOP_JZ;
+        if (r < 4 && pc + 2 < body) op = FGPU_SOP_JMP;
+        else if (r < 9 && pc + 2 < body) op = FGPU_SOP_JZ;
         else if (r < 11 && fragment) op = FGPU_SOP_KILL;
         else if (r < 16 && allow_tex) op = FGPU_SOP_TEX;
         else op = 1 + rndn(FGPU_SOP_ATAN2);
@@ -599,7 +619,7 @@ static void gen_stage(bool fragment, uint32_t count, bool allow_tex) {
         if (op == FGPU_SOP_JMP || op == FGPU_SOP_JZ) {
             // Targets are instruction numbers within the stage; forward only, may reach the end.
             uint32_t target = pc + 1 + rndn(body - pc);
-            d = target + (start - start);
+            d = start + target;
             pb_op(fragment, op, d, op == FGPU_SOP_JZ ? rnd_src(fragment, 1) : 0, 0, 0);
         } else if (op == FGPU_SOP_KILL) {
             pb_op(fragment, op, 0, rnd_src(fragment, 1), 0, 0);
@@ -609,10 +629,63 @@ static void gen_stage(bool fragment, uint32_t count, bool allow_tex) {
             pb_op(fragment, op, d, rnd_src(fragment, 1), rnd_src(fragment, 2), rnd_src(fragment, 3));
         }
     }
+}
+
+static void gen_stage(bool fragment, uint32_t count, bool allow_tex) {
+    uint32_t outs = fragment ? 1u : 1u + pb.varyings;
+    gen_body(fragment, count > outs ? count - outs : count, allow_tex);
     // Make the outputs depend on the temporaries.
     for (uint32_t o = 0; o < outs; o++)
         pb_op(fragment, FGPU_SOP_MOV, FGPU_DST(FGPU_FILE_OUTPUT, o, 15),
               rndn(3) ? FGPU_SRC(FGPU_FILE_TEMP, rndn(pb.temps), XYZW) : rnd_src(fragment, 1), 0, 0);
+}
+
+// Random instructions, then a loop of up to 5 turns around more of them (and maybe another
+// loop in it), then more. The counters are temporaries the random part does not know.
+static void gen_loop(bool fragment, uint32_t count, bool allow_tex, uint32_t depth) {
+    uint32_t* n = fragment ? &pb.nfs : &pb.nvs;
+    uint32_t* code = fragment ? pb.fs : pb.vs;
+    uint32_t counter = pb.temps + depth, turns = rndn(6);
+    const uint32_t X = FGPU_SWIZZLE(0, 0, 0, 0), Y = FGPU_SWIZZLE(1, 1, 1, 1);
+    // counter = (0, test, 1, limit); the limit is different in each lane: turns * (input > c)
+    pb_op(fragment, FGPU_SOP_SLT, DST(TEMP, counter, 1), rnd_src(fragment, 1), rnd_src(fragment, 2), 0);
+    pb_op(fragment, FGPU_SOP_MAD, DST(TEMP, counter, 8), SRC(TEMP, counter, X), SRC(CONST, pb.nconst + turns, X), SRC(CONST, pb.nconst + 1, X));
+    pb_op(fragment, FGPU_SOP_MOV, DST(TEMP, counter, 1), SRC(CONST, pb.nconst, X), 0, 0);
+    uint32_t top = *n;
+    pb_op(fragment, FGPU_SOP_SLT, DST(TEMP, counter, 2), SRC(TEMP, counter, X), SRC(TEMP, counter, FGPU_SWIZZLE(3, 3, 3, 3)), 0);
+    uint32_t leave = *n;
+    pb_op(fragment, FGPU_SOP_JZ, 0, SRC(TEMP, counter, Y), 0, 0);
+    gen_body(fragment, 2 + rndn(count), allow_tex);
+    if (depth == 0 && rndn(3) == 0) gen_loop(fragment, count / 2 + 1, allow_tex, 1);
+    uint32_t brk = 0;
+    if (rndn(2)) { brk = *n; pb_op(fragment, FGPU_SOP_JZ, 0, rnd_src(fragment, 1), 0, 0); }
+    gen_body(fragment, 1 + rndn(count), allow_tex);
+    pb_op(fragment, FGPU_SOP_ADD, DST(TEMP, counter, 1), SRC(TEMP, counter, X), SRC(CONST, pb.nconst + 1, X), 0);
+    pb_op(fragment, FGPU_SOP_LOOP, top, 0, 0, 0);
+    code[leave * 5 + 1] = *n;
+    if (brk) code[brk * 5 + 1] = *n;
+}
+
+static void gen_loop_program(bool allow_tex) {
+    pb_reset();
+    pb.v2 = true;
+    pb.nconst = 1 + rndn(8);
+    for (uint32_t i = 0; i < pb.nconst; i++)
+        for (int c = 0; c < 4; c++) pb.consts[i][c] = rndn(2) ? special(rnd()) : frand(-3.0f, 3.0f);
+    for (uint32_t i = 0; i < 6; i++)
+        for (int c = 0; c < 4; c++) pb.consts[pb.nconst + i][c] = (float)i;
+    pb.temps = 2 + rndn(10);
+    pb.varyings = 1 + rndn(4);
+    for (int fs = 0; fs < 2; fs++) {
+        gen_body(fs, 1 + rndn(12), allow_tex);
+        gen_loop(fs, 1 + rndn(12), allow_tex, 0);
+        gen_body(fs, 1 + rndn(12), allow_tex);
+        uint32_t outs = fs ? 1u : 1u + pb.varyings;
+        for (uint32_t o = 0; o < outs; o++)
+            pb_op(fs, FGPU_SOP_MOV, FGPU_DST(FGPU_FILE_OUTPUT, o, 15), FGPU_SRC(FGPU_FILE_TEMP, rndn(pb.temps), XYZW), 0, 0);
+    }
+    pb.temps += 2;
+    pb.nconst += 6;
 }
 
 static void gen_program(bool allow_tex) {
@@ -634,7 +707,7 @@ static void dump_stage(const char* title, const uint32_t* code, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t* w = code + i * 5;
         printf("   %2u %-5s", i, k_op_names[w[0]]);
-        if (w[0] == FGPU_SOP_JMP || w[0] == FGPU_SOP_JZ) printf(" ->%u", w[1]);
+        if (w[0] == FGPU_SOP_JMP || w[0] == FGPU_SOP_JZ || w[0] == FGPU_SOP_LOOP) printf(" ->%u", w[1]);
         else if (w[0] != FGPU_SOP_KILL) printf(" %s%u.%x", files[FGPU_OPERAND_FILE(w[1])], FGPU_OPERAND_INDEX(w[1]), FGPU_DST_MASK(w[1]));
         for (int k = 0; k < 3; k++) {
             if (w[0] == FGPU_SOP_TEX && k == 1) { printf("  unit%u", w[3]); continue; }
@@ -694,7 +767,8 @@ static void shrink(int rounds, uint64_t seed) {
 }
 
 static int fuzz_one(uint32_t id, int rounds) {
-    gen_program(rndn(4) == 0);
+    if (id % 3 == 2) gen_loop_program(rndn(3) == 0);
+    else gen_program(rndn(4) == 0);
     const char* why = "";
     if (!pb_finish(&why)) { printf("fuzz %u: generated program rejected: %s\n", id, why); return 1; }
     char name[48];
@@ -704,7 +778,7 @@ static int fuzz_one(uint32_t id, int rounds) {
     uint64_t seed = rng_state;
     int bad = compare_program(&pb.prog, name, rounds, true);
     if (bad && getenv("FGPU_JIT_DUMP")) {
-        if (try_program(rounds, seed)) {
+        if (!pb.v2 && try_program(rounds, seed)) {
             shrink(rounds, seed);
             uint64_t sv = rng_state;
             rng_state = seed;
@@ -817,14 +891,15 @@ static void test_negative(void) {
     CHECK(!fgpu_jit_run_batch(&off, true, b, 0xFF, NULL, NULL, &kept), "no code: run_batch returns false");
     fgpu_jit_set_mode(saved);
 
-    // 3. Too many dependent texture samples: the stage does not compile, the program falls back.
+    // 3. More dependent texture samples than one piece of code can hold: with jumps it works.
+    //    Where that is not allowed: a clean failure, the program falls back.
     why = "";
     {
         pb_reset();
         pb.nconst = 1;
+        pb.consts[0][0] = 0.1f;
         pb_op(0, FGPU_SOP_MOV, DST(OUTPUT, 0, 15), SRC(INPUT, 0, XYZW), 0, 0);
         for (uint32_t i = 0; i < 90; i++) {
-            pb.consts[0][0] = 0.1f;
             pb_op(1, FGPU_SOP_ADD, DST(TEMP, 1, 15), SRC(INPUT, 0, XYZW), SRC(CONST, 0, XYZW), 0);
             pb_op(1, FGPU_SOP_MUL, DST(TEMP, 1, 15), SRC(TEMP, 1, XYZW), SRC(TEMP, 3, XYZW), 0);
             pb_op(1, FGPU_SOP_MOV, DST(TEMP, 3, 15), SRC(TEMP, 2, XYZW), 0, 0);
@@ -832,10 +907,14 @@ static void test_negative(void) {
             pb_op(1, FGPU_SOP_ADD, DST(OUTPUT, 0, 15), SRC(OUTPUT, 0, XYZW), SRC(TEMP, 2, XYZW), 0);
         }
         CHECK(pb_finish(&why), "chained texture program builds");
+        setup_textures();
+        int bad = compare_program(&pb.prog, "90 samples", 40, true);
+        CHECK(bad == 0, "90 dependent texture samples match");
+        fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_NEVER);
         for (int p = 0; p < 2; p++) {
             if (!g_have[p]) continue;
             fgpu_jit_code_t* c = fgpu_jit_compile_stage(&pb.prog, true, k_paths[p], 0, &why);
-            CHECK(c == NULL && strstr(why, "texture"), "90 dependent texture samples: clean failure");
+            CHECK(c == NULL && strstr(why, "texture"), "90 dependent texture samples in one piece: clean failure");
             fgpu_jit_free(c);
         }
         // Through the program interface: the failed stage keeps the interpreter, results stay right.
@@ -860,25 +939,50 @@ static void test_negative(void) {
             CHECK(jp.jit == NULL, "release clears the handle");
             fgpu_jit_set_mode(saved);
         }
+        fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_AUTO);
     }
 
-    // 4. Shader too large for the IR: clean failure.
+    // 4. Shader too large for the IR in one piece: a clean failure, or blocks.
+    for (int huge = 1; huge >= 0; huge--) {
+        pb_reset();
+        pb.nconst = 1;
+        pb.consts[0][0] = 1.0f;
+        for (int fs = 0; fs < 2; fs++) {
+            for (uint32_t i = 0; i < (huge ? 2000u : 400u); i++)
+                pb_op(fs, FGPU_SOP_ATAN2, DST(TEMP, i % 8, 15), SRC(TEMP, (i + 1) % 8, XYZW), SRC(INPUT, 0, XYZW), 0);
+            pb_op(fs, FGPU_SOP_MOV, DST(OUTPUT, 0, 15), SRC(TEMP, 0, XYZW), 0, 0);
+            if (!fs) for (uint32_t o = 1; o <= pb.varyings; o++) pb_op(0, FGPU_SOP_MOV, DST(OUTPUT, o, 15), SRC(TEMP, 0, XYZW), 0, 0);
+        }
+        CHECK(pb_finish(&why), "huge program builds");
+        if (!huge) break;
+        fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_NEVER);
+        for (int p = 0; p < 2; p++) {
+            if (!g_have[p]) continue;
+            fgpu_jit_code_t* c = fgpu_jit_compile_stage(&pb.prog, true, k_paths[p], 0, &why);
+            CHECK(c == NULL, "huge program: clean failure");
+            fgpu_jit_free(c);
+        }
+        fgpu_jit_set_blocks(FGPU_JIT_BLOCKS_AUTO);
+    }
+    CHECK(compare_program(&pb.prog, "large", 8, true) == 0, "large program matches");
+
+    // 5. A loop that never ends for the lanes with in0.x > 0: cut off after as many turns as
+    //    in the interpreter, and the other lanes are not disturbed.
     pb_reset();
+    pb.v2 = true;
     pb.nconst = 1;
-    pb.consts[0][0] = 1.0f;
+    for (int c = 0; c < 4; c++) pb.consts[0][c] = 1.0f;
     for (int fs = 0; fs < 2; fs++) {
-        for (uint32_t i = 0; i < 2000; i++)
-            pb_op(fs, FGPU_SOP_ATAN2, DST(TEMP, i % 8, 15), SRC(TEMP, (i + 1) % 8, XYZW), SRC(INPUT, 0, XYZW), 0);
+        const uint32_t X = FGPU_SWIZZLE(0, 0, 0, 0);
+        pb_op(fs, FGPU_SOP_SLT, DST(TEMP, 1, 1), SRC(INPUT, 0, X), SRC(CONST, 0, X), 0);
+        pb_op(fs, FGPU_SOP_ADD, DST(TEMP, 0, 15), SRC(TEMP, 0, XYZW), SRC(CONST, 0, XYZW), 0);
+        pb_op(fs, FGPU_SOP_JZ, 4, SRC(TEMP, 1, X), 0, 0);
+        pb_op(fs, FGPU_SOP_LOOP, 1, 0, 0, 0);
         pb_op(fs, FGPU_SOP_MOV, DST(OUTPUT, 0, 15), SRC(TEMP, 0, XYZW), 0, 0);
         if (!fs) for (uint32_t o = 1; o <= pb.varyings; o++) pb_op(0, FGPU_SOP_MOV, DST(OUTPUT, o, 15), SRC(TEMP, 0, XYZW), 0, 0);
     }
-    CHECK(pb_finish(&why), "huge program builds");
-    for (int p = 0; p < 2; p++) {
-        if (!g_have[p]) continue;
-        fgpu_jit_code_t* c = fgpu_jit_compile_stage(&pb.prog, true, k_paths[p], 0, &why);
-        CHECK(c == NULL, "huge program: clean failure");
-        fgpu_jit_free(c);
-    }
+    CHECK(pb_finish(&why), "endless program builds");
+    CHECK(compare_program(&pb.prog, "endless", 8, true) == 0, "endless loop is cut off like in the interpreter");
     printf("negative tests done\n");
 }
 

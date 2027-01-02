@@ -89,6 +89,7 @@ static bool bind_target(context_t* c, texture_t** color, texture_t** depth, bool
         uint32_t* p = emit(c, FGPU_OP_BIND_TARGET, 2);
         p[0] = c->sent.color = cs;
         p[1] = c->sent.depth = ds;
+        c->sent.vp[2] = -1;     // BIND_TARGET makes the viewport the whole target, so it has to be sent again
     }
     if (*color) (*color)->serial = c->serial;
     if (*depth) (*depth)->serial = c->serial;

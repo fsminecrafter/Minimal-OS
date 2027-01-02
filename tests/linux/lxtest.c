@@ -470,7 +470,21 @@ static void direction(void) {
     CHECK(lost == 0);
 }
 
+// Uses memory until there is none left. The system stops this program, and only this one.
+static int use_up(void) {
+    size_t mb = 0;
+    for (;; mb++) {
+        char* p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        for (size_t i = 0; i < 1 << 20; i += 4096) p[i] = 1;
+        if (mb % 64 == 0) printf("lxtest: %zu MB used\n", mb);
+    }
+    printf("lxtest: mmap refused more than %zu MB\n", mb);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "use-up")) { setvbuf(stdout, NULL, _IOLBF, 0); return use_up(); }
     snprintf(g_dir, sizeof(g_dir), "%s", argc > 1 ? argv[1] : "/tmp");
     setvbuf(stdout, NULL, _IOLBF, 0);
     memory();

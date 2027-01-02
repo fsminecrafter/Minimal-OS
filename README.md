@@ -321,7 +321,8 @@ makes them from source, once: 15 to 40 minutes. `TOOLS=0` leaves them out, and
 `SDK=1` adds the SDK with `msdk`, which makes windowed apps. See
 [The compiler on the ISO](docs/build-targets.md#the-compiler-on-the-iso).
 `JAVA=1` adds Java 25 (`java`, `javac`). It is the official Java for Linux, which runs
-unchanged: see [Linux programs and Java](docs/linux-programs.md).
+unchanged: see [Linux programs and Java](docs/linux-programs.md). `make pz` gets Project Zomboid
+from your own Steam account for it (work in progress).
 
 This uses the same cross-compiler and `sata256.img` prerequisites above. The
 desktop files and mosWM startup service are installed when `format` is run in

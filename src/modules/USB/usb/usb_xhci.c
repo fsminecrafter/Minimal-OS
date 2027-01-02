@@ -38,6 +38,10 @@
 #define CC_SHORT_PACKET   13u
 
 #define RING_TRBS 256u
+// Reports that a keyboard or mouse can deliver while nobody looks. With a single
+// one, movements and keys were lost whenever the timer interrupt came late.
+#define REPORTS_WAITING 32
+#define REPORT_BYTES 64u
 #define MAX_CONTROLLERS 4
 #define MAX_DEVICES 8
 
@@ -67,7 +71,7 @@ typedef struct {
     ring_t intr;
     uint8_t* out_ctx;
     uint8_t* in_ctx;
-    uint8_t* report;        // one page; report at offset 0
+    uint8_t* report;        // one page: REPORT_BYTES for each of 64 reports
     uint16_t report_size;
     hid_mouse_layout_t mouse;   // valid: report protocol (wheel), else boot
 } xhci_dev_t;
@@ -229,8 +233,9 @@ static bool control(xhci_dev_t* d, uint8_t req_type, uint8_t request, uint16_t v
 }
 
 static void queue_report(xhci_dev_t* d) {
-    memset(d->report, 0, 64);
-    ring_push(&d->intr, (uint64_t)(uintptr_t)d->report, d->report_size,
+    uint8_t* to = d->report + d->intr.index % (4096u / REPORT_BYTES) * REPORT_BYTES;
+    memset(to, 0, REPORT_BYTES);
+    ring_push(&d->intr, (uint64_t)(uintptr_t)to, d->report_size,
               (TRB_NORMAL << 10) | (1u << 5) | (1u << 2));  // IOC, ISP
     d->hc->db[d->slot] = d->dci;
 }
@@ -247,17 +252,20 @@ static void handle_transfer(xhci_t* hc, trb_t* ev) {
     for (int i = 0; i < MAX_DEVICES; i++) {
         xhci_dev_t* d = &g_devs[i];
         if (!d->used || d->hc != hc || d->slot != slot || d->dci != ep) continue;
-        if (code == CC_SUCCESS || code == CC_SHORT_PACKET) {
+        // The event names the transfer, and that its buffer.
+        uint64_t at = (ev->param - (uint64_t)(uintptr_t)d->intr.trbs) / sizeof(trb_t);
+        const uint8_t* report = at < RING_TRBS - 1 ? (const uint8_t*)(uintptr_t)d->intr.trbs[at].param : NULL;
+        if (report && (code == CC_SUCCESS || code == CC_SHORT_PACKET)) {
             if (d->keyboard) {
-                usb_keyboard_process_report((const usb_hid_keyboard_report_t*)d->report);
+                usb_keyboard_process_report((const usb_hid_keyboard_report_t*)report);
             } else if (d->mouse.valid) {
                 uint32_t got = d->report_size - (ev->status & 0xFFFFFFu);  // minus residue
                 uint8_t buttons;
                 int32_t dx, dy, wheel;
-                if (hid_mouse_decode(&d->mouse, d->report, got, &buttons, &dx, &dy, &wheel))
+                if (hid_mouse_decode(&d->mouse, report, got, &buttons, &dx, &dy, &wheel))
                     usb_mouse_process_motion(buttons, dx, dy, wheel);
             } else {
-                usb_mouse_process_report((const usb_hid_mouse_report_t*)d->report);
+                usb_mouse_process_report((const usb_hid_mouse_report_t*)report);
             }
         }
         queue_report(d);
@@ -421,7 +429,7 @@ static bool setup_device(xhci_t* hc, uint32_t port, uint8_t speed) {
     }
 
     d->used = true;
-    queue_report(d);
+    for (int i = 0; i < REPORTS_WAITING; i++) queue_report(d);
     serial_write_str(d->keyboard ? "xhci: USB keyboard ready on port "
                                  : "xhci: USB mouse ready on port ");
     serial_write_dec(port);

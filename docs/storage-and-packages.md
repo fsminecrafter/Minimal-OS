@@ -43,7 +43,9 @@ or MBR type `0x7F`.
 To make a disk boot by itself, use `install` (see
 [Installing](installing.md)).
 
-A folder holds up to 32,768 files, a name has up to 63 bytes, and a file up to 4 GB.
+A folder holds up to 32,768 files, a name has up to 255 bytes, and a file up to 4 GB.
+Programs made for Minimal-OS see the first 63 bytes of a longer name in a folder's list;
+Linux programs see all of it.
 
 ## A drive made on another computer
 

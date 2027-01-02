@@ -235,11 +235,14 @@ static void names(void) {
     CHECK(minimafs_rename("1:/a", "1:/c,d"));
     restart();
     CHECK(same("1:/c,d", 20, 2) && same("1:/a, b,DIR,x.txt", 10, 1));
-    char longest[80] = "1:/", too_long[400] = "1:/";
-    memset(longest + 3, 'n', 63);
-    memset(too_long + 3, 'n', 64);
+    char longest[300] = "1:/", too_long[400] = "1:/";
+    memset(longest + 3, 'n', 255);
+    memset(too_long + 3, 'n', 256);
     CHECK(put(longest, 5, 3) && same(longest, 5, 3));
-    CHECK(!put(too_long, 5, 3) && !minimafs_mkdir(too_long));
+    CHECK(!put(too_long, 5, 3) && !minimafs_mkdir(too_long) && !minimafs_exists(too_long));
+    CHECK(minimafs_rename(longest, "1:/short") && minimafs_rename("1:/short", longest));
+    restart();
+    CHECK(same(longest, 5, 3));
     memset(too_long + 3, 'n', 390);
     CHECK(!put(too_long, 5, 3) && !minimafs_mkdir(too_long) && !minimafs_exists(too_long));
     CHECK(minimafs_mkdir("1:/dir/") && minimafs_is_dir("1:/dir") && minimafs_is_dir("1:/dir/"));

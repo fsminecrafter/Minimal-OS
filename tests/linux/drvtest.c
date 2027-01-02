@@ -76,6 +76,19 @@ int main(int argc, char** argv) {
     char text[8] = "";
     CHECK((f = fopen("/mnt/1/saved/game", "r")) != NULL && fgets(text, 8, f) && !strcmp(text, "saved"));
     if (f) fclose(f);
+    // Names as long as on Linux.
+    char longest[300] = "/mnt/1/saved/", text2[8] = "";
+    memset(longest + 13, 'n', 255);
+    CHECK((f = fopen(longest, "w")) != NULL && fputs("long", f) >= 0 && fclose(f) == 0);
+    CHECK((f = fopen(longest, "r")) != NULL && fgets(text2, 8, f) && !strcmp(text2, "long"));
+    if (f) fclose(f);
+    seen = 0;
+    d = opendir("/mnt/1/saved");
+    for (struct dirent* e; d && (e = readdir(d)) != NULL; ) seen += !strcmp(e->d_name, longest + 13);
+    if (d) closedir(d);
+    CHECK(seen == 1);
+    longest[13 + 255] = 'n';
+    CHECK(fopen(longest, "w") == NULL);
     printf(failed ? "DRVTEST FAIL\n" : "DRVTEST PASS\n");
     return failed;
 }

@@ -117,7 +117,10 @@ the picture decoder.
 - Sound for Linux programs: our own `libasound`, which OpenAL also uses.
 - Folders with up to 32,768 files (the game's map has 12,212 in one), and `tools/mkdisk`,
   which makes a drive of a folder on another computer.
-- Not yet: the game itself. It needs the files of its Linux version.
+- Names of up to 255 bytes, which the game's database library needs.
+- The main menu and the options work, in QEMU and without sound.
+- Not yet: a world, the video behind the menu, the game's sound. They need all files of its
+  Linux version on the drive.
 
 After that, drawing with the graphics card.
 

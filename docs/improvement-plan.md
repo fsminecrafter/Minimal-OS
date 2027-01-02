@@ -118,9 +118,9 @@ the picture decoder.
 - Folders with up to 32,768 files (the game's map has 12,212 in one), and `tools/mkdisk`,
   which makes a drive of a folder on another computer.
 - Names of up to 255 bytes, which the game's database library needs.
-- The main menu and the options work, in QEMU and without sound.
-- Not yet: a world, the video behind the menu, the game's sound. They need all files of its
-  Linux version on the drive.
+- `./build.sh` has it as an option: [linux-programs.md](linux-programs.md#project-zomboid).
+- The menu, saved games, a world and walking around work in VirtualBox.
+- Not yet: a good speed, the video behind the menu, the game's sound.
 
 After that, drawing with the graphics card.
 

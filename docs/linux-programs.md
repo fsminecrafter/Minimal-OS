@@ -91,6 +91,39 @@ at the same time, also next to those of Minimal-OS.
 It has no recording, no mixer (`snd_mixer_*`), and no `mmap` access: programs are told so and
 write their sound with `snd_pcm_writei`.
 
+## Project Zomboid
+
+Work in progress: the menu, saved games and walking around work, slowly and without the
+graphics card. You need to own the game on Steam.
+
+Tick **Project Zomboid** in `./build.sh`, or:
+
+```bash
+make pz PZ_USER=your-steam-name
+```
+
+This downloads Steam's own `steamcmd`, which asks for your password, and for a Steam Guard
+code if you use that. Our script never sees them. Steam usually remembers the sign-in for the
+next time. Then it gets the Linux version of the game and makes the drive `pz.img` of it.
+
+- It needs Linux (or WSL), the package `lib32gcc-s1`, and about 25 GB of free space.
+- All it downloads is in `~/.cache/minimal-os/pz`, with Steam's sign-in. Delete the folder to
+  forget both.
+- An existing `pz.img` is never written again, because your saved games are on it. Move it away
+  to make one with a newer version of the game.
+
+Start it with `make run-pz`, or give the drive to a virtual machine with 7 GB of memory:
+[storage](storage-and-packages.md#a-drive-made-on-another-computer). In the Terminal:
+
+```text
+cd 1:/
+java @play
+```
+
+On a Minimal-OS that is not installed, `root mount sata0 1` first (the name is in `disks`). The
+file `play` on the drive has the options, such as how much memory the game may use. Saved games
+go to `1:/home`. The game runs without a connection to Steam.
+
 ## Running other Linux programs
 
 `run 0:/path/program` starts any of them; the system looks at the file and sees what it

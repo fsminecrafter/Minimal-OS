@@ -361,6 +361,20 @@ build/linuxlibs/libglfw.so.3 build/linuxlibs/libasound.so.2: build/linuxlibs/lib
 build/linuxlibs/libGL.so.1: linuxlibs/build.sh $(wildcard linuxlibs/*/*.[ch]) src/intf/x86_64/fgpu_abi.h src/intf/x86_64/syscall.h
 	linuxlibs/build.sh build/linuxlibs
 
+# Project Zomboid from your own Steam account, on a drive of its own (PZ_DISK):
+#   make pz PZ_USER=name       steamcmd asks for the password. tools/pz/get.sh says more.
+#   make run-pz                the desktop with Java in QEMU, with that drive (1:/ once it is mounted)
+# 'make clean' leaves the drive: saved games are on it.
+PZ_USER ?=
+PZ_DISK ?= pz.img
+.PHONY: pz run-pz
+pz:
+	@tools/pz/get.sh "$(PZ_USER)" "$(PZ_DISK)"
+run-pz:
+	@test -e "$(PZ_DISK)" || { echo "There is no $(PZ_DISK) yet: make pz PZ_USER=your-steam-name"; exit 1; }
+	$(MAKE) JAVA=1 MOSDESK=1 QEMU_SMP=4 QEMU_MEM=7G \
+		QEMU_MORE="-drive id=pz,file=$(PZ_DISK),if=none,format=raw -device ide-hd,drive=pz,bus=ahci.2" run
+
 .PHONY: toolchain tools-payload
 toolchain:
 	@Minimal-OS-SDK/toolchain/build.sh "$(TOOLCHAIN_CACHE)"
@@ -415,6 +429,7 @@ src/resources/%.o: src/resources/%.wav
 # until written) for the installer, and gives the virtual GPU 64 MiB VRAM.
 INSTALL_DISK ?= install-target.img
 INSTALL_DISK_SIZE ?= 8G
+QEMU_MORE ?=
 QEMU_VGA ?= -vga none -device VGA,vgamem_mb=64
 # Must come after '-device ahci,id=ahci' on the command line (it uses bus ahci.1).
 QEMU_INSTALL_DISK = -drive id=disk1,file=$(INSTALL_DISK),if=none,format=raw -device ide-hd,drive=disk1,bus=ahci.1
@@ -439,7 +454,7 @@ QEMU_MEM ?= 1024M
 
 .PHONY: run
 run: build-x86_64 $(INSTALL_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_CPU) -smp $(QEMU_SMP) -cdrom dist/x86_64/kernel.iso -m $(QEMU_MEM) $(QEMU_VGA) -boot d -d guest_errors,int,cpu_reset,unimp -D qemu.log -serial stdio -device piix3-usb-uhci,id=uhci -device usb-kbd,bus=uhci.0,port=1 -device usb-mouse,bus=uhci.0,port=2 -audiodev $(QEMU_AUDIO_DRIVER),id=speaker -machine pcspk-audiodev=speaker  -audiodev $(QEMU_AUDIO_DRIVER),id=audio0 $(QEMU_SOUND_DEVICE) -device ahci,id=ahci -drive id=disk0,file=sata256.img,if=none,format=raw -device ide-hd,drive=disk0,bus=ahci.0 $(QEMU_INSTALL_DISK) -netdev $(QEMU_NETDEV) -device rtl8139,netdev=net0,mac=52:54:00:12:34:56
+	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_CPU) -smp $(QEMU_SMP) -cdrom dist/x86_64/kernel.iso -m $(QEMU_MEM) $(QEMU_VGA) -boot d -d guest_errors,int,cpu_reset,unimp -D qemu.log -serial stdio -device piix3-usb-uhci,id=uhci -device usb-kbd,bus=uhci.0,port=1 -device usb-mouse,bus=uhci.0,port=2 -audiodev $(QEMU_AUDIO_DRIVER),id=speaker -machine pcspk-audiodev=speaker  -audiodev $(QEMU_AUDIO_DRIVER),id=audio0 $(QEMU_SOUND_DEVICE) -device ahci,id=ahci -drive id=disk0,file=sata256.img,if=none,format=raw -device ide-hd,drive=disk0,bus=ahci.0 $(QEMU_INSTALL_DISK) $(QEMU_MORE) -netdev $(QEMU_NETDEV) -device rtl8139,netdev=net0,mac=52:54:00:12:34:56
 
 # The Farcade Engine dev loop: 8 CPUs (the CPU backend renders on every core) and 8 GiB.
 .PHONY: run-engine
@@ -881,6 +896,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/minimafs_tests
 	bash tests/host/mkdisk_tests.sh build/tests/host/minimafs_tests
 	bash tests/host/gl/run.sh
+	bash tests/host/pz_tests.sh
 
 build/tests/host/audio_stream_tests: tests/host/audio_stream_tests.c src/modules/Audio/audio_streams.c $(header_files)
 	mkdir -p $(dir $@)

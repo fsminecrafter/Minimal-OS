@@ -2,6 +2,7 @@
 *.iso
 *.bin
 *.img
+*.img.part
 *.log
 qemu.log
 ci_serial.log

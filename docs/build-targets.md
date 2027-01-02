@@ -53,6 +53,7 @@ says how to use them.
 | `SDK=1` | Adds the SDK in `0:/sdk` (headers, guides, examples) and `msdk` |
 | `JAVA=1` | Adds Java 25, downloaded ready-made: about 80 MB more on the ISO and 211 MB on the drive. Works with `TOOLS=0` too. See [linux-programs.md](linux-programs.md) |
 | `TOOLS_ADD="work/a.c=/path/a.c"` | Puts files or folders of your own on the drive |
+| `make pz PZ_USER=name` | Gets Project Zomboid from your Steam account and makes the drive `pz.img`. `make run-pz` starts it in QEMU. See [linux-programs.md](linux-programs.md#project-zomboid) |
 | `TOOLCHAIN_CACHE=` | Where the finished compiler is kept: `~/.cache/minimal-os/toolchain` |
 
 The first build makes the compiler from source with the SDK's

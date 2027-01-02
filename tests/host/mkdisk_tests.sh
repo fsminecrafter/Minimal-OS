@@ -14,7 +14,7 @@ for n, size in enumerate([0, 1, 3500, 3800, 3900, 4090, 4096, 8192, 70000, 30000
     open(top + '/file%d.bin' % n, 'wb').write(random.randbytes(size))
 for n in range(3000):
     open(top + '/media/maps/Some Town, KY/chunkdata_%d_%d.bin' % (n // 60, n % 60), 'wb').write(b'%d' % n)
-open(top + '/deep/er/and/deeper/' + 'n' * 63, 'w').write('the longest name')
+open(top + '/deep/er/and/deeper/' + 'n' * 255, 'w').write('the longest name')
 open(top + '/Umlaut \u00e4,DIR,x.txt', 'w').write('commas')
 os.symlink('file3.bin', top + '/link.so')
 END
@@ -23,7 +23,7 @@ python3 "$make" "$work/in" "$work/a.img" --free 2M
 mkdir "$work/whole"; cp -r "$work/in/deep" "$work/whole/a"; cp -r "$work/in/empty" "$work/whole/b"
 python3 "$make" --put a="$work/in/deep" --put b="$work/in/empty" "$work/b.img" --free 100K
 "$tests" "$work/b.img" "$work/whole"
-touch "$work/in/$(printf 'n%.0s' {1..64})"; ln -s .. "$work/in/deep/up"
+ln -s .. "$work/in/deep/up"
 if python3 "$make" "$work/in" "$work/c.img" 2> "$work/said"; then echo "mkdisk took what a drive cannot hold"; exit 1; fi
-[ "$(grep -c "up to 63 bytes\|a folder above it" "$work/said")" = 2 ] && [ ! -e "$work/c.img" ]
+[ "$(grep -c "a folder above it" "$work/said")" = 1 ] && [ ! -e "$work/c.img" ]
 echo "mkdisk_tests: all passed"

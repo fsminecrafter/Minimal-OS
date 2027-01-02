@@ -22,13 +22,12 @@
 // ===========================================
 
 #define MINIMAFS_BLOCK_SIZE         4096        // 4KB alignment
-#define MINIMAFS_MAX_FILENAME       256         // Max filename length (metadata)
-#define MINIMAFS_MAX_ENTRY_NAME     64          // Max name in dir entry (keep struct small)
+#define MINIMAFS_MAX_FILENAME       260         // Room for a name; more than an entry has, so that a name cut to it is still too long
+#define MINIMAFS_MAX_ENTRY_NAME     256         // Names have up to 255 bytes, as on Linux
 #define MINIMAFS_MAX_PATH           1024        // Max path length
 #define MINIMAFS_MAX_DRIVES         99          // 0: through 99:
 #define MINIMAFS_MAX_ROOT_ENTRIES   32768       // Max entries per folder: too many for an array on a stack or in the kernel
 #define MINIMAFS_FOLDER_MAX_PARTS   1536        // Blocks a full folder's description can need
-#define MINIMAFS_STORAGE_ENTRIES    64          // Entry slots in the storage descriptor
 #define MINIMAFS_MAGIC              0x4D494E46  // "MINF"
 // Block numbers are 32-bit and 0xFFFFFFFF means "no block", so a volume
 // holds at most 0xFFFFFFFE blocks of 4 KiB: just under 16 TiB.
@@ -80,7 +79,7 @@ typedef struct {
 // ===========================================
 
 typedef struct {
-    char name[MINIMAFS_MAX_ENTRY_NAME];         // Entry name (short)
+    char name[MINIMAFS_MAX_ENTRY_NAME];         // Entry name
     minimafs_filetype_t type;                   // File or directory
     uint32_t block_offset;                      // Where entry starts on disk
     uint32_t block_count;                       // Number of blocks
@@ -128,7 +127,6 @@ typedef struct {
     uint32_t root_block;                        // Root folder.desc block
     
     uint32_t root_entries;                      // Number of root entries
-    minimafs_dir_entry_t entries[MINIMAFS_STORAGE_ENTRIES];
     char filesystem_label[64];                  // Volume label
     
     char created_date[32];                      // Creation date

@@ -1395,7 +1395,7 @@ static int64_t put_statfs(uint64_t user) {
         s[3] = s[4] = d->storage_desc.free_blocks;
     }
     s[5] = s[6] = 1u << 20;
-    s[8] = 63;                                  // f_namelen
+    s[8] = MINIMAFS_MAX_ENTRY_NAME - 1;         // f_namelen
     return lx_put(user, s, 120) ? 0 : -LX_EFAULT;
 }
 

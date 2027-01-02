@@ -39,6 +39,10 @@ first frame is faded in from the last one.
   16:9.
 - With a BIOS and no monitor data, GRUB's "auto" is 640x480. `mos.cfg` asks for
   1024x768 on VirtualBox and VMware.
+- On VirtualBox with three or more processors the last one is never started
+  (`src/impl/kernel/smp.c`): VirtualBox runs the clock on it, and a busy program
+  there nearly stopped the whole system. Give the machine one processor more
+  than you want to use.
 
 ## Startup Order
 

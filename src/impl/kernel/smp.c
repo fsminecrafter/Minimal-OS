@@ -192,6 +192,16 @@ uint32_t smp_start_aps(multiboot2_info_t* mb_info) {
     uint32_t cpu_total = acpi_get_cpu_count();
     uint32_t started = 1; // BSP
 
+    // VirtualBox runs all its timers, which means our clock and every timer
+    // interrupt, on the thread of the last processor, and only when that one
+    // leaves guest code. A busy program there nearly stops the clock, and then
+    // the whole system. So that processor is never started.
+    const char* madt = (const char*)acpi_find_table(mb_info, "APIC", 0);
+    if (cpu_total >= 3 && madt && !memcmp(madt + 10, "VBOX", 4)) {  // OEM id
+        cpu_total--;
+        serial_write_str("SMP: VirtualBox - the last processor is left to its timers\n");
+    }
+
     for (uint32_t i = 0; i < cpu_total && started < MAX_CPUS; i++) {
         const acpi_cpu_t* cpu = acpi_get_cpu(i);
         if (!cpu || cpu->apic_id == g_bsp_apic_id) continue;

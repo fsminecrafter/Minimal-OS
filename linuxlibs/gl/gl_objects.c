@@ -604,18 +604,23 @@ static void copy_cmd(context_t* c, texture_t* s, int sl, int sx, int sy, int w, 
     s->serial = d->serial = c->serial;
 }
 
-void gl_surface_make(context_t* c, texture_t* t, int w, int h, bool mips) {
+bool gl_surface_try(context_t* c, texture_t* t, int w, int h, bool mips) {
     syscall_gpu_request_t r = { .op = SYS_GPU_CREATE_SURFACE, .width = (uint32_t)w, .height = (uint32_t)h,
                                 .format = t->depth ? FGPU_FORMAT_DEPTH32F : FGPU_FORMAT_XRGB8888 };
     mips = mips && !t->depth;
     r.flags = FGPU_SURFACE_SYSTEM_MEMORY | (mips ? FGPU_SURFACE_MIPMAPS : 0) | (t->depth ? (t->stencil ? FGPU_SURFACE_STENCIL : 0) : (t->alpha ? FGPU_SURFACE_ALPHA : 0));
     gl_surface_drop(c, t);
-    if (gl_gpu(&r)) { gl_fail(c, GL_OUT_OF_MEMORY, "no memory for a %dx%d image", w, h); return; }
+    if (gl_gpu(&r)) return false;
     t->surface = r.handle;
     t->w = w;
     t->h = h;
     t->mips = mips;
+    return true;
 }
+void gl_surface_make(context_t* c, texture_t* t, int w, int h, bool mips) {
+    if (!gl_surface_try(c, t, w, h, mips)) gl_fail(c, GL_OUT_OF_MEMORY, "no memory for a %dx%d image", w, h);
+}
+void gl_surface_write(texture_t* t, int level, int w, int h, const uint32_t* px) { rect_io(t, level, 0, 0, w, h, (void*)(uintptr_t)px, (size_t)w * 4, true, false); }
 
 // Room for the smaller levels, keeping level 0.
 static void add_mips(context_t* c, texture_t* t) {
@@ -629,6 +634,7 @@ static void add_mips(context_t* c, texture_t* t) {
 }
 
 static void make_mipmaps(context_t* c, texture_t* t) {
+    if (t->lazy) { gl_lazy_mipmaps(c, t); return; }
     if (!t->surface || t->depth) return;
     add_mips(c, t);
     if (!t->mips) return;
@@ -710,7 +716,7 @@ void glDeleteTextures(GLsizei n, const GLuint* names) {
         if (!t) continue;
         for (int u = 0; u < UNITS; u++) if (c->tex[u] == t) c->tex[u] = &c->tex0;
         detach(c, t);
-        gl_surface_drop(c, t);
+        gl_texture_clear(c, t);
         table_set(&c->shared->textures, names[i], NULL);
         free(t);
     }
@@ -742,6 +748,7 @@ static int level_size(int s, int level) { s >>= level; return s ? s : 1; }
 // Prepares level `level` of w x h texels. False: nothing to fill.
 static bool define_level(context_t* c, texture_t* t, int level, GLenum internal, int w, int h) {
     if (w < 0 || h < 0 || level < 0 || level > 12 || w > MAX_SIZE || h > MAX_SIZE) { gl_fail(c, GL_INVALID_VALUE, "texture of %dx%d, level %d", w, h, level); return false; }
+    if (t->lazy) { if (level) gl_texture_own(c, t); else gl_texture_clear(c, t); }
     if (!level) {
         texture_t want = *t;
         set_format(&want, internal);
@@ -769,11 +776,29 @@ static bool define_level(context_t* c, texture_t* t, int level, GLenum internal,
     return t->mips;
 }
 
+// A whole level with its texels, for a texture that is kept packed (gl_store.c).
+static bool define_lazy(context_t* c, texture_t* t, int level, GLenum internal, int w, int h) {
+    if (w < 1 || h < 1 || level < 0 || w > MAX_SIZE || h > MAX_SIZE) return false;
+    if (level) return t->lazy && !t->generated && level < GL_LEVELS && level_size(t->w, level) == w && level_size(t->h, level) == h;
+    texture_t want = *t;
+    set_format(&want, internal);
+    if (want.depth || !gl_lazy_begin(c, t, w, h)) return false;
+    set_format(t, internal);
+    return true;
+}
+
+// Texels of a level or of a part of it.
+static void put(context_t* c, texture_t* t, int level, int x, int y, int w, int h, uint32_t* px) {
+    if (!t->lazy) { rect_io(t, level, x, y, w, h, px, (size_t)w * 4, true, false); return; }
+    if (level) t->generated = false;
+    if (!gl_lazy_store(c, t, level, px)) gl_fail(c, GL_OUT_OF_MEMORY, "texture upload");
+}
+
 static void fill(context_t* c, texture_t* t, int level, int x, int y, int w, int h, GLenum format, GLenum type, const void* data) {
     if (!data && !c->unpack_buffer) return;
     layout_t l;
     if (!w || !h || !pixel_layout(c, false, format, type, w, h, data, &l)) return;
-    if (level >= 1 && !t->mips) { gl_fail(c, GL_INVALID_OPERATION, "no level %d", level); return; }
+    if (level >= 1 && !t->mips && !t->lazy) { gl_fail(c, GL_INVALID_OPERATION, "no level %d", level); return; }
     if (x < 0 || y < 0 || x + w > level_size(t->w, level) || y + h > level_size(t->h, level)) { gl_fail(c, GL_INVALID_VALUE, "outside of the texture"); return; }
     gl_texture_touch(c, t);
     uint32_t* px = malloc((size_t)w * (size_t)h * 4);
@@ -804,7 +829,7 @@ static void fill(context_t* c, texture_t* t, int level, int x, int y, int w, int
     } else {
         int base = base_format(t->format);
         for (int j = 0; j < h; j++) unpack_row(l.base + (size_t)j * l.pitch, format, type, base, px + (size_t)j * (size_t)w, w);
-        rect_io(t, level, x, y, w, h, px, (size_t)w * 4, true, false);
+        put(c, t, level, x, y, w, h, px);
     }
     free(px);
     if (!level && t->auto_mips) make_mipmaps(c, t);
@@ -819,7 +844,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei
     texture_t* t = target_texture(c, target);
     if (!t) return;
     if (!pixel_bytes(format, type)) ERR(GL_INVALID_ENUM, "glTexImage2D: format 0x%x, type 0x%x", format, type);
-    if (define_level(c, t, level, (GLenum)internal, w, h)) fill(c, t, level, 0, 0, w, h, format, type, data);
+    if (((data || c->unpack_buffer) && define_lazy(c, t, level, (GLenum)internal, w, h)) || define_level(c, t, level, (GLenum)internal, w, h)) fill(c, t, level, 0, 0, w, h, format, type, data);
 }
 void glTexImage1D(GLenum target, GLint level, GLint internal, GLsizei w, GLint border, GLenum format, GLenum type, const void* data) {
     glTexImage2D(target, level, internal, w, 1, border, format, type, data);
@@ -828,6 +853,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GL
     CTX;
     texture_t* t = target_texture(c, target);
     if (!t) return;
+    gl_texture_own(c, t);
     if (!t->surface) ERR(GL_INVALID_OPERATION, "glTexSubImage2D: the texture has no image");
     fill(c, t, level, x, y, w, h, format, type, data);
 }
@@ -879,6 +905,7 @@ void glCopyTexImage2D(GLenum target, GLint level, GLenum internal, GLint x, GLin
 void glCopyTexSubImage2D(GLenum target, GLint level, GLint dx, GLint dy, GLint x, GLint y, GLsizei w, GLsizei h) {
     CTX;
     texture_t* t = target_texture(c, target);
+    if (t) gl_texture_own(c, t);
     if (t && t->surface) copy_in(c, t, level, dx, dy, x, y, w, h);
     else if (t) ERR(GL_INVALID_OPERATION, "the texture has no image");
 }
@@ -941,7 +968,7 @@ static void fill_dxt(context_t* c, texture_t* t, int level, int x, int y, int w,
                 for (int i = 0; i < 4 && bx * 4 + i < w; i++) px[(size_t)(by * 4 + j) * (size_t)w + (size_t)(bx * 4 + i)] = b[j * 4 + i];
         }
     gl_texture_touch(c, t);
-    rect_io(t, level, x, y, w, h, px, (size_t)w * 4, true, false);
+    put(c, t, level, x, y, w, h, px);
     free(px);
     if (!level && t->auto_mips) make_mipmaps(c, t);
 }
@@ -951,12 +978,13 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum format, GLsizei w
     (void)border;
     if (!is_dxt(format)) ERR(GL_INVALID_ENUM, "compressed format 0x%x", format);
     texture_t* t = target_texture(c, target);
-    if (t && define_level(c, t, level, format, w, h)) fill_dxt(c, t, level, 0, 0, w, h, format, size, data);
+    if (t && (((data || c->unpack_buffer) && define_lazy(c, t, level, format, w, h)) || define_level(c, t, level, format, w, h))) fill_dxt(c, t, level, 0, 0, w, h, format, size, data);
 }
 void glCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLsizei size, const void* data) {
     CTX;
     if (!is_dxt(format)) ERR(GL_INVALID_ENUM, "compressed format 0x%x", format);
     texture_t* t = target_texture(c, target);
+    if (t) gl_texture_own(c, t);
     if (t && t->surface && (!level || t->mips)) fill_dxt(c, t, level, x, y, w, h, format, size, data);
 }
 
@@ -1027,7 +1055,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum what, GLint* ou
     if (proxy(target)) { *out = what == GL_TEXTURE_WIDTH ? proxy_w >> level : what == GL_TEXTURE_HEIGHT ? proxy_h >> level : 0; return; }
     texture_t* t = target_texture(c, target);
     *out = 0;
-    if (!t || !t->surface || level >= t->levels || level < 0) return;
+    if (!t || !gl_has_image(t) || level >= t->levels || level < 0) return;
     switch (what) {
         case GL_TEXTURE_WIDTH: *out = level_size(t->w, level); break;
         case GL_TEXTURE_HEIGHT: *out = level_size(t->h, level); break;
@@ -1083,7 +1111,9 @@ static void read_out(context_t* c, texture_t* t, int level, int x, int y, int w,
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void* data) {
     CTX;
     texture_t* t = target_texture(c, target);
-    if (!t || !t->surface || level < 0 || level >= t->levels) return;
+    if (!t || level < 0 || level >= t->levels) return;
+    gl_resident(c, t);
+    if (!t->surface) return;
     read_out(c, t, level, 0, 0, level_size(t->w, level), level_size(t->h, level), false, format, type, data);
 }
 void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* data) {
@@ -1280,6 +1310,7 @@ GLboolean glIsFramebuffer(GLuint name) { CTX0; return name && table_get(&c->fram
 static void attach(context_t* c, GLenum target, GLenum where, texture_t* t, GLint level, GLenum textarget) {
     framebuffer_t* f = target == GL_READ_FRAMEBUFFER ? c->read_fb : c->draw_fb;
     if (f == &c->fb0) ERR(GL_INVALID_OPERATION, "the window has no attachments");
+    if (t && !t->target_use) { gl_texture_own(c, t); t->target_use = true; }
     attach_t a = { t, level, textarget };
     if (where >= GL_COLOR_ATTACHMENT0 && where < GL_COLOR_ATTACHMENT0 + 8) f->color[where - GL_COLOR_ATTACHMENT0] = a;
     else if (where == GL_DEPTH_ATTACHMENT) f->depth = a;

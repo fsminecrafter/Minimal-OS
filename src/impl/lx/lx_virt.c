@@ -246,7 +246,7 @@ static const entry_t* find(const char* c) {
 
 static bool is_folder(const char* c) {
     if (strcmp(c, "/proc/self/fd") == 0 || strcmp(c, "/dev/fd") == 0 ||
-        strcmp(c, "/proc/self/task") == 0) return true;
+        strcmp(c, "/proc/self/task") == 0 || strcmp(c, "/mnt") == 0) return true;
     size_t n = strlen(c);
     for (size_t i = 0; i < ENTRIES; i++)
         if (strncmp(g_entries[i].path, c, n) == 0 && g_entries[i].path[n] == '/') return true;
@@ -254,7 +254,8 @@ static bool is_folder(const char* c) {
 }
 
 static bool is_virtual_path(const char* p) {
-    return strncmp(p, "/proc", 5) == 0 || strncmp(p, "/sys", 4) == 0 || strncmp(p, "/dev", 4) == 0;
+    return strncmp(p, "/proc", 5) == 0 || strncmp(p, "/sys", 4) == 0 || strncmp(p, "/dev", 4) == 0 ||
+           strcmp(p, "/mnt") == 0;
 }
 
 int lx_virt_kind(const char* lpath, bool* is_virtual) {
@@ -343,6 +344,15 @@ uint32_t lx_virt_list(const char* lpath, minimafs_dir_entry_t** out) {
             list[n++].type = MINIMAFS_TYPE_DIR;
         }
         scheduler_unlock(flags);
+        return n;
+    }
+    if (strcmp(c, "/mnt") == 0) {
+        for (uint8_t d = 0; d < MINIMAFS_MAX_DRIVES; d++) {
+            minimafs_drive_t* drive = get_drive(d);
+            if (!drive || !drive->mounted) continue;
+            uint_to_str(d, list[n].name);
+            list[n++].type = MINIMAFS_TYPE_DIR;
+        }
         return n;
     }
     size_t len = strlen(c);

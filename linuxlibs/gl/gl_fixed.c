@@ -581,7 +581,7 @@ static void make_key(context_t* c, ffkey_t* k, bool whole, bool points) {
     for (int i = 0; i < 6; i++) if (c->on.clip[i]) k->clip |= (uint8_t)(1 << i);
     k->points = points && (c->point_att[1] != 0 || c->point_att[2] != 0 || c->point_att[0] != 1);
     for (int i = 0; i < FF_UNITS; i++) {
-        if (!c->on.texture_2d[i] || !c->tex[i]->surface) continue;
+        if (!c->on.texture_2d[i] || !gl_has_image(c->tex[i])) continue;
         const texenv_t* e = &c->env[i];
         const texture_t* t = c->tex[i];
         k->t[i].on = 1;

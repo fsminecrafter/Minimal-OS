@@ -135,6 +135,53 @@ static void s_texture(void) {
         float x = i & 1 ? 0.02f : -0.98f, y = i & 2 ? 0.02f : -0.98f; quad(x, y, x + 0.95f, y + 0.95f);
     }
 }
+// More textures than MOS_GL_TEXTURES_MB has room for: kept packed, unpacked for the draws, and the same after that.
+static uint32_t noise(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 16; }
+static void s_many(void) {
+    enum { N = 128 };
+    static uint32_t px[36][N * N], back[N * N];
+    GLuint name[36];
+    glGenTextures(36, name);
+    glEnable(GL_TEXTURE_2D); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glColor3f(1, 1, 1);
+    for (int i = 0; i < 36; i++) {
+        uint32_t s = (uint32_t)i + 1, v = 0xFF808080u;
+        for (int k = 0; k < N * N; k++) {       // runs, small and large steps, changing alpha
+            uint32_t r = noise(&s);
+            if (i % 6 == 5) v = noise(&s) << 16 | r;
+            else if (r % 7 == 0) v = (r & 64) ? 0 : 0xFF000000u | noise(&s) << 8 | (r & 255);
+            else if (r % 3 == 0) { uint32_t m = r % 5 ? 3 : 15; v = (v & 0xFF000000u) | ((v + ((r & m) << 16 | (r >> 4 & m) << 8 | (r >> 8 & m)) - (m / 2) * 0x010101u) & 0xFFFFFFu); }
+            px[i][k] = v;
+        }
+    }
+    for (int i = 0; i < 36; i++) {
+        glBindTexture(GL_TEXTURE_2D, name[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, i % 3 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, i % 6 == 3 ? GL_RGB : GL_RGBA, N, N, 0, GL_BGRA, GL_UNSIGNED_BYTE, px[i]);
+        if (i % 3 == 1) glGenerateMipmap(GL_TEXTURE_2D);
+        if (i % 3 == 2) for (int l = 1; l <= 7; l++) glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, N >> l, N >> l, 0, GL_BGRA, GL_UNSIGNED_BYTE, px[(i + l) % 36]);
+    }
+    uint32_t part[64];
+    for (int i = 0; i < 64; i++) part[i] = 0xFF00FF00u + (uint32_t)i;
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 36; i++) {
+            glBindTexture(GL_TEXTURE_2D, name[i]);
+            float x = -0.98f + 0.33f * (float)(i % 6), y = -0.98f + 0.33f * (float)(i / 6), u = i % 3 ? 1 : 20.0f / N;
+            glBegin(GL_QUADS); glTexCoord2f(0, 0); glVertex2f(x, y); glTexCoord2f(u, 0); glVertex2f(x + 0.3125f, y); glTexCoord2f(u, u); glVertex2f(x + 0.3125f, y + 0.3125f); glTexCoord2f(0, u); glVertex2f(x, y + 0.3125f); glEnd();
+        }
+        glBindTexture(GL_TEXTURE_2D, name[3]);          // a change of a part, and a new image
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 8, 8, GL_BGRA, GL_UNSIGNED_BYTE, part);
+        glBindTexture(GL_TEXTURE_2D, name[6]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, N, N, 0, GL_BGRA, GL_UNSIGNED_BYTE, px[7 + turn]);
+    }
+    for (int i = 0; i < 36; i++) {
+        if (i % 6 == 3 || i == 6) continue;
+        glBindTexture(GL_TEXTURE_2D, name[i]);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, back);
+        CHECK(!memcmp(back, px[i], sizeof(back)), "texture %d has changed", i);
+    }
+    glDeleteTextures(36, name);
+}
 static void s_mipmap(void) {
     perspective(1, 50); checker(64, GL_RGBA); glEnable(GL_TEXTURE_2D); glGenerateMipmap(GL_TEXTURE_2D); glColor3f(1, 1, 1);
     static const GLenum f[] = { GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_NEAREST };
@@ -311,7 +358,7 @@ static void s_dynamic(void) {          // one buffer that changes between draws
 
 static const struct { const char* name; void (*draw)(void); int allowed; } k_scenes[] = {     // allowed: pixels that may differ
     { "triangle", s_triangle, 60 }, { "primitives", s_primitives, 60 }, { "lines", s_lines, 60 }, { "points", s_points, 60 }, { "depth", s_depth, 60 }, { "cull", s_cull, 60 }, { "blend", s_blend, 60 }, { "mask_scissor", s_mask_scissor, 60 },
-    { "texture", s_texture, 100 }, { "mipmap", s_mipmap, 900 }, { "env", s_env, 60 }, { "combine", s_combine, 60 }, { "light", s_light, 100 }, { "light2", s_light2, 60 }, { "separate", s_separate, 200 }, { "fog", s_fog, 60 }, { "stencil", s_stencil, 60 },
+    { "texture", s_texture, 100 }, { "mipmap", s_mipmap, 900 }, { "many", s_many, 150 }, { "env", s_env, 60 }, { "combine", s_combine, 60 }, { "light", s_light, 100 }, { "light2", s_light2, 60 }, { "separate", s_separate, 200 }, { "fog", s_fog, 60 }, { "stencil", s_stencil, 60 },
     { "alpha_offset", s_alpha_offset, 60 }, { "flat", s_flat, 60 }, { "texgen", s_texgen, 200 }, { "clip", s_clip, 100 }, { "vbo330", s_vbo330, 60 }, { "instanced", s_instanced, 60 }, { "client_arrays", s_client_arrays, 60 }, { "fbo", s_fbo, 60 }, { "blit", s_blit, 200 },
     { "copytex", s_copytex, 60 }, { "formats", s_formats, 60 }, { "dxt", s_dxt, 60 }, { "mandel", s_mandel, 200 }, { "shader_math", s_shader_math, 100 }, { "deriv", s_deriv, 300 }, { "ubo", s_ubo, 60 }, { "half_programs", s_half_programs, 60 }, { "shadow", s_shadow, 60 },
     { "texfetch", s_texfetch, 100 }, { "fragdepth", s_fragdepth, 60 }, { "fragcoord", s_fragcoord, 60 }, { "dynamic", s_dynamic, 60 } };
@@ -332,6 +379,7 @@ static uint8_t image[W * H * 4], want[W * H * 3];
 int main(int argc, char** argv) {
     bool write = argc > 2 && !strcmp(argv[1], "-w");
     const char *dir = write ? argv[2] : argc > 1 ? argv[1] : ".", *only = write ? argv[3] : argc > 2 ? argv[2] : NULL;
+    setenv("MOS_GL_TEXTURES_MB", "1", 1);
     for (size_t i = 0; i < sizeof(k_scenes) / sizeof(k_scenes[0]); i++) {
         scene = k_scenes[i].name;
         if (only && strcmp(only, scene)) continue;

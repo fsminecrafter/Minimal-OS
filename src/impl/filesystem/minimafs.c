@@ -525,18 +525,24 @@ bool minimafs_parse_file_header(const char* data, minimafs_file_metadata_t* meta
 
         if (strncmp(line, "@DATA@", 6) == 0) break;
 
-        if (strstr(line, "@FILETYPE:"))     parse_tag(line,"FILETYPE",   metadata->filetype,       sizeof(metadata->filetype));
-        if (strstr(line, "@FILEFORMAT:"))   parse_tag(line,"FILEFORMAT", metadata->fileformat,     sizeof(metadata->fileformat));
-        if (strstr(line, "@FILELEN:"))      metadata->file_length  = (uint32_t)parse_tag_uint64(line,"FILELEN");
-        if (strstr(line, "@DATALEN:"))      metadata->data_length  = (uint32_t)parse_tag_uint64(line,"DATALEN");
-        if (strstr(line, "@FILENAME:"))     parse_tag(line,"FILENAME",   metadata->filename,       sizeof(metadata->filename));
-        if (strstr(line, "@CREATEDDATE:"))  parse_tag(line,"CREATEDDATE",metadata->created_date,  sizeof(metadata->created_date));
-        if (strstr(line, "@LASTCHANGED:"))  parse_tag(line,"LASTCHANGED",metadata->last_changed,  sizeof(metadata->last_changed));
-        if (strstr(line, "@PARENTFOLDER:")) parse_tag(line,"PARENTFOLDER",metadata->parent_folder,sizeof(metadata->parent_folder));
-        if (strstr(line, "@RUNNABLE:"))     metadata->runnable    = parse_tag_bool(line,"RUNNABLE");
-        if (strstr(line, "@ENTRYPOINT:"))   metadata->entrypoint  = parse_tag_uint64(line,"ENTRYPOINT");
-        if (strstr(line, "@RUNWITH:"))      parse_tag(line,"RUNWITH",    metadata->run_with,       sizeof(metadata->run_with));
-        if (strstr(line, "@HIDDEN:"))       metadata->hidden      = parse_tag_bool(line,"HIDDEN");
+        /* Only what the line starts with: looking for each tag in all that
+         * follows made every stat() search the block over a hundred times. */
+        if (*line == '@') {
+            #define TAG(t) (strncmp(line, "@" t ":", sizeof(t) + 1) == 0)
+            if      (TAG("FILETYPE"))     parse_tag(line,"FILETYPE",   metadata->filetype,       sizeof(metadata->filetype));
+            else if (TAG("FILEFORMAT"))   parse_tag(line,"FILEFORMAT", metadata->fileformat,     sizeof(metadata->fileformat));
+            else if (TAG("FILELEN"))      metadata->file_length  = (uint32_t)parse_tag_uint64(line,"FILELEN");
+            else if (TAG("DATALEN"))      metadata->data_length  = (uint32_t)parse_tag_uint64(line,"DATALEN");
+            else if (TAG("FILENAME"))     parse_tag(line,"FILENAME",   metadata->filename,       sizeof(metadata->filename));
+            else if (TAG("CREATEDDATE"))  parse_tag(line,"CREATEDDATE",metadata->created_date,  sizeof(metadata->created_date));
+            else if (TAG("LASTCHANGED"))  parse_tag(line,"LASTCHANGED",metadata->last_changed,  sizeof(metadata->last_changed));
+            else if (TAG("PARENTFOLDER")) parse_tag(line,"PARENTFOLDER",metadata->parent_folder,sizeof(metadata->parent_folder));
+            else if (TAG("RUNNABLE"))     metadata->runnable    = parse_tag_bool(line,"RUNNABLE");
+            else if (TAG("ENTRYPOINT"))   metadata->entrypoint  = parse_tag_uint64(line,"ENTRYPOINT");
+            else if (TAG("RUNWITH"))      parse_tag(line,"RUNWITH",    metadata->run_with,       sizeof(metadata->run_with));
+            else if (TAG("HIDDEN"))       metadata->hidden      = parse_tag_bool(line,"HIDDEN");
+            #undef TAG
+        }
 
         line = (*line_end == '\n') ? line_end + 1 : line_end;
     }
@@ -610,6 +616,129 @@ static void minimafs_copy_segment(uint8_t* out, uint32_t at, uint32_t room,
  * BLOCK I/O
  * ================================================================ */
 
+/* THE READ CACHE: the parts of the drives read last, in chunks of 64 KB.
+ *
+ * Finding out about a file reads the block its header is in, and a program that
+ * looks at thousands of files does nothing else. Files that were written
+ * together lie together, so a chunk usually answers for many of them, and the
+ * file itself is mostly there already when it is opened next.
+ *
+ * Writes go to the disk at once and into the chunk if there is one. All of it
+ * is used under g_block_io_lock. */
+#define READ_CACHE_BLOCKS MINIMAFS_DMA_BOUNCE_BLOCKS
+#define READ_CACHE_SLOTS  1024          /* 64 MB, on a PC with 2 GB or more */
+#define READ_CACHE_HASH   1024
+typedef struct {
+    uint32_t chunk;                     // block number / READ_CACHE_BLOCKS
+    uint8_t  drive;
+    bool     valid;
+    uint16_t blocks;                    // fewer at the end of the drive
+    int16_t  next;                      // with the same hash
+    int16_t  newer, older;              // by last use
+    uint8_t* data;
+} read_cache_slot_t;
+static read_cache_slot_t g_read_cache[READ_CACHE_SLOTS];
+static int16_t  g_read_cache_hash[READ_CACHE_HASH];         // slot + 1; 0 = none
+static int16_t  g_read_cache_newest = -1, g_read_cache_last = -1;
+static uint32_t g_read_cache_used, g_read_cache_room;
+
+static uint32_t read_cache_hash(uint8_t drive, uint32_t chunk) {
+    return (chunk ^ chunk >> 10 ^ (uint32_t)drive * 37u) % READ_CACHE_HASH;
+}
+static void read_cache_unlink(int16_t i) {
+    read_cache_slot_t* s = &g_read_cache[i];
+    if (s->newer >= 0) g_read_cache[s->newer].older = s->older; else g_read_cache_newest = s->older;
+    if (s->older >= 0) g_read_cache[s->older].newer = s->newer; else g_read_cache_last = s->newer;
+}
+static void read_cache_to_front(int16_t i) {
+    read_cache_slot_t* s = &g_read_cache[i];
+    s->newer = -1;
+    s->older = g_read_cache_newest;
+    if (s->older >= 0) g_read_cache[s->older].newer = i; else g_read_cache_last = i;
+    g_read_cache_newest = i;
+}
+static read_cache_slot_t* read_cache_find(uint8_t drive, uint32_t chunk) {
+    for (int16_t i = g_read_cache_hash[read_cache_hash(drive, chunk)]; i; i = g_read_cache[i - 1].next)
+        if (g_read_cache[i - 1].chunk == chunk && g_read_cache[i - 1].drive == drive) return &g_read_cache[i - 1];
+    return NULL;
+}
+static void read_cache_drop(read_cache_slot_t* s) {
+    int16_t i = (int16_t)(s - g_read_cache) + 1;
+    int16_t* at = &g_read_cache_hash[read_cache_hash(s->drive, s->chunk)];
+    while (*at && *at != i) at = &g_read_cache[*at - 1].next;
+    if (*at) *at = s->next;
+    s->valid = false;
+}
+static void read_cache_forget_drive(uint8_t drive) {
+    MFS_LOCK(g_block_io_lock);
+    for (uint32_t i = 0; i < g_read_cache_used; i++)
+        if (g_read_cache[i].valid && g_read_cache[i].drive == drive) read_cache_drop(&g_read_cache[i]);
+    MFS_UNLOCK(g_block_io_lock);
+}
+/* A slot to fill: a new one while there is room, else the one not used for longest. */
+static read_cache_slot_t* read_cache_slot(void) {
+    if (!g_read_cache_room) {
+        /* A 32nd of the memory. */
+        uint64_t slots = pmm_total_pages() / 32u / READ_CACHE_BLOCKS;
+        g_read_cache_room = slots < 16 ? 16 : slots > READ_CACHE_SLOTS ? READ_CACHE_SLOTS : (uint32_t)slots;
+    }
+    int16_t i;
+    if (g_read_cache_used < g_read_cache_room) {
+        uint8_t* data = (uint8_t*)alloc_unzeroed(READ_CACHE_BLOCKS * MINIMAFS_BLOCK_SIZE);
+        if (data) {
+            i = (int16_t)g_read_cache_used++;
+            g_read_cache[i].data = data;
+            g_read_cache[i].valid = false;
+            read_cache_to_front(i);
+            return &g_read_cache[i];
+        }
+        if (g_read_cache_used) g_read_cache_room = g_read_cache_used;       // memory is short: no more
+    }
+    i = g_read_cache_last;
+    if (i < 0) return NULL;
+    if (g_read_cache[i].valid) read_cache_drop(&g_read_cache[i]);
+    read_cache_unlink(i);
+    read_cache_to_front(i);
+    return &g_read_cache[i];
+}
+/* The chunk, read if need be, or NULL: then the blocks have to be read on their own. */
+static read_cache_slot_t* read_cache_get(minimafs_disk_device_t* disk, uint8_t drive, uint32_t chunk, uint8_t* bounce) {
+    read_cache_slot_t* s = read_cache_find(drive, chunk);
+    if (s) {
+        int16_t i = (int16_t)(s - g_read_cache);
+        if (i != g_read_cache_newest) { read_cache_unlink(i); read_cache_to_front(i); }
+        return s;
+    }
+    uint32_t per_block = MINIMAFS_BLOCK_SIZE / disk->sector_size;
+    uint64_t first = (uint64_t)chunk * READ_CACHE_BLOCKS, total = disk->sectors / per_block;
+    if (first >= total) return NULL;
+    uint32_t n = total - first < READ_CACHE_BLOCKS ? (uint32_t)(total - first) : READ_CACHE_BLOCKS;
+    if ((s = read_cache_slot()) == NULL) return NULL;
+    if (!blockdev_read(disk, first * per_block, n * per_block, bounce)) return NULL;
+    memcpy(s->data, bounce, n * MINIMAFS_BLOCK_SIZE);
+    s->drive = drive;
+    s->chunk = chunk;
+    s->blocks = (uint16_t)n;
+    s->valid = true;
+    int16_t* head = &g_read_cache_hash[read_cache_hash(drive, chunk)];
+    s->next = *head;
+    *head = (int16_t)(s - g_read_cache) + 1;
+    return s;
+}
+/* What is written replaces what is cached; `in` is NULL when the write failed and the disk may have either. */
+static void read_cache_written(uint8_t drive, uint32_t block, uint32_t count, const uint8_t* in) {
+    while (count) {
+        uint32_t at = block % READ_CACHE_BLOCKS, n = READ_CACHE_BLOCKS - at;
+        if (n > count) n = count;
+        read_cache_slot_t* s = read_cache_find(drive, block / READ_CACHE_BLOCKS);
+        if (s && (!in || at + n > s->blocks)) read_cache_drop(s);
+        else if (s) memcpy(s->data + at * MINIMAFS_BLOCK_SIZE, in, n * MINIMAFS_BLOCK_SIZE);
+        if (in) in += n * MINIMAFS_BLOCK_SIZE;
+        block += n;
+        count -= n;
+    }
+}
+
 static bool minimafs_read_blocks(minimafs_drive_t* drive, uint32_t block_num,
                                  uint32_t count, void* buffer) {
     if (!drive || !drive->device_handle) return false;
@@ -624,6 +753,19 @@ static bool minimafs_read_blocks(minimafs_drive_t* drive, uint32_t block_num,
     uint8_t*  bounce    = (uint8_t*)g_dma_bounce[drive->drive_number];
     uint32_t  remaining = count;
     uint32_t  cur_block = block_num;
+
+    /* More than a chunk at once is a large file being read: that goes past the
+     * cache (the disk always has what the cache has). */
+    while (count <= READ_CACHE_BLOCKS && remaining > 0) {
+        uint32_t at = cur_block % READ_CACHE_BLOCKS;
+        read_cache_slot_t* s = read_cache_get(disk, drive->drive_number, cur_block / READ_CACHE_BLOCKS, bounce);
+        if (!s || at >= s->blocks) break;
+        uint32_t n = s->blocks - at < remaining ? s->blocks - at : remaining;
+        memcpy(out, s->data + at * MINIMAFS_BLOCK_SIZE, n * MINIMAFS_BLOCK_SIZE);
+        out       += n * MINIMAFS_BLOCK_SIZE;
+        cur_block += n;
+        remaining -= n;
+    }
 
     while (remaining > 0) {
         uint32_t chunk = (remaining > MINIMAFS_DMA_BOUNCE_BLOCKS) ?
@@ -675,6 +817,7 @@ static bool minimafs_write_blocks(minimafs_drive_t* drive, uint32_t block_num,
         uint32_t sector_count      = chunk * sectors_per_block;
 
         bool ok = blockdev_write(disk, start_sector, sector_count, bounce);
+        read_cache_written(drive->drive_number, cur_block, chunk, ok ? in : NULL);
 
         if (!ok) {
             serial_write_str("MinimaFS: write_blocks AHCI error at block ");
@@ -1109,6 +1252,7 @@ static void folder_forget(uint8_t drive, uint32_t block) {
 }
 
 static void folder_forget_drive(uint8_t drive) {
+    read_cache_forget_drive(drive);
     MFS_LOCK(g_folder_lock);
     for (uint32_t i = 0; i < FOLDER_CACHE_SLOTS; i++)
         if (g_folder_cache[i].drive == drive) g_folder_cache[i].block = 0;
@@ -2770,6 +2914,7 @@ int minimafs_mount(void* device_handle, uint8_t drive_number) {
     }
 
     drive->device_handle = device_handle;
+    folder_forget_drive(drive_number);          // what another disk with this number had
 
 #if MINIMAFS_ENABLE_SELF_TEST
     if (!g_self_test_done[drive_number]) {
@@ -2820,7 +2965,6 @@ int minimafs_mount(void* device_handle, uint8_t drive_number) {
     if (drive->drive_name[0] == '\0')
         sprintf(drive->drive_name, "%u", drive_number);
 
-    folder_forget_drive(drive_number);
     block_alloc_init(drive_number, drive->storage_desc.total_blocks);
     block_alloc_mark_used(drive_number, 0, 1);
     block_alloc_mark_used(drive_number, drive->storage_desc.root_block, 1);

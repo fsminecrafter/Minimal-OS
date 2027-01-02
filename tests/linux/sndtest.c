@@ -1,5 +1,5 @@
 // A Linux program with sound: ALSA, as games and OpenAL use it (docs/linux-programs.md).
-// Two threads play a second each at the same time: 440 Hz (float, 44100 Hz, stereo) and
+// Two threads play a second each at the same time: 440 Hz (float, 44100 Hz, the centre of 5.1 surround) and
 // 1000 Hz (16-bit, 22050 Hz, mono). tools/debug/ci_linux.py listens to what comes out.
 // gcc -O2 sndtest.c -o sndtest libasound.so.2 -lm -lpthread
 #include <math.h>
@@ -38,7 +38,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static snd_pcm_t* output[2];
 
 static void* prepare(int second) {
-    unsigned rate = second ? 22050 : 44100, channels = second ? 1 : 2;
+    unsigned rate = second ? 22050 : 44100, channels = second ? 1 : 6;
     snd_pcm_t* pcm = output[second];
     snd_pcm_hw_params_t* hw;
     CHECK(snd_pcm_hw_params_malloc(&hw) == 0);
@@ -51,7 +51,7 @@ static void* prepare(int second) {
     CHECK(snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, NULL) == 0);
     CHECK(snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, NULL) == 0);
     CHECK(snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer) == 0);
-    CHECK(channels == (second ? 1 : 2) && rate == (second ? 22050 : 44100) && period == 512 && buffer == 2048);
+    CHECK(channels == (second ? 1 : 6) && rate == (second ? 22050 : 44100) && period == 512 && buffer == 2048);
     CHECK(snd_pcm_hw_params(pcm, hw) == 0);
     snd_pcm_hw_params_free(hw);
     CHECK(snd_pcm_state(pcm) == 2 && snd_pcm_avail_update(pcm) == 2048);
@@ -64,12 +64,12 @@ static void* play(void* arg) {
     unsigned rate = second ? 22050 : 44100;
     snd_pcm_t* pcm = output[second];
     double began = now();
-    union { float f[512 * 2]; int16_t s[512]; } part;
+    union { float f[512 * 6]; int16_t s[512]; } part;
     for (unsigned at = 0; at < rate; at += 512) {
         for (unsigned i = 0; i < 512; i++) {
             double v = 0.3 * sin(2 * M_PI * (second ? 1000 : 440) * (at + i) / rate);
             if (second) part.s[i] = (int16_t)(v * 32767);
-            else part.f[i * 2] = part.f[i * 2 + 1] = (float)v;
+            else for (int c = 0; c < 6; c++) part.f[i * 6 + (unsigned)c] = c == 4 ? (float)(v * 1.4142) : 0;
         }
         if (second) {                                               // as OpenAL: waits, then writes
             int w;

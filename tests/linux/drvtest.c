@@ -76,6 +76,16 @@ int main(int argc, char** argv) {
     char text[8] = "";
     CHECK((f = fopen("/mnt/1/saved/game", "r")) != NULL && fgets(text, 8, f) && !strcmp(text, "saved"));
     if (f) fclose(f);
+    // /mnt has the drives. Java asks about every folder on the way to itself.
+    char* real = realpath("/mnt/1/media/..", NULL);
+    CHECK(real && !strcmp(real, "/mnt/1"));
+    free(real);
+    seen = 0;
+    d = opendir("/mnt");
+    for (struct dirent* e; d && (e = readdir(d)) != NULL; ) seen += !strcmp(e->d_name, "1") || !strcmp(e->d_name, "0");
+    if (d) closedir(d);
+    CHECK(seen == 2);
+
     // Names as long as on Linux.
     char longest[300] = "/mnt/1/saved/", text2[8] = "";
     memset(longest + 13, 'n', 255);

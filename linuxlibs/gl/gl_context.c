@@ -174,7 +174,7 @@ static void drop_shared(context_t* c) {
         buffer_t* b = s->buffers.v[i];
         if (b) { gl_trash(c, b->gpu); free(b->data); free(b); }
     }
-    for (GLuint i = 1; i < s->textures.cap; i++) if (s->textures.v[i]) { gl_surface_drop(c, s->textures.v[i]); free(s->textures.v[i]); }
+    for (GLuint i = 1; i < s->textures.cap; i++) if (s->textures.v[i]) { gl_texture_clear(c, s->textures.v[i]); free(s->textures.v[i]); }
     for (GLuint i = 1; i < s->renderbuffers.cap; i++) if (s->renderbuffers.v[i]) { gl_surface_drop(c, s->renderbuffers.v[i]); free(s->renderbuffers.v[i]); }
     for (GLuint i = 1; i < s->samplers.cap; i++) free(s->samplers.v[i]);
     for (GLuint i = 1; i < s->programs.cap; i++)
@@ -183,6 +183,7 @@ static void drop_shared(context_t* c) {
     gl_submit(c);
     free(s->buffers.v); free(s->textures.v); free(s->renderbuffers.v); free(s->samplers.v); free(s->programs.v);
     free(s->is_shader);
+    free(s->scratch);
     free(s);
 }
 

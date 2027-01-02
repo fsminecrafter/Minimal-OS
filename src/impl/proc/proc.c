@@ -147,7 +147,7 @@ static int heap_map_locked(process_t* proc, void* address, size_t length) {
 		uint64_t pde = pd[pd_index];
 		if (!(pde & 1)) return 0;
 		if (pde & (1ULL << 7)) {
-			uint64_t* pt = (uint64_t*)alloc_page_zeroed();
+			uint64_t* pt = (uint64_t*)pmm_try_alloc_pages_zeroed(1);
 			if (!pt) return 0;
 			uint64_t base = pde & 0xFFFFFFE00000ULL;
 			uint64_t flags = pde & 0xFFFULL & ~(1ULL << 7);

@@ -29,6 +29,8 @@ static uint64_t page_bitmap[BITMAP_WORDS];  // 0 = free, 1 = used
 // Nothing that needs a 32-bit physical address or a contiguous run comes
 // from here. Each region has a bitmap of its own on the kernel heap.
 #define PMM_HIGH_REGIONS 8
+// Pages that pmm_try_alloc_page() leaves (16 MiB, less on small machines).
+#define PMM_KERNEL_RESERVE 4096
 typedef struct {
     uintptr_t base;
     size_t pages;
@@ -277,7 +279,12 @@ void* pmm_try_alloc_page(void) {
     // Program memory: RAM above 4 GiB first, so the low pool stays free
     // for what must be low.
     void* page = pmm_take_high();
-    return page ? page : pmm_take(1, false);
+    if (page) return page;
+    // The last of it is the kernel's: its tables, stacks and drivers must
+    // still get pages when a program has used up everything.
+    size_t keep = page_pool_pages / 16;
+    if (keep > PMM_KERNEL_RESERVE) keep = PMM_KERNEL_RESERVE;
+    return page_pool_free > keep ? pmm_take(1, false) : NULL;
 }
 
 void* alloc_page_zeroed(void) {

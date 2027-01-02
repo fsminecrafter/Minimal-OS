@@ -1,7 +1,7 @@
 // libasound.so.2 for Linux programs on Minimal-OS: ALSA's sound output, on SYS_AUDIO_STREAM.
 //
 // One card with one output, "default" (every name opens it). What a program writes is turned
-// into 16-bit sound and goes to a stream of the kernel's mixer, which also changes the rate.
+// into 16-bit stereo (surround sound is mixed down) and goes to a stream of the kernel's mixer, which also changes the rate.
 // There is no recording and no mmap access (programs then use snd_pcm_writei). A stream that
 // runs dry plays silence and goes on with the next sound, so a program never sees an xrun.
 //
@@ -45,7 +45,7 @@ typedef void (*snd_lib_error_handler_t)(const char* file, int line, const char* 
 #endif
 
 enum { RATE, CHANNELS, PERIOD, BUFFER, VALUES };
-static const unsigned long least[VALUES] = { 8000, 1, 64, 1024 }, most[VALUES] = { 96000, 2, SYSCALL_AUDIO_STREAM_FRAMES / 2, SYSCALL_AUDIO_STREAM_FRAMES };
+static const unsigned long least[VALUES] = { 8000, 1, 64, 1024 }, most[VALUES] = { 96000, 8, SYSCALL_AUDIO_STREAM_FRAMES / 2, SYSCALL_AUDIO_STREAM_FRAMES };
 
 struct _snd_pcm_hw_params { unsigned long min[VALUES], max[VALUES]; int format, access; };      // format, access: -1 = any
 struct _snd_pcm_sw_params { unsigned long avail_min, start, stop, silence, silence_size, boundary; int tstamp; };
@@ -77,7 +77,7 @@ static int64_t stream(syscall_audio_stream_t* r, uint32_t op) {
 }
 
 static int64_t k_open(uint32_t rate, uint32_t channels) {
-    syscall_audio_stream_t r = { .rate = rate, .channels = channels };
+    syscall_audio_stream_t r = { .rate = rate, .channels = channels > 2 ? 2 : channels };
     int64_t h = stream(&r, SYS_AUDIO_STREAM_OPEN);
     if (h >= 1 && h <= (int64_t)SYSCALL_AUDIO_STREAMS) return h;
     return (uint64_t)h == (uint64_t)SYS_ERR_BUSY ? -EBUSY : -ENOENT;
@@ -128,6 +128,20 @@ static void to_s16(int format, const void* in, int16_t* out, size_t n) {
             }
             break;
         default: memset(out, 0, n * 2);
+    }
+}
+// Surround sound to stereo, in place. ALSA's order: front left and right, rear left and right, centre,
+// bass (left out, as it is meant for a speaker of its own), side left and right.
+static void to_stereo(int16_t* s, size_t frames, size_t channels) {
+    const int16_t* in = s;
+    for (size_t i = 0; i < frames; i++, in += channels) {
+        int both = channels == 3 ? in[2] : channels > 4 ? in[4] : 0, l = in[0], r = in[1];
+        if (channels > 3) { l += in[2] * 181 / 256; r += in[3] * 181 / 256; }      // 181/256: 3 dB less
+        if (channels > 7) { l += in[6] * 181 / 256; r += in[7] * 181 / 256; }
+        l += both * 181 / 256;
+        r += both * 181 / 256;
+        *s++ = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        *s++ = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
     }
 }
 API int snd_pcm_format_physical_width(snd_pcm_format_t f) { int b = bytes_of(f); return b < 0 ? b : b * 8; }
@@ -477,6 +491,7 @@ API snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t* pcm, const void* data, snd_pcm_u
         int64_t took = 0;
         if (n) {
             to_s16(pcm->hw.format, (const char*)data + done * frame, part, n * channels);
+            if (channels > 2) to_stereo(part, n, channels);
             pthread_mutex_lock(&pcm->lock);
             syscall_audio_stream_t r = { .handle = pcm->handle, .frames = (uint32_t)n, .samples = part };
             took = stream(&r, SYS_AUDIO_STREAM_WRITE);

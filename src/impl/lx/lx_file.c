@@ -284,7 +284,7 @@ static void node_detach(const char* kpath) {
 /* ================================================================ paths */
 
 typedef struct {
-    bool virt;                      // under /proc, /sys or /dev
+    bool virt;                      // under /proc, /sys or /dev, or /mnt itself
     char lpath[LX_PATH];            // "/dir/file"
     char kpath[LX_PATH];            // "0:/dir/file" (unless virt)
 } lx_target_t;
@@ -442,7 +442,8 @@ static int resolve(int dirfd, uint64_t user, bool empty_ok, lx_target_t** out) {
         // /proc/self/exe and the like lead to real files.
         int64_t n = starts(t->lpath, "/proc") ? lx_virt_readlink(t->lpath, in, LX_PATH) : -1;
         if (n > 0 && in[0] == '/') strcpy(t->lpath, in);
-        t->virt = starts(t->lpath, "/proc") || starts(t->lpath, "/sys") || starts(t->lpath, "/dev");
+        t->virt = starts(t->lpath, "/proc") || starts(t->lpath, "/sys") || starts(t->lpath, "/dev") ||
+                  strcmp(t->lpath, "/mnt") == 0;
         if (!t->virt) find_on_disk(t);
     }
     if (in) free_mem(in);
@@ -938,7 +939,8 @@ static int64_t sys_mkdir(int dirfd, uint64_t path) {
     lx_target_t* t;
     int err = resolve(dirfd, path, false, &t);
     if (err) return err;
-    if (t->virt) err = -LX_EPERM;
+    bool v;
+    if (t->virt) err = lx_virt_kind(t->lpath, &v) >= 0 ? -LX_EEXIST : -LX_EPERM;
     else if (root_of_drive(t->kpath) || minimafs_exists(t->kpath)) err = -LX_EEXIST;
     else if (!minimafs_mkdir(t->kpath)) err = -LX_ENOENT;
     free_mem(t);

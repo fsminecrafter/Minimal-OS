@@ -455,6 +455,8 @@ static void draw_one(context_t* c, draw_t* d) {
     if (!p || !p->linked) return;
     if (p->any_builtin) gl_builtins(c, p);
     if (p->p.block_count) gl_program_blocks(c, p);
+    for (int pass = 0; pass < 2; pass++)       // the second finds those that had to go for the others
+        for (int s = 0; s < p->p.samplers && s < (int)FGPU_TEXTURE_UNITS; s++) gl_resident(c, c->tex[p->units[s]]);
     room(c, DRAW_WORDS);
     uint32_t ib = 0, ioff = 0;
     if (!vertices(c, p, d, &ib, &ioff)) return;     // may submit, so it comes first

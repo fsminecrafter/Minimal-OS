@@ -69,6 +69,10 @@ The processor draws everything for now, also on a PC with an NVIDIA card. It use
 cores, and with AVX2 eight pixels at a time, so 2D games and simple 3D are fine and large
 3D scenes are slow.
 
+Textures that are not being drawn are kept packed in the program's own memory, so a game can
+load more of them than would fit unpacked. The ones in use may take a sixth of the computer's
+memory; `MOS_GL_TEXTURES_MB=1024` sets another limit.
+
 `tests/linux/glcube.c` and `tests/linux/GlTest.java` are small complete examples. To build
 a C program on Linux for Minimal-OS:
 
@@ -81,7 +85,7 @@ gcc game.c -Ilinuxlibs/glfw -Ilinuxlibs/gl /tmp/mos/libglfw.so.3 /tmp/mos/libGL.
 
 Programs that use ALSA (`libasound.so.2`) play sound, and so does what is built on it, such
 as OpenAL. Our `libasound` comes with `JAVA=1`. It has one output, `default`, for 8, 16, 24 and
-32-bit and floating-point sound with one or two channels, from 8000 to 96000 Hz. Programs play
+32-bit and floating-point sound with up to eight channels (surround sound is mixed down to stereo), from 8000 to 96000 Hz. Programs play
 at the same time, also next to those of Minimal-OS.
 
 It has no recording, no mixer (`snd_mixer_*`), and no `mmap` access: programs are told so and

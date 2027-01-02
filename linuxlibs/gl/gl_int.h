@@ -32,6 +32,7 @@ typedef struct {
 } buffer_t;
 
 // Textures and renderbuffers.
+#define GL_LEVELS 13            // 4096 to 1
 typedef struct {
     GLuint name;
     GLenum target;
@@ -43,6 +44,11 @@ typedef struct {
     int levels;                 // highest level given + 1
     bool auto_mips;
     uint64_t serial;            // last command buffer that used it
+    // gl_store.c: the image is kept packed, and `surface` is only there while draws use it.
+    bool lazy, generated;       // generated: the smaller levels are made from level 0
+    bool target_use;            // has been attached to a framebuffer
+    int uploads;
+    uint8_t* packed[GL_LEVELS];
     GLint min_filter, mag_filter, wrap_s, wrap_t, wrap_r, base_level, max_level, compare_mode, compare_func;
     GLfloat min_lod, max_lod, lod_bias, aniso, priority, border[4];
 } texture_t;
@@ -116,6 +122,9 @@ typedef struct shared {         // between contexts made with `share`
     table_t buffers, textures, renderbuffers, programs, samplers;   // programs: shaders too
     uint8_t* is_shader;
     GLuint is_shader_cap;
+    size_t lazy_bytes;          // in surfaces of lazy textures
+    uint8_t* scratch;
+    size_t scratch_size;
 } shared_t;
 
 typedef struct { float ambient[4], diffuse[4], specular[4], position[4], direction[3], exponent, cutoff, constant, linear, quadratic; } light_t;
@@ -246,8 +255,19 @@ bool gl_fb_targets(context_t* c, framebuffer_t* fb, texture_t** color, texture_t
 GLenum gl_fb_status(context_t* c, framebuffer_t* fb);
 void gl_texture_defaults(texture_t* t, GLuint name, GLenum target);
 void gl_texture_touch(context_t* c, texture_t* t);      // about to read or write it outside of the command buffer
+bool gl_surface_try(context_t* c, texture_t* t, int w, int h, bool mips);
+void gl_surface_write(texture_t* t, int level, int w, int h, const uint32_t* px);
 buffer_t** gl_buffer_binding(context_t* c, GLenum target);
 int gl_type_bytes(GLenum type);
+
+// gl_store.c
+static inline bool gl_has_image(const texture_t* t) { return t->surface || t->lazy; }
+void gl_texture_clear(context_t* c, texture_t* t);
+bool gl_lazy_begin(context_t* c, texture_t* t, int w, int h);
+bool gl_lazy_store(context_t* c, texture_t* t, int level, const uint32_t* px);
+void gl_lazy_mipmaps(context_t* c, texture_t* t);
+void gl_resident(context_t* c, texture_t* t);
+void gl_texture_own(context_t* c, texture_t* t);
 
 // gl_program.c
 bool gl_link(context_t* c, program_t* p);

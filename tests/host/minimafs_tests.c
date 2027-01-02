@@ -32,6 +32,7 @@ void* alloc_pages_zeroed(size_t n) {     // asked for once per drive and start
     CHECK(n <= 16);
     return memset(pages, 0, sizeof(pages));
 }
+size_t pmm_total_pages(void) { return 16384; }        // room for 32 chunks in the read cache
 void free_pages(void* p, size_t n) { (void)p; (void)n; }
 bool blockdev_read(blockdev_t* d, uint64_t lba, uint32_t n, void* out) {
     (void)d; g_reads++;
@@ -224,6 +225,31 @@ static void full_folder(void) {
     CHECK(minimafs_rename("1:/all/last", "1:/all/renamed") && !minimafs_exists("1:/all/last") && same("1:/all/renamed", 7000, 2));
     CHECK(minimafs_rename("1:/all/renamed", "1:/renamed") && !minimafs_exists("1:/all/renamed") && same("1:/renamed", 7000, 2));
     CHECK(same("1:/all/first", 5000, 1));
+}
+
+// A program that looks at every file of a folder: most answers come with the last ones,
+// and what is written meanwhile is seen.
+static void looking_around(void) {
+    char p[64];
+    minimafs_stat_t st;
+    fresh();
+    for (uint32_t i = 0; i < 1500; i++) { sprintf(p, "1:/f%u", i); CHECK(put(p, i % 7000, i)); }
+    restart();
+    for (int again = 0; again < 2; again++) {
+        g_reads = 0;
+        for (uint32_t i = 0; i < 1500; i++) {
+            sprintf(p, "1:/f%u", i);
+            CHECK(minimafs_stat(p, &st) && st.size == i % 7000);
+        }
+        CHECK(g_reads < 400);
+    }
+    for (uint32_t i = 0; i < 1500; i++) {
+        uint32_t k = (uint32_t)rand() % 1500, size = (uint32_t)rand() % 20000;
+        sprintf(p, "1:/f%u", k);
+        CHECK(put(p, size, i) && minimafs_stat(p, &st) && st.size == size && same(p, size, i));
+        if (i % 100 == 0) { restart(); CHECK(same(p, size, i)); }
+    }
+    check_blocks();
 }
 
 static void names(void) {
@@ -472,6 +498,7 @@ int main(int argc, char** argv) {
     srand(argc > 1 ? (unsigned)atoi(argv[1]) : 1);
     big_folder();
     full_folder();
+    looking_around();
     names();
     contents();
     deleted_while_open();

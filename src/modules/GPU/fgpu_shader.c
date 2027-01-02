@@ -61,6 +61,12 @@ static inline float floor_small(float x) {
     return t > x ? t - 1.0f : t;
 }
 
+// x - x^3 / 3! + x^5 / 5! - ... (the JIT uses the same numbers in the same order)
+#define SIN_3  (-1.0f / 6.0f)
+#define SIN_5  (1.0f / 120.0f)
+#define SIN_7  (-1.0f / 5040.0f)
+#define SIN_9  (1.0f / 362880.0f)
+#define SIN_11 (-1.0f / 39916800.0f)
 static inline float m_sin(float x) {
     bool ok = m_abs(x) < 1e7f;          // also false for NaN
     x = ok ? x : 0.0f;
@@ -70,8 +76,7 @@ static inline float m_sin(float x) {
     x = x > M_PI_F / 2 ? M_PI_F - x : x;
     x = x < -M_PI_F / 2 ? -M_PI_F - x : x;
     float x2 = x * x;
-    return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f *
-           (1.0f - x2 / 72.0f * (1.0f - x2 / 110.0f)))));
+    return x * (1.0f + x2 * (SIN_3 + x2 * (SIN_5 + x2 * (SIN_7 + x2 * (SIN_9 + x2 * SIN_11)))));
 }
 
 static inline float m_cos(float x) { return m_sin(x + M_PI_F / 2); }
@@ -772,8 +777,7 @@ static inline v4f vsin(v4f x) {
     x = vsel(x > vsplat(M_PI_F / 2), M_PI_F - x, x);
     x = vsel(x < vsplat(-M_PI_F / 2), -M_PI_F - x, x);
     v4f x2 = x * x;
-    return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f *
-           (1.0f - x2 / 72.0f * (1.0f - x2 / 110.0f)))));
+    return x * (1.0f + x2 * (SIN_3 + x2 * (SIN_5 + x2 * (SIN_7 + x2 * (SIN_9 + x2 * SIN_11)))));
 }
 
 static inline v4f vsmooth(v4f e0, v4f e1, v4f x) {

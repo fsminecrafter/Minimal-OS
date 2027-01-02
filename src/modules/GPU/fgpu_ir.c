@@ -32,7 +32,11 @@ typedef struct {
     src_t killed;       // 1.0 once a KILL hit this thread
     src_t active;       // 1.0 if the thread runs the current instruction
     bool active_known;  // active is 1.0 for every thread (no jump spans pc)
+    bool blocks;        // fgpu_ir_lower_block(): registers start as UNREAD
 } lw_t;
+
+// A register of a block that was neither read nor written yet.
+#define UNREAD 0xFFFFFFFFu
 
 static inline bool is_imm(const lw_t* w, src_t s) {
     return w->ir->code[s.value].op == FGPU_IR_IMM;
@@ -80,7 +84,7 @@ static bool equal_inst(const fgpu_ir_inst_t* a, const fgpu_ir_inst_t* b) {
 }
 
 static bool cse_allowed(uint32_t op) {
-    return op != FGPU_IR_OUTPUT && op != FGPU_IR_DISCARD;
+    return op != FGPU_IR_OUTPUT && op != FGPU_IR_DISCARD && op != FGPU_IR_STORE;
 }
 
 // Appends an instruction, or returns an equal one emitted before.
@@ -225,14 +229,22 @@ static src_t load(lw_t* w, uint32_t op, uint32_t aux) {
 
 /* ------------------------------------------------------------ operands */
 
+// What a temporary or an output holds now; a block loads it the first time.
+static src_t* reg(lw_t* w, bool output, uint32_t index, uint32_t comp) {
+    src_t* r = output ? &w->out[index][comp] : &w->temp[index][comp];
+    if (r->value == UNREAD)
+        *r = load(w, FGPU_IR_HOME, (output ? FGPU_IR_HOME_OUTPUT : FGPU_IR_HOME_TEMP) + FGPU_IR_SLOT(index, comp));
+    return r;
+}
+
 // Component `comp` of a source operand word.
 static src_t read(lw_t* w, uint32_t word, uint32_t comp) {
     uint32_t file = FGPU_OPERAND_FILE(word), index = FGPU_OPERAND_INDEX_EX(word);
     uint32_t k = (FGPU_OPERAND_SWIZZLE(word) >> (2 * comp)) & 3;
     src_t s;
     switch (file) {
-        case FGPU_FILE_TEMP:    s = w->temp[index][k]; break;
-        case FGPU_FILE_OUTPUT:  s = w->out[index][k]; break;
+        case FGPU_FILE_TEMP:    s = *reg(w, false, index, k); break;
+        case FGPU_FILE_OUTPUT:  s = *reg(w, true, index, k); break;
         case FGPU_FILE_INPUT:   s = load(w, FGPU_IR_INPUT, FGPU_IR_SLOT(index, k)); break;
         case FGPU_FILE_SPECIAL: s = load(w, FGPU_IR_SPECIAL, FGPU_IR_SLOT(index, k)); break;
         case FGPU_FILE_UNIFORM: s = load(w, FGPU_IR_UNIFORM, FGPU_IR_SLOT(index, k)); break;
@@ -253,10 +265,10 @@ static src_t read(lw_t* w, uint32_t word, uint32_t comp) {
 }
 
 static void write(lw_t* w, uint32_t d, uint32_t comp, src_t v) {
-    src_t* r = FGPU_OPERAND_FILE(d) == FGPU_FILE_OUTPUT ? &w->out[FGPU_OPERAND_INDEX(d)][comp]
-                                                        : &w->temp[FGPU_OPERAND_INDEX(d)][comp];
+    bool output = FGPU_OPERAND_FILE(d) == FGPU_FILE_OUTPUT;
+    src_t* r = output ? &w->out[FGPU_OPERAND_INDEX(d)][comp] : &w->temp[FGPU_OPERAND_INDEX(d)][comp];
     if (!w->active_known) {
-        src_t sel = op3(w, FGPU_IR_SEL, 3, w->active, v, *r);
+        src_t sel = op3(w, FGPU_IR_SEL, 3, w->active, v, *reg(w, output, FGPU_OPERAND_INDEX(d), comp));
         if (!same(sel, v)) w->ir->selects_for_jumps++;
         v = sel;
     }
@@ -403,7 +415,7 @@ static void lower_inst(lw_t* w, const uint32_t* in) {
             return;
         case FGPU_SOP_JMP:
         case FGPU_SOP_JZ: {
-            src_t take = w->active_known ? imm(w, 1.0f) : w->active;
+            src_t take = w->active_known && !w->blocks ? imm(w, 1.0f) : w->active;
             if (op == FGPU_SOP_JZ)
                 take = op2(w, FGPU_IR_MUL, take, op2(w, FGPU_IR_SEQ, read(w, in[2], 0), imm(w, 0.0f)));
             w->wait = op3(w, FGPU_IR_SEL, 3, take, imm(w, (float)in[1]), w->wait);
@@ -411,7 +423,8 @@ static void lower_inst(lw_t* w, const uint32_t* in) {
         }
         case FGPU_SOP_KILL: {
             src_t k = op2(w, FGPU_IR_SNE, read(w, in[2], 0), imm(w, 0.0f));
-            if (!w->active_known) k = op2(w, FGPU_IR_MUL, k, w->active);
+            if (!w->active_known || w->blocks) k = op2(w, FGPU_IR_MUL, k, w->active);
+            if (w->blocks) w->wait = op3(w, FGPU_IR_SEL, 3, k, imm(w, FGPU_IR_WAIT_NEVER), w->wait);
             w->killed = is_imm(w, w->killed) && imm_of(w, w->killed) == 0.0f
                             ? k : op2(w, FGPU_IR_MAX, w->killed, k);
             return;
@@ -493,7 +506,7 @@ static void lower_inst(lw_t* w, const uint32_t* in) {
 
 /* ---------------------------------------------------------------- DCE */
 
-static bool has_effect(uint32_t op) { return op == FGPU_IR_OUTPUT || op == FGPU_IR_DISCARD; }
+static bool has_effect(uint32_t op) { return op == FGPU_IR_OUTPUT || op == FGPU_IR_DISCARD || op == FGPU_IR_STORE; }
 
 // Drops instructions no output depends on and renumbers the rest.
 static void eliminate(fgpu_ir_t* ir) {
@@ -580,12 +593,196 @@ bool fgpu_ir_lower_ex(fgpu_ir_t* ir, const fgpu_program_t* p, bool fragment, uin
     return true;
 }
 
+/* -------------------------------------------------------------- blocks */
+
+static inline const uint32_t* stage_code(const fgpu_program_t* p, bool fragment, uint32_t* count) {
+    *count = fragment ? p->h.fs_count : p->h.vs_count;
+    return fragment ? p->fs : p->vs;
+}
+
+static inline bool is_jump(uint32_t op) { return op == FGPU_SOP_JMP || op == FGPU_SOP_JZ; }
+
+// Does the instruction look at the neighbours in a 2x2 quad?
+static inline bool uses_quad(uint32_t op) {
+    return op == FGPU_SOP_TEX || op == FGPU_SOP_TEXB || op == FGPU_SOP_DDX || op == FGPU_SOP_DDY;
+}
+
+bool fgpu_ir_wants_blocks(const fgpu_program_t* p, bool fragment) {
+    uint32_t count;
+    const uint32_t* code = stage_code(p, fragment, &count);
+    for (uint32_t pc = 0; pc < count; pc++) {
+        const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
+        if (in[0] == FGPU_SOP_LOOP) return true;
+        // A jump over this much, or a discard before a texture sample.
+        bool kill = in[0] == FGPU_SOP_KILL;
+        if (!is_jump(in[0]) && !kill) continue;
+        uint32_t cost = 0, end = kill ? count : in[1], enough = kill ? 30 : 60;
+        for (uint32_t k = pc + 1; k < end && cost < enough; k++) {
+            uint32_t op = code[(size_t)k * FGPU_SHADER_INSTRUCTION_WORDS];
+            cost += op == FGPU_SOP_TEX || (op >= FGPU_SOP_TEXL && op <= FGPU_SOP_TEXS) ? 30 : 1;
+        }
+        if (cost >= enough) return true;
+    }
+    return false;
+}
+
+// Marks the components of a temporary that source word `word` reads for the components `need`.
+static void mark_read(uint32_t word, uint32_t need, const uint8_t* written, uint32_t* shared) {
+    if (FGPU_OPERAND_FILE(word) != FGPU_FILE_TEMP) return;
+    uint32_t index = FGPU_OPERAND_INDEX_EX(word);
+    if (index >= FGPU_GL_MAX_TEMPS) return;     // a word the instruction does not use
+    for (uint32_t c = 0; c < 4; c++) {
+        if (!(need & (1u << c))) continue;
+        uint32_t k = (FGPU_OPERAND_SWIZZLE(word) >> (2 * c)) & 3;
+        if (written[index] & (1u << k)) continue;
+        uint32_t bit = FGPU_IR_SLOT(index, k);
+        shared[bit / 32] |= 1u << (bit % 32);
+    }
+}
+
+uint32_t fgpu_ir_split(const fgpu_program_t* p, bool fragment, uint32_t longest,
+                       fgpu_ir_block_t* blocks, uint32_t* shared) {
+    uint32_t count;
+    const uint32_t* code = stage_code(p, fragment, &count);
+    // blocks[i].start is used as "instruction i is jumped to" and blocks[i].end as "the last
+    // LOOP that goes back to i" until the blocks are written: never more of them than i.
+    for (uint32_t i = 0; i <= count; i++) blocks[i] = (fgpu_ir_block_t){ 0, 0, false, false };
+    uint32_t last_quad = 0;
+    for (uint32_t pc = 0; pc < count; pc++) {
+        const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
+        if (is_jump(in[0]) || in[0] == FGPU_SOP_LOOP) blocks[in[1]].start = 1;
+        if (in[0] == FGPU_SOP_LOOP && pc + 1 > blocks[in[1]].end) blocks[in[1]].end = pc + 1;
+        if (uses_quad(in[0])) last_quad = pc + 1;
+    }
+    uint32_t n = 0;
+    uint32_t reach = 0;     // lanes may be waiting for an instruction before this one
+    for (uint32_t pc = 0; pc < count;) {
+        if (blocks[pc].end > reach) reach = blocks[pc].end;
+        fgpu_ir_block_t b = { .start = pc, .masked = reach > pc };
+        for (;;) {
+            const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
+            uint32_t op = in[0];
+            pc++;
+            if (uses_quad(op)) b.exact_writes = b.masked;
+            if (is_jump(op) && in[1] > reach) reach = in[1];
+            // A discarded lane stops, which its neighbours notice if they sample later.
+            if (op == FGPU_SOP_KILL && last_quad > b.start) reach = count;
+            // LOOP stands alone: the code around it counts the turns.
+            if (is_jump(op) || op == FGPU_SOP_KILL || op == FGPU_SOP_LOOP) break;
+            if (pc >= count || blocks[pc].start || pc - b.start >= longest ||
+                code[(size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS] == FGPU_SOP_LOOP) break;
+        }
+        b.end = pc;
+        blocks[n++] = b;
+    }
+    for (uint32_t i = 0; i < FGPU_IR_SHARED_WORDS; i++) shared[i] = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t written[FGPU_GL_MAX_TEMPS];
+        __builtin_memset(written, 0, sizeof(written));
+        for (uint32_t pc = blocks[i].start; pc < blocks[i].end; pc++) {
+            const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
+            uint32_t op = in[0], used = sources_of(op), need = 0xF;
+            if (is_jump(op) || op == FGPU_SOP_LOOP || op == FGPU_SOP_NOP || op == FGPU_SOP_KILL) {
+                if (op == FGPU_SOP_JZ || op == FGPU_SOP_KILL) mark_read(in[2], 1, written, shared);
+                continue;
+            }
+            bool fetch = op >= FGPU_SOP_TEXL && op <= FGPU_SOP_UNIFORM_LOAD;
+            if (fetch) {
+                mark_read(in[2], 3, written, shared);
+                mark_read(in[4], 1, written, shared);
+            } else if (op == FGPU_SOP_TEX || op == FGPU_SOP_BUFFER_LOAD) {
+                mark_read(in[2], 3, written, shared);
+            } else {
+                if (op != FGPU_SOP_DP2 && op != FGPU_SOP_DP3 && op != FGPU_SOP_DP4 && op != FGPU_SOP_CROSS)
+                    need = FGPU_DST_MASK(in[1]);
+                mark_read(in[2], need, written, shared);
+                if (used >= 2) mark_read(in[3], need, written, shared);
+                if (used >= 3) mark_read(in[4], need, written, shared);
+            }
+            // With exact writes, an idle lane still shows the value from before the block.
+            if (FGPU_OPERAND_FILE(in[1]) == FGPU_FILE_TEMP && !blocks[i].exact_writes)
+                written[FGPU_OPERAND_INDEX(in[1])] |= (uint8_t)FGPU_DST_MASK(in[1]);
+        }
+    }
+    return n;
+}
+
+static void store(lw_t* w, uint32_t slot, src_t v) {
+    fgpu_ir_inst_t in = { .op = FGPU_IR_STORE, .nsrc = 1, .aux = slot };
+    in.src[0] = v;
+    append(w, &in);
+}
+
+// Writes a register back to its slot if the block changed it.
+static void store_back(lw_t* w, uint32_t slot, src_t v, bool select) {
+    if (v.value == UNREAD) return;
+    const fgpu_ir_inst_t* in = &w->ir->code[v.value];
+    if (in->op == FGPU_IR_HOME && in->aux == slot && !v.mods) return;
+    if (select) v = op3(w, FGPU_IR_SEL, 3, w->active, v, load(w, FGPU_IR_HOME, slot));
+    store(w, slot, v);
+}
+
+bool fgpu_ir_lower_block(fgpu_ir_t* ir, const fgpu_program_t* p, bool fragment, uint32_t flags,
+                         const fgpu_ir_block_t* block, const uint32_t* shared, const char** why) {
+    ir->count = 0;
+    ir->flags = flags;
+    ir->fragment = fragment;
+    ir->reg_count = 0;
+    ir->selects_for_jumps = 0;
+    for (uint32_t i = 0; i < FGPU_IR_HASH_WORDS(ir->capacity); i++) ir->hash[i] = 0;
+
+    lw_t w;
+    __builtin_memset(&w, 0, sizeof(w));
+    w.ir = ir;
+    w.p = p;
+    w.exact = (flags & FGPU_IR_EXACT) != 0;
+    w.blocks = true;
+    for (uint32_t t = 0; t < p->h.temp_count; t++)
+        for (uint32_t c = 0; c < 4; c++) w.temp[t][c].value = UNREAD;
+    for (uint32_t o = 0; o < FGPU_BATCH_OUTPUTS; o++)
+        for (uint32_t c = 0; c < 4; c++) w.out[o][c].value = UNREAD;
+    src_t wait = load(&w, FGPU_IR_HOME, FGPU_IR_HOME_WAIT);
+    src_t killed = fragment ? load(&w, FGPU_IR_HOME, FGPU_IR_HOME_KILLED) : imm(&w, 0.0f);
+    w.wait = wait;
+    w.killed = killed;
+    w.active = op2(&w, FGPU_IR_SLE, wait, imm(&w, (float)block->start));
+    w.active_known = !block->exact_writes;
+
+    uint32_t count;
+    const uint32_t* code = stage_code(p, fragment, &count);
+    for (uint32_t pc = block->start; pc < block->end && !w.overflow; pc++) {
+        const uint32_t* in = code + (size_t)pc * FGPU_SHADER_INSTRUCTION_WORDS;
+        if (in[0] == FGPU_SOP_LOOP) {
+            w.wait = op3(&w, FGPU_IR_SEL, 3, w.active, imm(&w, (float)in[1]), w.wait);
+            continue;
+        }
+        if (in[0] >= FGPU_SOP_AND) { *why = "integer operation"; return false; }
+        lower_inst(&w, in);
+    }
+    // Every read of the block is above, so no slot is written before it was loaded.
+    bool select = block->masked && !block->exact_writes;
+    for (uint32_t t = 0; t < p->h.temp_count && !w.overflow; t++)
+        for (uint32_t c = 0; c < 4; c++) {
+            uint32_t bit = FGPU_IR_SLOT(t, c);
+            if (shared[bit / 32] & (1u << (bit % 32)))
+                store_back(&w, FGPU_IR_HOME_TEMP + bit, w.temp[t][c], select);
+        }
+    for (uint32_t o = 0; o < FGPU_BATCH_OUTPUTS && !w.overflow; o++)
+        for (uint32_t c = 0; c < 4; c++)
+            store_back(&w, FGPU_IR_HOME_OUTPUT + FGPU_IR_SLOT(o, c), w.out[o][c], select);
+    if (!same(w.killed, killed)) store(&w, FGPU_IR_HOME_KILLED, w.killed);
+    if (!same(w.wait, wait)) store(&w, FGPU_IR_HOME_WAIT, w.wait);
+    if (w.overflow) { *why = "shader too large for the IR"; return false; }
+    eliminate(ir);
+    return true;
+}
+
 /* -------------------------------------------------- register allocation */
 
 #define MAX_REGS 1024u
 
 static bool needs_reg(uint32_t op) {
-    return op != FGPU_IR_IMM && op != FGPU_IR_OUTPUT && op != FGPU_IR_DISCARD;
+    return op != FGPU_IR_IMM && op != FGPU_IR_OUTPUT && op != FGPU_IR_DISCARD && op != FGPU_IR_STORE;
 }
 
 void fgpu_ir_allocate(fgpu_ir_t* ir) {
@@ -698,6 +895,7 @@ static const char* const k_names[FGPU_IR_OP_COUNT] = {
     [FGPU_IR_BUFFER_LOAD] = "LDG",
     [FGPU_IR_OUTPUT] = "",          [FGPU_IR_DISCARD] = "KIL",      [FGPU_IR_SUB] = "FADD.NEG",
     [FGPU_IR_DIV] = "FDIV",         [FGPU_IR_DDX] = "DDX",          [FGPU_IR_DDY] = "DDY",
+    [FGPU_IR_HOME] = "LDL",         [FGPU_IR_STORE] = "STL",
 };
 
 void fgpu_ir_print(const fgpu_ir_t* ir, void (*line)(void* ctx, const char* text), void* ctx) {

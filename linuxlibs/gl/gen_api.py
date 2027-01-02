@@ -86,18 +86,23 @@ for n in names:
     ret = text(proto)[:-len(n)].strip()
     params = ', '.join(text(p) for p in c.findall('param')) or 'void'
     print('    X(%s, %s, (%s)) \\' % (ret, n, params))
-# The same function under an older name.
+# The same function under an older name. The registry does not say so for these, since a name
+# that was never generated is an error in the new functions only; they do the same here.
+ALSO = {'glBindFramebufferEXT': 'glBindFramebuffer', 'glBindRenderbufferEXT': 'glBindRenderbuffer',
+        'glDeleteTexturesEXT': 'glDeleteTextures', 'glGenTexturesEXT': 'glGenTextures',
+        'glIsTextureEXT': 'glIsTexture'}
 print('\n// Y(result, name, parameters, other name, arguments)\n#define GL_ALIASES(Y) \\')
 for n in names:
     c = commands[n]
     a = c.find('alias')
-    if a is None or a.get('name') not in names:
+    a = a.get('name') if a is not None else ALSO.get(n)
+    if a not in names:
         continue
-    b = commands[a.get('name')]
+    b = commands[a]
     if len(b.findall('param')) != len(c.findall('param')):
         continue
     ret = text(c.find('proto'))[:-len(n)].strip()
     params = ', '.join(text(p) for p in c.findall('param')) or 'void'
     args = ', '.join('(void*)' * ('*' in text(p)) + p.find('name').text for p in c.findall('param'))
-    print('    Y(%s, %s, (%s), %s, (%s)) \\' % (ret, n, params, a.get('name'), args))
+    print('    Y(%s, %s, (%s), %s, (%s)) \\' % (ret, n, params, a, args))
 print('\n#endif')

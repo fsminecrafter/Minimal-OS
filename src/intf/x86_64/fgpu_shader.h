@@ -81,6 +81,12 @@ typedef struct {
     // are unrelated; mipmapped textures then sample level 0. Must be set
     // before every run (nothing resets it).
     uint32_t quad;
+    // Only compiled code with jumps uses these (fgpu_jit_x64.c): its spill area, since
+    // `temp` holds the shader's registers there, and the state of each lane.
+    float scratch[FGPU_GL_MAX_TEMPS * 4][FGPU_LANES];
+    float wait[FGPU_LANES];     // the instruction a lane resumes at
+    float killed[FGPU_LANES];   // 1.0 once the lane was discarded
+    uint32_t loops[FGPU_LANES]; // jumps back so far, one counter per call
 } fgpu_shader_batch_t;
 
 // Zeroes the first `temps` temporaries. Call it before reusing a batch

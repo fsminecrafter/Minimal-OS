@@ -4034,6 +4034,11 @@ void glPrimitiveRestartIndexNV(GLuint index);
     Y(void, glFogCoorddEXT, (GLdouble coord), glFogCoordd, (coord)) \
     Y(void, glFogCoorddvEXT, (const GLdouble *coord), glFogCoorddv, ((void*)coord)) \
     Y(void, glFogCoordPointerEXT, (GLenum type, GLsizei stride, const void *pointer), glFogCoordPointer, (type, stride, (void*)pointer)) \
+    Y(void, glBindFramebufferEXT, (GLenum target, GLuint framebuffer), glBindFramebuffer, (target, framebuffer)) \
+    Y(void, glBindRenderbufferEXT, (GLenum target, GLuint renderbuffer), glBindRenderbuffer, (target, renderbuffer)) \
+    Y(void, glDeleteTexturesEXT, (GLsizei n, const GLuint *textures), glDeleteTextures, (n, (void*)textures)) \
+    Y(void, glGenTexturesEXT, (GLsizei n, GLuint *textures), glGenTextures, (n, (void*)textures)) \
+    Y(GLboolean, glIsTextureEXT, (GLuint texture), glIsTexture, (texture)) \
     Y(void, glBlitFramebufferEXT, (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter), glBlitFramebuffer, (srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter)) \
     Y(void, glRenderbufferStorageMultisampleEXT, (GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height), glRenderbufferStorageMultisample, (target, samples, internalformat, width, height)) \
     Y(GLboolean, glIsRenderbufferEXT, (GLuint renderbuffer), glIsRenderbuffer, (renderbuffer)) \

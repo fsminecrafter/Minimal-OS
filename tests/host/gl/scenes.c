@@ -277,13 +277,13 @@ static void s_client_arrays(void) {
     glTranslatef(60, -15, 0); glScalef(0.3f, 0.3f, 1); glDrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_BYTE, ix, 1);
 }
 static void s_fbo(void) {
-    GLuint fb, tx, rb; glGenFramebuffers(1, &fb); glGenTextures(1, &tx); glGenRenderbuffers(1, &rb); glBindTexture(GL_TEXTURE_2D, tx); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 48, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glBindRenderbuffer(GL_RENDERBUFFER, rb); glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 64, 48);
-    glBindFramebuffer(GL_FRAMEBUFFER, fb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tx, 0); glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
-    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "framebuffer");
+    GLuint fb, tx, rb; glGenFramebuffers(1, &fb); glGenTexturesEXT(1, &tx); glGenRenderbuffers(1, &rb); glBindTexture(GL_TEXTURE_2D, tx); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 48, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glBindRenderbufferEXT(GL_RENDERBUFFER, rb); glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 64, 48);
+    glBindFramebufferEXT(GL_FRAMEBUFFER, fb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tx, 0); glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "framebuffer"); CHECK(glIsTextureEXT(tx), "the EXT names do the same");
     glViewport(0, 0, 64, 48); glClearColor(0, 0, 0.3f, 0.5f); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); glEnable(GL_SCISSOR_TEST); glScissor(4, 2, 50, 40); glEnable(GL_CULL_FACE); s_depth(); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
     glEnable(GL_BLEND); glDisable(GL_DEPTH_TEST); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); glColor4f(1, 1, 1, 0.4f); quad(-0.5f, 0.1f, 0.2f, 0.6f);
-    GLubyte px[4 * 4]; glReadPixels(20, 30, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px); glBindFramebuffer(GL_FRAMEBUFFER, 0); glViewport(0, 0, W, H); glDisable(GL_BLEND); glEnable(GL_TEXTURE_2D); glColor3f(1, 1, 1); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE); glClearColor(0.2f, 0.2f, 0.2f, 1); glClear(GL_COLOR_BUFFER_BIT); quad(-0.9f, -0.9f, 0.9f, 0.3f);
+    GLubyte px[4 * 4]; glReadPixels(20, 30, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px); glBindFramebufferEXT(GL_FRAMEBUFFER, 0); glViewport(0, 0, W, H); glDisable(GL_BLEND); glEnable(GL_TEXTURE_2D); glColor3f(1, 1, 1); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE); glClearColor(0.2f, 0.2f, 0.2f, 1); glClear(GL_COLOR_BUFFER_BIT); quad(-0.9f, -0.9f, 0.9f, 0.3f);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); quad(-0.9f, 0.4f, 0.1f, 0.95f); glDisable(GL_TEXTURE_2D); glDisable(GL_BLEND); glColor4ubv(px); quad(0.3f, 0.5f, 0.9f, 0.9f); glColor3f(px[3] / 255.0f, 0, 0); quad(0.3f, 0.3f, 0.9f, 0.45f);
 }
 static void s_blit(void) {

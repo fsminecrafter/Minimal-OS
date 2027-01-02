@@ -66,6 +66,9 @@ typedef enum {
     FGPU_IR_DIV,        // a / b (IEEE division, no zero special case)
     FGPU_IR_DDX,        // version-2 programs: see FGPU_SOP_DDX
     FGPU_IR_DDY,
+    // Only produced by fgpu_ir_lower_block():
+    FGPU_IR_HOME,       // the value kept in memory slot aux (FGPU_IR_HOME_*)
+    FGPU_IR_STORE,      // memory slot aux = a (no value)
     FGPU_IR_OP_COUNT
 } fgpu_ir_op_t;
 
@@ -76,6 +79,12 @@ typedef enum {
 
 // aux for INPUT / SPECIAL / UNIFORM / OUTPUT: register * 4 + component.
 #define FGPU_IR_SLOT(reg, comp) ((uint32_t)(reg) * 4u + (uint32_t)(comp))
+
+// aux of HOME / STORE: the shader's temporaries, its outputs and the state of a lane.
+#define FGPU_IR_HOME_TEMP   0u
+#define FGPU_IR_HOME_OUTPUT (FGPU_GL_MAX_TEMPS * 4u)
+#define FGPU_IR_HOME_WAIT   (FGPU_IR_HOME_OUTPUT + FGPU_BATCH_OUTPUTS * 4u)
+#define FGPU_IR_HOME_KILLED (FGPU_IR_HOME_WAIT + 1u)
 
 #define FGPU_IR_NEG 1u      // source modifiers, applied abs first, then neg
 #define FGPU_IR_ABS 2u
@@ -136,3 +145,41 @@ void fgpu_ir_allocate(fgpu_ir_t* ir);
 // Writes a listing in SASS-style mnemonics, one line per call of `line`.
 // It shows what the hardware would run; it is not encoded machine code.
 void fgpu_ir_print(const fgpu_ir_t* ir, void (*line)(void* ctx, const char* text), void* ctx);
+
+/*
+ * Lowering block by block, for code with real jumps (the CPU JIT uses it for loops, for
+ * shaders too large for one piece, and for shaders whose jumps skip a lot of work).
+ *
+ * A block is a run of instructions that only its first one is jumped to. Registers that
+ * another block may read live in memory (HOME / STORE) between blocks. Every lane has the
+ * number of the instruction it resumes at (HOME_WAIT): it runs a block if that number is
+ * not past the block's start, as in the interpreter. A jump only changes that number, so
+ * the code around the blocks has two jobs: skip a masked block that no lane runs, and go
+ * back to the start of the loop after a block that ends with FGPU_SOP_LOOP.
+ */
+typedef struct {
+    uint32_t start, end;    // instructions [start, end)
+    bool masked;            // some lanes may not run it
+    bool exact_writes;      // idle lanes keep their registers after every instruction, since
+                            // a level of detail or a derivative looks at the neighbours
+} fgpu_ir_block_t;
+
+// FGPU_IR_HOME_WAIT of lanes that are finished (discarded or not asked for).
+#define FGPU_IR_WAIT_NEVER 1e9f
+
+// Words of the `shared` bit set below: one bit per component of a temporary.
+#define FGPU_IR_SHARED_WORDS ((FGPU_GL_MAX_TEMPS * 4u + 31u) / 32u)
+
+// Splits a stage into blocks of at most `longest` instructions. `blocks` needs room for
+// FGPU_IR_MAX_BLOCKS(count); `shared` gets the components that some block reads before it
+// writes them. Returns the number of blocks.
+#define FGPU_IR_MAX_BLOCKS(instructions) ((instructions) + 1u)
+uint32_t fgpu_ir_split(const fgpu_program_t* p, bool fragment, uint32_t longest,
+                       fgpu_ir_block_t* blocks, uint32_t* shared);
+
+// Lowers one block. ir->capacity, code and hash as for fgpu_ir_lower_ex().
+bool fgpu_ir_lower_block(fgpu_ir_t* ir, const fgpu_program_t* p, bool fragment, uint32_t flags,
+                         const fgpu_ir_block_t* block, const uint32_t* shared, const char** why);
+
+// True if the jumps of a stage skip so much work that real jumps are worth it.
+bool fgpu_ir_wants_blocks(const fgpu_program_t* p, bool fragment);

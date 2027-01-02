@@ -65,11 +65,16 @@ typedef struct {
     uint32_t ir_ops;
     uint32_t spills;        // virtual registers that live in memory
     uint32_t tex_calls;
+    uint32_t blocks;        // 1 if compiled block by block, with jumps
 } fgpu_jit_info_t;
 
 bool fgpu_program_jit_info(const fgpu_program_t* p, bool fragment, fgpu_jit_info_t* out);
 
 /* Test hooks. */
+
+// Whether stages are compiled in one piece or block by block (default AUTO: what suits each).
+typedef enum { FGPU_JIT_BLOCKS_AUTO = 0, FGPU_JIT_BLOCKS_NEVER, FGPU_JIT_BLOCKS_ALWAYS } fgpu_jit_blocks_t;
+void fgpu_jit_set_blocks(fgpu_jit_blocks_t blocks);
 
 // Compiles one stage with an explicit path and a code buffer limit (bytes
 // of machine code; tests use tiny limits to check clean failure). Returns

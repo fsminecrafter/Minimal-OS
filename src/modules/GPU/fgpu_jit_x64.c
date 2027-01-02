@@ -35,7 +35,11 @@
  *    spill area (a compiled shader never needs the interpreter's temps), the
  *    uniforms, and its own constant pool. The only call is the texture
  *    helper, at a fixed address, which clamps every texel access.
- *  - There are no jumps at all: the IR is if-converted.
+ *  - A stage is usually one piece without jumps: the IR is if-converted. A stage
+ *    with loops, a very large one and one whose jumps skip a lot of work is
+ *    compiled block by block instead (gen_blocks): the shader's registers
+ *    that several blocks use live in the batch's temp rows, the spill area is
+ *    `scratch`, and a block that no lane runs is jumped over.
  *  - Registers: xmm0 = blend mask (SSE blendvps), xmm1..8 hold IR values
  *    (virtual registers 0..7 of fgpu_ir_allocate; higher ones live in
  *    spill slots), xmm9..15 are scratch. SSE uses VEX-free two-operand
@@ -157,8 +161,9 @@ static fgpu_jit_mode_t resolve_mode(fgpu_jit_mode_t m) {
 
 /* -------------------------------------------------------------- emitter */
 
-#define MAX_CONSTS 1024u
-#define MAX_FIXUPS 16384u
+#define MAX_CONSTS 4096u
+#define MAX_FIXUPS 16384u             // in one piece
+#define MAX_FIXUPS_BLOCKS 262144u     // block by block
 #define IR_CAPACITY 16384u
 #define MAX_TEX 64u
 
@@ -175,9 +180,9 @@ typedef struct {
     bool fail;
     const char* why;
     bool avx;
-    uint32_t nconst, nfix;
+    uint32_t nconst, nfix, max_fix;
+    fix_t* fix;
     uint32_t consts[MAX_CONSTS];
-    fix_t fix[MAX_FIXUPS];
 } em_t;
 
 static void efail(em_t* e, const char* why) {
@@ -244,7 +249,7 @@ static void emit(em_t* e, opd_t o, int reg, int vvvv, loc_t rm, int imm, bool ha
             break;
         default:
             put8(e, ((reg & 7) << 3) | 5);                      // [rip + disp32], patched later
-            if (e->nfix >= MAX_FIXUPS) { efail(e, "too many constant references"); break; }
+            if (e->nfix >= e->max_fix) { efail(e, "too many constant references"); break; }
             e->fix[e->nfix++] = (fix_t){ e->n, (uint32_t)rm.disp, has_imm ? 1 : 0 };
             put32(e, 0);
             break;
@@ -262,6 +267,7 @@ static const opd_t OP_CMPPS = { 0, 1, 0xC2 }, OP_SHUFPS = { 0, 1, 0xC6 }, OP_MOV
 static const opd_t OP_CVTTPS2DQ = { 2, 1, 0x5B }, OP_CVTDQ2PS = { 0, 1, 0x5B };
 static const opd_t OP_PADDD = { 1, 1, 0xFE }, OP_PSUBD = { 1, 1, 0xFA }, OP_PSHIFT = { 1, 1, 0x72 };
 static const opd_t OP_BLENDVPS = { 1, 2, 0x14 }, OP_VBLENDVPS = { 1, 3, 0x4A };
+static const opd_t OP_ROUNDPS = { 1, 3, 0x08 };
 static const opd_t OP_MOVSS_LD = { 2, 1, 0x10 }, OP_VBROADCASTSS = { 1, 2, 0x18 };
 
 enum { P_EQ = 0, P_LT = 1, P_LE = 2, P_NEQ = 4, P_NLE = 6 };
@@ -306,6 +312,9 @@ static void sel(em_t* e, int b_io, loc_t a, int mask) {
 
 static void ldk(em_t* e, int d, loc_t k) { ld(e, d, k); }
 
+// d = floor(a) (SSE4.1 roundps).
+static void round_down(em_t* e, int d, int a) { emit(e, OP_ROUNDPS, d, 0, R(a), 9, true); }
+
 /* ------------------------------------------------------- code generator */
 
 #define NSLOT (FGPU_GL_MAX_TEMPS * 4u)
@@ -340,11 +349,22 @@ typedef struct {
     uint32_t ntex;
     texinfo_t tex[MAX_TEX];
     uint32_t spills, tex_calls;
-    int32_t off_temp, off_input, off_special, off_output;
+    uint32_t max_spills, ir_ops;
+    int32_t off_slots;              // the spill area
+    int32_t off_input, off_special, off_output;
     bool have_discard;
 } g_t;
 
-static int32_t slot_off(g_t* g, uint32_t slot) { return g->off_temp + (int32_t)(slot * 32u); }
+// Where a FGPU_IR_HOME / STORE slot is in the batch.
+static int32_t home_off(uint32_t slot) {
+    if (slot == FGPU_IR_HOME_KILLED) return (int32_t)offsetof(fgpu_shader_batch_t, killed);
+    if (slot == FGPU_IR_HOME_WAIT) return (int32_t)offsetof(fgpu_shader_batch_t, wait);
+    if (slot >= FGPU_IR_HOME_OUTPUT)
+        return (int32_t)(offsetof(fgpu_shader_batch_t, output) + (slot - FGPU_IR_HOME_OUTPUT) * 32u);
+    return (int32_t)(offsetof(fgpu_shader_batch_t, temp) + slot * 32u);
+}
+
+static int32_t slot_off(g_t* g, uint32_t slot) { return g->off_slots + (int32_t)(slot * 32u); }
 
 static loc_t vloc(g_t* g, uint32_t v) {
     const fgpu_ir_inst_t* in = &g->ir->code[v];
@@ -419,12 +439,7 @@ static void seq_exp2(em_t* e, int x) {
     v3(e, OP_MINPS, T1, T1, KF(e, 127.0f));         // vmin(x, 127)
     mov(e, T2, T0);
     v3(e, OP_ANDNPS, T2, T2, R(T1));                // x = tiny ? 0 : x
-    v2(e, OP_CVTTPS2DQ, T3, R(T2));
-    v2(e, OP_CVTDQ2PS, T3, R(T3));
-    mov(e, T4, T2);
-    cmp(e, P_LT, T4, T4, R(T3));                    // x < t
-    v3(e, OP_ANDPS, T4, T4, KF(e, 1.0f));
-    v3(e, OP_SUBPS, T3, T3, R(T4));                 // fi = floor(x)
+    round_down(e, T3, T2);                          // fi = floor(x)
     v3(e, OP_SUBPS, T2, T2, R(T3));                 // f = x - fi
     mov(e, T4, T2);
     v3(e, OP_MULPS, T4, T4, KF(e, 0.0001540f));
@@ -505,12 +520,7 @@ static void seq_sin(em_t* e, int x) {
     mov(e, T2, T1);
     v3(e, OP_MULPS, T2, T2, KF(e, 1.0f / (2.0f * PI_F)));
     v3(e, OP_ADDPS, T2, T2, KF(e, 0.5f));
-    v2(e, OP_CVTTPS2DQ, T3, R(T2));
-    v2(e, OP_CVTDQ2PS, T3, R(T3));
-    mov(e, T4, T2);
-    cmp(e, P_LT, T4, T4, R(T3));
-    v3(e, OP_ANDPS, T4, T4, KF(e, 1.0f));
-    v3(e, OP_SUBPS, T3, T3, R(T4));                 // k = floor(x / 2pi + 0.5)
+    round_down(e, T3, T2);                          // k = floor(x / 2pi + 0.5)
     v3(e, OP_MULPS, T3, T3, KF(e, 2.0f * PI_F));
     v3(e, OP_SUBPS, T1, T1, R(T3));                 // x -= k * 2pi
     ldk(e, T2, KF(e, PI_F / 2));
@@ -525,37 +535,18 @@ static void seq_sin(em_t* e, int x) {
     sel(e, T1, R(T3), T2);
     mov(e, T2, T1);
     v3(e, OP_MULPS, T2, T2, R(T1));                 // x2
-    mov(e, T3, T2);
-    v3(e, OP_DIVPS, T3, T3, KF(e, 110.0f));
-    ldk(e, T4, KF(e, 1.0f));
-    v3(e, OP_SUBPS, T4, T4, R(T3));
-    static const float k_div[4] = { 72.0f, 42.0f, 20.0f, 6.0f };
-    for (int i = 0; i < 4; i++) {
-        mov(e, T3, T2);
-        v3(e, OP_DIVPS, T3, T3, KF(e, k_div[i]));
-        v3(e, OP_MULPS, T3, T3, R(T4));
-        ldk(e, T4, KF(e, 1.0f));
-        v3(e, OP_SUBPS, T4, T4, R(T3));
+    static const float k_sin[5] = { -1.0f / 39916800.0f, 1.0f / 362880.0f, -1.0f / 5040.0f, 1.0f / 120.0f, -1.0f / 6.0f };
+    ldk(e, T4, KF(e, k_sin[0]));
+    for (int i = 1; i < 6; i++) {
+        v3(e, OP_MULPS, T4, T4, R(T2));
+        v3(e, OP_ADDPS, T4, T4, KF(e, i < 5 ? k_sin[i] : 1.0f));
     }
     v3(e, OP_MULPS, R_D, T1, R(T4));
 }
 
 static void seq_floor(em_t* e, int x) {
-    const int T0 = R_T0, T1 = R_T1, T2 = R_T2, T3 = R_T3;
-    mov(e, T0, x);
-    v3(e, OP_ANDPS, T0, T0, KB(e, 0x7FFFFFFFu));
-    cmp(e, P_LT, T0, T0, KF(e, 8388608.0f));        // |x| < 2^23
-    mov(e, T1, x);
-    v3(e, OP_ANDPS, T1, T1, R(T0));
-    v2(e, OP_CVTTPS2DQ, T1, R(T1));
-    v2(e, OP_CVTDQ2PS, T1, R(T1));                  // t = (float)(int)x
-    mov(e, T2, x);
-    cmp(e, P_LT, T2, T2, R(T1));                    // t > x
-    v3(e, OP_ANDPS, T2, T2, KF(e, 1.0f));
-    v3(e, OP_SUBPS, T1, T1, R(T2));
-    mov(e, T3, x);
-    sel(e, T3, R(T1), T0);                          // small ? t : x
-    mov(e, R_D, T3);
+    round_down(e, R_D, x);
+    v3(e, OP_ADDPS, R_D, R_D, KF(e, 0.0f));         // the interpreter makes -0 a 0
 }
 
 /* One IR instruction. */
@@ -791,6 +782,19 @@ static void gen_inst(g_t* g, uint32_t i) {
             finish(g, i, t);
             return;
         }
+        case FGPU_IR_HOME: {
+            if (in->aux > FGPU_IR_HOME_KILLED) { efail(e, "memory slot out of range"); return; }
+            int t = target(g, i, -1);
+            ld(e, t, MEM(RBX, home_off(in->aux)));
+            finish(g, i, t);
+            return;
+        }
+        case FGPU_IR_STORE: {
+            if (in->aux > FGPU_IR_HOME_KILLED) { efail(e, "memory slot out of range"); return; }
+            int r = sreg(g, in->src[0], R_S1);
+            st(e, MEM(RBX, home_off(in->aux)), r);
+            return;
+        }
         case FGPU_IR_OUTPUT: {
             if (in->aux >= FGPU_BATCH_OUTPUTS * 4u) { efail(e, "output out of range"); return; }
             int r = sreg(g, in->src[0], R_S1);
@@ -823,19 +827,121 @@ struct fgpu_jit_code {
     uint32_t width;         // 4 (SSE4.1) or 8 (AVX2) lanes per call
     uint32_t outs;          // output registers the stage writes
     bool fragment;
+    bool blocks;            // compiled block by block: the wrapper sets up the lanes' state
     fgpu_jit_info_t info;
 };
 
-#define CODE_LIMIT_DEFAULT (512u * 1024u)
+#define CODE_LIMIT_DEFAULT (512u * 1024u)       // a stage in one piece
+#define CODE_LIMIT_BLOCKS (4096u * 1024u)       // block by block
 
-fgpu_jit_code_t* fgpu_jit_compile_stage(const fgpu_program_t* p, bool fragment, fgpu_jit_mode_t path,
-                                        uint32_t code_limit, const char** why) {
-    const char* dummy;
-    if (!why) why = &dummy;
-    *why = "";
-    if (path != FGPU_JIT_SSE41 && path != FGPU_JIT_AVX2) { *why = "no path"; return NULL; }
-    if (resolve_mode(path) != path) { *why = "CPU lacks the instruction set"; return NULL; }
-    if (!code_limit || code_limit > CODE_LIMIT_DEFAULT) code_limit = CODE_LIMIT_DEFAULT;
+static fgpu_jit_blocks_t g_blocks = FGPU_JIT_BLOCKS_AUTO;
+
+void fgpu_jit_set_blocks(fgpu_jit_blocks_t b) { g_blocks = b; }
+
+// The code of one piece of IR.
+static void gen_ir(g_t* g, fgpu_ir_t* ir) {
+    em_t* e = g->e;
+    fgpu_ir_allocate(ir);
+    // Last use of every value (the allocator's scratch is gone by now).
+    uint32_t* last = ir->hash;
+    for (uint32_t i = 0; i < ir->count; i++) last[i] = i;
+    for (uint32_t i = 0; i < ir->count; i++)
+        for (uint32_t k = 0; k < ir->code[i].nsrc; k++) last[ir->code[i].src[k].value] = i;
+    g->ir = ir;
+    g->last = last;
+    for (uint32_t r = 0; r < HW_COUNT; r++) g->cur[r] = 0xFFFFFFFFu;
+    g->tex_slot_next = SLOT_TEX_TOP;
+    g->ntex = 0;
+    for (uint32_t i = 0; i < ir->count && !e->fail; i++) gen_inst(g, i);
+    // Spill slots count up from 0, texture results down from SLOT_TEX_TOP: they must not meet.
+    uint32_t spills = ir->reg_count > HW_COUNT ? ir->reg_count - HW_COUNT : 0;
+    if (spills > g->tex_slot_next) efail(e, "spill slots collide with texture results");
+    if (spills > g->max_spills) g->max_spills = spills;
+    g->ir_ops += ir->count;
+}
+
+// A jump (0F xx, or E9 if cc is 0) to `to`, or to a place that patch_jump() fills in.
+static uint32_t jump(em_t* e, uint32_t cc, uint32_t to) {
+    if (cc) { put8(e, 0x0F); put8(e, cc); }
+    else put8(e, 0xE9);
+    uint32_t at = e->n;
+    put32(e, to - (at + 4u));
+    return at;
+}
+
+static void patch_jump(em_t* e, uint32_t at) {
+    if (e->fail) return;
+    uint32_t rel = e->n - (at + 4u);
+    for (int b = 0; b < 4; b++) e->b[at + (uint32_t)b] = (uint8_t)(rel >> (8 * b));
+}
+
+#define CC_E  0x84u
+#define CC_AE 0x83u
+
+/*
+ * A stage block by block (fgpu_ir_split). In front of a block that lanes may jump over:
+ * skip it if no lane is there. A LOOP is a block of its own; its turns are counted in
+ * memory, so that a shader that never ends is cut off like in the interpreter.
+ */
+static bool gen_blocks(g_t* g, fgpu_ir_t* ir, const fgpu_program_t* p, bool fragment,
+                       uint32_t longest, const char** why) {
+    em_t* e = g->e;
+    uint32_t count = fragment ? p->h.fs_count : p->h.vs_count;
+    const uint32_t* code = fragment ? p->fs : p->vs;
+    bool ok = false;
+    uint32_t shared[FGPU_IR_SHARED_WORDS];
+    fgpu_ir_block_t* blocks = (fgpu_ir_block_t*)scratch_alloc(sizeof(*blocks) * FGPU_IR_MAX_BLOCKS(count));
+    uint32_t* at = (uint32_t*)scratch_alloc(sizeof(*at) * count);      // code of the block that starts there
+    if (!blocks || !at) { *why = "out of memory"; goto done; }
+    uint32_t n = fgpu_ir_split(p, fragment, longest, blocks, shared);
+    bool kills = false;
+    for (uint32_t i = 0; i < n && !e->fail; i++) {
+        const fgpu_ir_block_t* b = &blocks[i];
+        const uint32_t* in = code + (size_t)b->start * FGPU_SHADER_INSTRUCTION_WORDS;
+        bool loop = in[0] == FGPU_SOP_LOOP;
+        uint32_t skip = 0, cut = 0;
+        at[b->start] = e->n;
+        if (b->masked || loop) {
+            ld(e, R_T0, MEM(RBX, home_off(FGPU_IR_HOME_WAIT)));
+            cmp(e, P_LE, R_T0, R_T0, KF(e, (float)b->start));
+            emit(e, OP_MOVMSKPS, 0, 0, R(R_T0), 0, false);          // eax
+            put8(e, 0x85); put8(e, 0xC0);                           // test eax, eax
+            skip = jump(e, CC_E, 0);
+        }
+        if (loop) {
+            uint32_t turns = (uint32_t)offsetof(fgpu_shader_batch_t, loops);
+            put8(e, 0xFF); put8(e, 0x83); put32(e, turns);                                  // inc dword [rbx + turns]
+            put8(e, 0x81); put8(e, 0xBB); put32(e, turns); put32(e, FGPU_GL_MAX_LOOPS);     // cmp dword [rbx + turns], max
+            cut = jump(e, CC_AE, 0);
+        }
+        if (!fgpu_ir_lower_block(ir, p, fragment, FGPU_IR_EXACT, b, shared, why)) goto done;
+        gen_ir(g, ir);
+        if (loop) {
+            jump(e, 0, at[in[1]]);
+            patch_jump(e, cut);
+        }
+        if (skip) patch_jump(e, skip);
+        if (code[(size_t)(b->end - 1) * FGPU_SHADER_INSTRUCTION_WORDS] == FGPU_SOP_KILL) kills = true;
+    }
+    if (kills) {
+        ld(e, R_T0, MEM(RBX, home_off(FGPU_IR_HOME_KILLED)));
+        cmp(e, P_NEQ, R_T0, R_T0, KF(e, 0.0f));
+        emit(e, OP_MOVMSKPS, 0, 0, R(R_T0), 0, false);              // eax
+        put8(e, 0x35); put32(e, (1u << g->lanes) - 1u);             // xor eax, all lanes
+        g->have_discard = true;
+    }
+    ok = true;
+done:
+    scratch_free(blocks);
+    scratch_free(at);
+    return ok;
+}
+
+// `longest` = 0: the whole stage in one piece without jumps, else block by block.
+static fgpu_jit_code_t* compile_stage(const fgpu_program_t* p, bool fragment, fgpu_jit_mode_t path,
+                                      uint32_t code_limit, uint32_t longest, const char** why) {
+    uint32_t most = longest ? CODE_LIMIT_BLOCKS : CODE_LIMIT_DEFAULT;
+    if (!code_limit || code_limit > most) code_limit = most;
 
     fgpu_ir_t ir;
     __builtin_memset(&ir, 0, sizeof(ir));
@@ -846,43 +952,38 @@ fgpu_jit_code_t* fgpu_jit_compile_stage(const fgpu_program_t* p, bool fragment, 
     uint8_t* buf = (uint8_t*)scratch_alloc(code_limit);
     g_t* g = (g_t*)scratch_alloc(sizeof(g_t));
     fgpu_jit_code_t* result = NULL;
-    if (!ir.code || !ir.hash || !e || !buf || !g) { *why = "out of memory"; goto done; }
-
-    if (!fgpu_ir_lower_ex(&ir, p, fragment, FGPU_IR_EXACT, why)) goto done;
-    fgpu_ir_allocate(&ir);
-    // Last use of every value (the allocator's scratch is gone by now).
-    uint32_t* last = ir.hash;
-    for (uint32_t i = 0; i < ir.count; i++) last[i] = i;
-    for (uint32_t i = 0; i < ir.count; i++)
-        for (uint32_t k = 0; k < ir.code[i].nsrc; k++) last[ir.code[i].src[k].value] = i;
+    uint32_t max_fix = longest ? MAX_FIXUPS_BLOCKS : MAX_FIXUPS;
+    fix_t* fix = (fix_t*)scratch_alloc(sizeof(fix_t) * max_fix);
+    if (!ir.code || !ir.hash || !e || !buf || !g || !fix) { *why = "out of memory"; goto done; }
 
     __builtin_memset(e, 0, offsetof(em_t, consts));
     e->b = buf;
     e->cap = code_limit;
+    e->fix = fix;
+    e->max_fix = max_fix;
     e->avx = path == FGPU_JIT_AVX2;
     __builtin_memset(g, 0, sizeof(*g));
     g->e = e;
-    g->ir = &ir;
-    g->last = last;
-    for (uint32_t r = 0; r < HW_COUNT; r++) g->cur[r] = 0xFFFFFFFFu;
     g->lanes = e->avx ? 8 : 4;
-    g->tex_slot_next = SLOT_TEX_TOP;
-    g->off_temp = (int32_t)offsetof(fgpu_shader_batch_t, temp);
+    // The spill area: the batch's temp registers, or `scratch` when they hold the shader's own.
+    g->off_slots = (int32_t)(longest ? offsetof(fgpu_shader_batch_t, scratch) : offsetof(fgpu_shader_batch_t, temp));
     g->off_input = (int32_t)offsetof(fgpu_shader_batch_t, input);
     g->off_special = (int32_t)offsetof(fgpu_shader_batch_t, special);
     g->off_output = (int32_t)offsetof(fgpu_shader_batch_t, output);
-    // The spill area is the batch's temp registers.
-    if (NSLOT * 32u > sizeof(((fgpu_shader_batch_t*)0)->temp)) { *why = "batch too small"; goto done; }
+    _Static_assert(NSLOT * 32u <= sizeof(((fgpu_shader_batch_t*)0)->temp) &&
+                   NSLOT * 32u <= sizeof(((fgpu_shader_batch_t*)0)->scratch), "the spill area fits");
 
     // push rbx; push rbp; push r12; mov rbx, rdi; mov rbp, rsi; mov r12, rdx
     put8(e, 0x53); put8(e, 0x55); put8(e, 0x41); put8(e, 0x54);
     put8(e, 0x48); put8(e, 0x89); put8(e, 0xFB);
     put8(e, 0x48); put8(e, 0x89); put8(e, 0xF5);
     put8(e, 0x49); put8(e, 0x89); put8(e, 0xD4);
-    for (uint32_t i = 0; i < ir.count && !e->fail; i++) gen_inst(g, i);
-    // Spill slots count up from 0, texture results down from SLOT_TEX_TOP: they must not meet.
-    if (!e->fail && ir.reg_count > HW_COUNT && ir.reg_count - HW_COUNT > g->tex_slot_next)
-        efail(e, "spill slots collide with texture results");
+    if (longest) {
+        if (!gen_blocks(g, &ir, p, fragment, longest, why)) goto done;
+    } else {
+        if (!fgpu_ir_lower_ex(&ir, p, fragment, FGPU_IR_EXACT, why)) goto done;
+        gen_ir(g, &ir);
+    }
     if (!g->have_discard) { put8(e, 0xB8); put32(e, (1u << g->lanes) - 1u); }   // mov eax, all lanes
     if (e->avx) { put8(e, 0xC5); put8(e, 0xF8); put8(e, 0x77); }                // vzeroupper
     put8(e, 0x41); put8(e, 0x5C); put8(e, 0x5D); put8(e, 0x5B); put8(e, 0xC3);   // pop r12; pop rbp; pop rbx; ret
@@ -925,8 +1026,10 @@ fgpu_jit_code_t* fgpu_jit_compile_stage(const fgpu_program_t* p, bool fragment, 
     result->fragment = fragment;
     result->info.path = (uint32_t)path;
     result->info.code_bytes = total;
-    result->info.ir_ops = ir.count;
-    result->info.spills = ir.reg_count > HW_COUNT ? ir.reg_count - HW_COUNT : 0;
+    result->blocks = longest != 0;
+    result->info.ir_ops = g->ir_ops;
+    result->info.spills = g->max_spills;
+    result->info.blocks = longest != 0;
     result->info.tex_calls = g->tex_calls;
 done:
     scratch_free(ir.code);
@@ -934,7 +1037,29 @@ done:
     scratch_free(e);
     scratch_free(buf);
     scratch_free(g);
+    scratch_free(fix);
     return result;
+}
+
+fgpu_jit_code_t* fgpu_jit_compile_stage(const fgpu_program_t* p, bool fragment, fgpu_jit_mode_t path,
+                                        uint32_t code_limit, const char** why) {
+    const char* dummy;
+    if (!why) why = &dummy;
+    *why = "";
+    if (path != FGPU_JIT_SSE41 && path != FGPU_JIT_AVX2) { *why = "no path"; return NULL; }
+    if (resolve_mode(path) != path) { *why = "CPU lacks the instruction set"; return NULL; }
+
+    // In one piece first, unless jumps skip a lot of work; block by block if that fails,
+    // with shorter blocks if one of them needs too many registers or texture samples.
+    static const uint32_t k_longest[] = { 0, 256, 64, 16 };
+    uint32_t first = g_blocks == FGPU_JIT_BLOCKS_ALWAYS ||
+                     (g_blocks == FGPU_JIT_BLOCKS_AUTO && fgpu_ir_wants_blocks(p, fragment)) ? 1 : 0;
+    uint32_t end = g_blocks == FGPU_JIT_BLOCKS_NEVER ? 1 : sizeof(k_longest) / sizeof(k_longest[0]);
+    for (uint32_t k = first; k < end; k++) {
+        fgpu_jit_code_t* c = compile_stage(p, fragment, path, code_limit, k_longest[k], why);
+        if (c) return c;
+    }
+    return NULL;
 }
 
 void fgpu_jit_free(fgpu_jit_code_t* c) {
@@ -952,6 +1077,18 @@ uint32_t fgpu_jit_run_code(const fgpu_jit_code_t* c, fgpu_shader_batch_t* b, uin
     lanes &= 0xFFu;
     if (!uniforms) uniforms = g_zero_uniforms;
     uint32_t alive = 0;
+    if (c->blocks) {
+        // What the interpreter starts with: default outputs, every lane at instruction 0.
+        for (uint32_t o = 0; o < c->outs; o++)
+            for (int ch = 0; ch < 4; ch++)
+                for (uint32_t l = 0; l < 8; l++)
+                    b->output[o][ch][l] = ch == 3 && (c->fragment || o == 0) ? 1.0f : 0.0f;
+        for (uint32_t l = 0; l < 8; l++) {
+            b->wait[l] = (lanes & (1u << l)) ? 0.0f : FGPU_IR_WAIT_NEVER;
+            b->killed[l] = 0.0f;
+            b->loops[l] = 0;
+        }
+    }
     // Tell the texture helper the lanes are quads (see jit_tex_helper).
     if (b->quad) textures = (const fgpu_texture_t*)((uintptr_t)textures | 1u);
     if (c->width == 8) {
@@ -985,14 +1122,17 @@ bool fgpu_program_jit(fgpu_program_t* p) {
     if (path == FGPU_JIT_OFF || p->jit) return false;
     prog_jit_t* j = (prog_jit_t*)scratch_alloc(sizeof(*j));
     if (!j) return false;
-    j->vs = fgpu_jit_compile_stage(p, false, path, 0, NULL);
-    j->fs = fgpu_jit_compile_stage(p, true, path, 0, NULL);
+    const char *why_vs = "", *why_fs = "";
+    j->vs = fgpu_jit_compile_stage(p, false, path, 0, &why_vs);
+    j->fs = fgpu_jit_compile_stage(p, true, path, 0, &why_fs);
 #if !__STDC_HOSTED__
     // One line per program: which path, and whether each stage compiled.
     serial_write_str("fgpu: shader JIT ");
     serial_write_str(path == FGPU_JIT_AVX2 ? "(AVX2): " : "(SSE4.1): ");
-    serial_write_str(j->vs ? "vertex stage compiled, " : "vertex stage stays on the interpreter, ");
-    serial_write_str(j->fs ? "fragment stage compiled\n" : "fragment stage stays on the interpreter\n");
+    serial_write_str(j->vs ? "vertex stage compiled, " : "vertex stage stays on the interpreter (");
+    if (!j->vs) { serial_write_str(why_vs); serial_write_str("), "); }
+    serial_write_str(j->fs ? "fragment stage compiled\n" : "fragment stage stays on the interpreter (");
+    if (!j->fs) { serial_write_str(why_fs); serial_write_str(")\n"); }
 #endif
     if (!j->vs && !j->fs) { scratch_free(j); return false; }
     p->jit = j;

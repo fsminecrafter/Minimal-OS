@@ -237,8 +237,9 @@ everything they depend on, and renders the pass at a flush:
    batches of 8 lanes (the shader interface is unchanged); shaders that can
    `discard` flush per triangle so a later triangle sees the final depth.
    A shader that the JIT compiled for AVX2 takes another way (`shade_block`): blocks of
-   4x2 pixels go through edges, depth, varyings, shader and blending at once, with the
-   same arithmetic, so the image is the same bit for bit.
+   4x2 pixels go through edges, depth, varyings, shader, alpha test and blending at once,
+   with the same arithmetic, so the image is the same bit for bit (`fgpu_wide_tests`). Only
+   the stencil values are still worked out one by one.
 
 **Memory.** Records and bins come from the heap (`fgpu_raster_set_allocator`; the
 kernel passes `alloc_unzeroed`/`free_mem`) in 64 KB chunks that the main thread
@@ -467,7 +468,8 @@ argument, and writes the default outputs for lanes that were not asked for.
 `esi` = unit, `rdx`/`rcx` = rows of u and v, `r8` = result rows, `r9d` =
 lanes. It calls the interpreter's own `fgpu_texture_sample` per lane, or for
 eight lanes `fgpu_texture_sample_avx2`, which computes the same, so the results
-are identical. Before the call the code stores every live
+are identical. That one also takes mipmaps, where every lane may need another level, and
+`fgpu_texture_op_avx2` does the same for `textureLod`, a bias and `texelFetch`. Before the call the code stores every live
 value that is in an XMM register to its save slot and reloads it
 afterwards (all vector registers are caller-saved in System V); results
 stay in slots, 4 per sample, until the last use.

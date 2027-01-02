@@ -866,7 +866,7 @@ ci-linux:
 
 .PHONY: test-host
 test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests build/tests/host/fgsl_tests \
-		build/tests/host/fgpu_bin_tests build/tests/host/fgpu_mip_tests build/tests/host/fgpu_ir_tests build/tests/host/fgpu_jit_tests build/tests/host/nv_hw_tests build/tests/host/nv_sass_tests \
+		build/tests/host/fgpu_bin_tests build/tests/host/fgpu_mip_tests build/tests/host/fgpu_ir_tests build/tests/host/fgpu_jit_tests build/tests/host/fgpu_wide_tests build/tests/host/nv_hw_tests build/tests/host/nv_sass_tests \
 		build/tests/host/video_gpu_tests build/tests/host/audio_stream_tests build/tests/host/hid_mouse_tests \
 		build/tests/host/media_tests build/tests/host/media_parallel_tests build/tests/host/vimg_tests build/tests/host/vimg_tests_asan \
 		build/tools/mosmedia build/tests/host/os0_tests build/tests/host/bootcfg_tests build/tests/host/minimafs_tests \
@@ -880,6 +880,7 @@ test-host: build/tests/host/gfx_blit_tests build/tests/host/fgpu_raster_tests bu
 	./build/tests/host/fgsl_tests
 	./build/tests/host/fgpu_ir_tests
 	./build/tests/host/fgpu_jit_tests
+	./build/tests/host/fgpu_wide_tests
 	./build/tests/host/nv_hw_tests
 	./build/tests/host/nv_disp_tests
 	./build/tests/host/nv_sass_tests
@@ -951,6 +952,10 @@ JIT_SRC := src/modules/GPU/fgpu_jit_x64.c src/modules/GPU/fgpu_ir.c src/modules/
 build/tests/host/fgpu_mip_tests: tests/host/fgpu_mip_tests.c src/modules/GPU/fgpu_raster.c src/modules/GPU/fgpu_shader.c $(JIT_SRC) Minimal-OS-SDK/include/fglsl.h $(header_files)
 	mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) -O1 -DFGPU_ENABLE_JIT -idirafter Minimal-OS-SDK/include $(filter %.c,$^) -lm -lpthread -o $@
+
+build/tests/host/fgpu_wide_tests: tests/host/fgpu_wide_tests.c src/modules/GPU/fgpu_raster.c src/modules/GPU/fgpu_shader.c $(JIT_SRC) Minimal-OS-SDK/include/fglsl.h $(header_files)
+	mkdir -p $(dir $@)
+	$(HOSTCC) $(HOST_CFLAGS) -O2 -DFGPU_ENABLE_JIT -idirafter Minimal-OS-SDK/include $(filter %.c,$^) -lm -lpthread -o $@
 
 build/tests/host/fgpu_jit_tests: tests/host/fgpu_jit_tests.c $(JIT_SRC) Minimal-OS-SDK/include/fglsl.h Minimal-OS-SDK/include/fgpu_abi.h $(header_files)
 	mkdir -p $(dir $@)

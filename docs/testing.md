@@ -23,6 +23,8 @@ The target builds and runs:
 | `fgsl_tests` | FGSL shader compilation and execution path |
 | `fgpu_ir_tests` | FGPU intermediate representation |
 | `fgpu_jit_tests` | Shader JIT (SSE4.1 and AVX2 machine code) against the interpreter, bit for bit: per-opcode edge cases, real FGSL shaders, a differential fuzzer, safety and negative tests. A path the host CPU lacks is skipped with a message |
+| `fgpu_wide_tests` | The AVX2 code for textures and fragments against the plain code, bit for bit: random textures, coordinates, depth, stencil and blending. `fgpu_wide_tests 50000 7` runs more of it with another seed |
+| `tests/host/pz_tests.sh` | `make pz` with a stand-in for Steam's program |
 | `tests/host/gl/run.sh` | OpenGL (`linuxlibs/gl`) on FarcadeGL: 39 scenes against Mesa's pictures, with the shader JIT and with the interpreter. `SAN=1` adds the address and undefined behaviour sanitizers |
 | `nv_hw_tests` | NVIDIA firmware, VBIOS, and resource-manager data parsing |
 | `hid_mouse_tests` | HID mouse report decoding |

@@ -595,7 +595,9 @@ static void jit_fetch_helper(const void* data, uint32_t what, const float* u, co
     }
     bool quads = ((uintptr_t)data & 1u) != 0;
     const fgpu_texture_t* textures = (const fgpu_texture_t*)((uintptr_t)data & ~(uintptr_t)1u);
-    fgpu_texture_op_batch(textures ? &textures[x] : NULL, op, u, v, v - 8, n, quads, out);
+    const fgpu_texture_t* t = textures ? &textures[x] : NULL;
+    if (n == FGPU_LANES && fgpu_texture_op_avx2(t, op, u, v, v - 8, quads, out)) return;
+    fgpu_texture_op_batch(t, op, u, v, v - 8, n, quads, out);
 }
 
 static void emit_lea(em_t* e, int rexb, int modrm_reg, int32_t disp) {

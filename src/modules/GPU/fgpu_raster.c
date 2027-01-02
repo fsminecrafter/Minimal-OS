@@ -2203,13 +2203,62 @@ static inline __m256i blend8(const fgpu_raster_state_t* rs, bool blending, bool 
     return px;
 }
 
+static inline float hmin8(__m256 v) {
+    __m128 x = _mm_min_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    x = _mm_min_ps(x, _mm_movehl_ps(x, x));
+    return _mm_cvtss_f32(_mm_min_ss(x, _mm_movehdup_ps(x)));
+}
+
+// One block of 4x2 lies in one 8x8 block of the depth bounds.
 static inline void depth_write8(tile_t* T, uint32_t idx, __m256 z, uint32_t mask, bool note) {
-    __m256 old = _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE));
-    rows_store(&T->dep[idx], TILE, _mm256_castps_si256(_mm256_blendv_ps(old, z, _mm256_castsi256_ps(lane_mask(mask)))));
-    if (!note) return;
-    float v[8];
-    _mm256_storeu_ps(v, z);
-    for (uint32_t m = mask; m; m &= m - 1) hiz_note(T, idx, v[__builtin_ctz(m)]);       // one 8x8 block
+    __m256 old = _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE)), in = _mm256_castsi256_ps(lane_mask(mask));
+    rows_store(&T->dep[idx], TILE, _mm256_castps_si256(_mm256_blendv_ps(old, z, in)));
+    if (!note || !mask) return;
+    // hiz_note() of every lane. The order of the operands drops a NaN, as its comparisons do.
+    const __m256 far = _mm256_set1_ps(__builtin_inff());
+    uint32_t b = blk_of(idx);
+    float lo = hmin8(_mm256_min_ps(_mm256_blendv_ps(far, z, in), far));
+    float hi = -hmin8(_mm256_min_ps(_mm256_blendv_ps(far, _mm256_xor_ps(z, _mm256_set1_ps(-0.0f)), in), far));
+    if (lo < T->bmin[b]) T->bmin[b] = lo;
+    if (hi > T->bmax[b]) T->bmax[b] = hi;
+    T->stale |= 1ull << b;
+}
+
+// compare() of eight lanes, as a bit mask.
+static inline uint32_t compare8(uint32_t func, __m256 a, __m256 b) {
+    __m256 r;
+    switch (func) {
+        case FGPU_COMPARE_NEVER:    return 0;
+        case FGPU_COMPARE_LESS:     r = _mm256_cmp_ps(a, b, _CMP_LT_OQ); break;
+        case FGPU_COMPARE_EQUAL:    r = _mm256_cmp_ps(a, b, _CMP_EQ_OQ); break;
+        case FGPU_COMPARE_LEQUAL:   r = _mm256_cmp_ps(a, b, _CMP_LE_OQ); break;
+        case FGPU_COMPARE_GREATER:  r = _mm256_cmp_ps(a, b, _CMP_GT_OQ); break;
+        case FGPU_COMPARE_NOTEQUAL: r = _mm256_cmp_ps(a, b, _CMP_NEQ_UQ); break;
+        case FGPU_COMPARE_GEQUAL:   r = _mm256_cmp_ps(a, b, _CMP_GE_OQ); break;
+        default:                    return 0xFF;
+    }
+    return (uint32_t)_mm256_movemask_ps(r);
+}
+
+// Stencil and depth of output_merge() for the lanes in `mask`. Returns those that pass.
+static inline uint32_t merge8(tctx_t* c, uint32_t idx, __m256 z, uint32_t mask, bool back) {
+    tile_t* T = c->T;
+    const fgpu_raster_state_t* rs = &c->s->pipe.rs;
+    bool depth = c->has_depth && (c->s->pipe.state & FGPU_STATE_DEPTH_TEST);
+    uint32_t zok = depth ? compare8(rs->depth_func, z, _mm256_castsi256_ps(rows_load(&T->dep[idx], TILE))) : 0xFF;
+    if (!(rs->flags & FGPU_RASTER_STENCIL) || !c->t->stencil) return mask & zok;
+    const fgpu_stencil_t* st = &rs->stencil[back];
+    uint32_t ref = st->ref & 255, pass = mask;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        uint32_t i = (uint32_t)__builtin_ctz(m);
+        uint8_t* sp = &T->sten[idx + (uint32_t)k_lane_y[i] * TILE + (uint32_t)k_lane_x[i]];
+        bool ok = compare(st->func, (float)(ref & st->read_mask & 255), (float)(*sp & st->read_mask));
+        uint32_t op = !ok ? st->sfail : (zok >> i) & 1u ? st->zpass : st->zfail;
+        if (op != FGPU_STENCIL_KEEP)
+            *sp = (uint8_t)((*sp & ~st->write_mask) | (stencil_op(op, *sp, ref) & st->write_mask));
+        if (!ok) pass &= ~(1u << i);
+    }
+    return pass & zok;
 }
 
 // The block at (lx, ly) of the tile (multiples of 4 and 2); e: the edge values at its first
@@ -2284,25 +2333,19 @@ static void shade_block(tctx_t* c, const tri_rec_t* r, int32_t lx, int32_t ly, c
     }
     uint32_t kept = mask & fgpu_shader_run_batch_buffers(s->pipe.shader, true, sb, run, (const float (*)[4])s->constants,
                                                          s->pipe.textures, s->pipe.storage_buffers);
-    if (!kept) return;
-    if (c->merge) {
-        fbatch_t* fb = &c->fb;
-        _mm256_storeu_ps(fb->z, z);
-        for (uint32_t i = 0; i < 8; i++) fb->idx[i] = idx + (uint32_t)k_lane_y[i] * TILE + (uint32_t)k_lane_x[i];
-        fb->n = 8;
-        fb->cov = kept;
-        fb->back = r->front ? 0 : 0xFF;
-        flush_merge(c, kept);
-        return;
-    }
     const fgpu_raster_state_t* rs = &s->pipe.rs;
     if (s->prims && (rs->flags & FGPU_RASTER_ALPHA_TEST))
-        for (uint32_t m = kept; m; m &= m - 1) {
-            uint32_t i = (uint32_t)__builtin_ctz(m);
-            if (!compare(rs->alpha_func, sb->output[0][3][i], rs->alpha_ref)) kept &= ~(1u << i);
-        }
+        kept &= compare8(rs->alpha_func, _mm256_loadu_ps(sb->output[0][3]), _mm256_set1_ps(rs->alpha_ref));
     if (!kept) return;
-    if (c->late && c->depth_write) depth_write8(T, idx, z, kept, true);
+    if (c->merge) {             // nothing was decided before the shader
+        if (c->depth_out)       // f_clamp01(): in this order a NaN stays one
+            z = _mm256_max_ps(_mm256_setzero_ps(), _mm256_min_ps(_mm256_set1_ps(1.0f), _mm256_loadu_ps(sb->output[1][0])));
+        kept = merge8(c, idx, z, kept, !r->front);
+        if (!kept) return;
+        if (c->depth_write) depth_write8(T, idx, z, kept, true);
+    } else if (c->late && c->depth_write) {
+        depth_write8(T, idx, z, kept, true);
+    }
     if (!c->color_on) return;
     if (!s->prims) {
         for (uint32_t m = kept; m; m &= m - 1) {

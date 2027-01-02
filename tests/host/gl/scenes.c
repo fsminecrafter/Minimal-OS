@@ -286,6 +286,17 @@ static void s_fbo(void) {
     GLubyte px[4 * 4]; glReadPixels(20, 30, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px); glBindFramebufferEXT(GL_FRAMEBUFFER, 0); glViewport(0, 0, W, H); glDisable(GL_BLEND); glEnable(GL_TEXTURE_2D); glColor3f(1, 1, 1); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE); glClearColor(0.2f, 0.2f, 0.2f, 1); glClear(GL_COLOR_BUFFER_BIT); quad(-0.9f, -0.9f, 0.9f, 0.3f);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); quad(-0.9f, 0.4f, 0.1f, 0.95f); glDisable(GL_TEXTURE_2D); glDisable(GL_BLEND); glColor4ubv(px); quad(0.3f, 0.5f, 0.9f, 0.9f); glColor3f(px[3] / 255.0f, 0, 0); quad(0.3f, 0.3f, 0.9f, 0.45f);
 }
+static void s_targets(void) {          // the viewport stays when another target is bound, also where it is smaller than both
+    GLuint fb[2], tx[2]; glGenFramebuffers(2, fb); glGenTextures(2, tx); glViewport(0, 0, 64, 48);
+    for (int i = 0; i < 2; i++) {
+        glBindTexture(GL_TEXTURE_2D, tx[i]); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64 << i, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb[i]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tx[i], 0); glClearColor(0, 0, 0.4f, 1); glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    for (int i = 0; i < 4; i++) { float y = -1 + 0.5f * (float)i; glBindFramebuffer(GL_FRAMEBUFFER, fb[i & 1]); glColor3f(1, (float)i / 3, 0); quad(-1, y, 1, y + 0.4f); }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); glColor3f(0, 1, 1); quad(-1, -1, 1, 1); glViewport(0, 0, W, H); glEnable(GL_TEXTURE_2D); glColor3f(1, 1, 1);
+    for (int i = 0; i < 2; i++) { glBindTexture(GL_TEXTURE_2D, tx[i]); quad(-0.9f + (float)i, -0.1f, (float)i - 0.1f, 0.9f); }
+}
 static void s_blit(void) {
     s_triangle(); GLuint fb, rb; glGenFramebuffers(1, &fb); glGenRenderbuffers(1, &rb); glBindRenderbuffer(GL_RENDERBUFFER, rb); glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 64, 64); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb); glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
     glBlitFramebuffer(20, 10, 84, 74, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, 0); glClear(GL_COLOR_BUFFER_BIT); glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
@@ -359,7 +370,7 @@ static void s_dynamic(void) {          // one buffer that changes between draws
 static const struct { const char* name; void (*draw)(void); int allowed; } k_scenes[] = {     // allowed: pixels that may differ
     { "triangle", s_triangle, 60 }, { "primitives", s_primitives, 60 }, { "lines", s_lines, 60 }, { "points", s_points, 60 }, { "depth", s_depth, 60 }, { "cull", s_cull, 60 }, { "blend", s_blend, 60 }, { "mask_scissor", s_mask_scissor, 60 },
     { "texture", s_texture, 100 }, { "mipmap", s_mipmap, 900 }, { "many", s_many, 150 }, { "env", s_env, 60 }, { "combine", s_combine, 60 }, { "light", s_light, 100 }, { "light2", s_light2, 60 }, { "separate", s_separate, 200 }, { "fog", s_fog, 60 }, { "stencil", s_stencil, 60 },
-    { "alpha_offset", s_alpha_offset, 60 }, { "flat", s_flat, 60 }, { "texgen", s_texgen, 200 }, { "clip", s_clip, 100 }, { "vbo330", s_vbo330, 60 }, { "instanced", s_instanced, 60 }, { "client_arrays", s_client_arrays, 60 }, { "fbo", s_fbo, 60 }, { "blit", s_blit, 200 },
+    { "alpha_offset", s_alpha_offset, 60 }, { "flat", s_flat, 60 }, { "texgen", s_texgen, 200 }, { "clip", s_clip, 100 }, { "vbo330", s_vbo330, 60 }, { "instanced", s_instanced, 60 }, { "client_arrays", s_client_arrays, 60 }, { "fbo", s_fbo, 60 }, { "targets", s_targets, 60 }, { "blit", s_blit, 200 },
     { "copytex", s_copytex, 60 }, { "formats", s_formats, 60 }, { "dxt", s_dxt, 60 }, { "mandel", s_mandel, 200 }, { "shader_math", s_shader_math, 100 }, { "deriv", s_deriv, 300 }, { "ubo", s_ubo, 60 }, { "half_programs", s_half_programs, 60 }, { "shadow", s_shadow, 60 },
     { "texfetch", s_texfetch, 100 }, { "fragdepth", s_fragdepth, 60 }, { "fragcoord", s_fragcoord, 60 }, { "dynamic", s_dynamic, 60 } };
 
